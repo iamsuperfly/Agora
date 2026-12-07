@@ -648,7 +648,7 @@ export default function App() {
   // "coming soon on chain" state, never a faked market.
   // Daily lock: the Top 20 membership is locked once per UTC
   // day in localStorage, in the coingecko lib. This effect
-  // fetches on every load and every 60s tick, but the lib only
+  // fetches on every load and every 10s tick, but the lib only
   // refetches the membership on a new day. Prices for the
   // locked members are fetched fresh on every tick.
   useEffect(() => {
@@ -682,7 +682,7 @@ export default function App() {
       }
     };
     void load();
-    const timer = setInterval(load, 60_000);
+    const timer = setInterval(load, 10_000);
     return () => {
       stop = true;
       clearInterval(timer);
