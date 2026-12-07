@@ -4,7 +4,7 @@
 //! by the Pyth SOL/USD oracle. No human resolver.
 //!
 //! Program ID (devnet, generated for this project; the deploy keypair is
-//! `program/keypair.json`, devnet only):
+//! `hidden_files/program-keypair.json`, local only, never in the repo):
 //! 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
 //!
 //! Eleven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
