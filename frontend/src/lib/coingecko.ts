@@ -194,8 +194,17 @@ export async function fetchPostedPriceAge(
 // site, so the key stays server side. The browser falls back to
 // the keyless public CoinGecko API on localhost. A row is only
 // ever shown with the price CoinGecko actually returned for it,
-// never a made up price. The list is the top 20 after filtering,
-// it locks at market creation, it does not move during the day.
+// never a made up price.
+//
+// Daily lock, 8 Dec 2026, at Superfly's request: the Top 20
+// MEMBERSHIP, which 20 ids, in which order, is locked once per
+// UTC calendar day and stored in localStorage. A refresh the
+// same day reuses the locked members. Prices and 24h change for
+// those locked members are still fetched fresh on every load,
+// by id, so prices stay live. The lock date is the UTC date,
+// not the user's local date, so every user sees the same list
+// on the same day. If localStorage is unavailable, the list is
+// fetched fresh each load, no crash.
 export interface TierRow {
   id: string;
   symbol: string;
@@ -203,6 +212,106 @@ export interface TierRow {
   priceUsd: number | null;
   change24h: number | null;
   marketCapUsd: number | null;
+  priceStale?: boolean;
+}
+
+export interface TierMember {
+  id: string;
+  symbol: string;
+  name: string;
+}
+
+type TierKind = 'crypto' | 'stocks';
+
+interface TierLock {
+  date: string;
+  members: TierMember[];
+  prices: Record<string, { priceUsd: number | null; change24h: number | null; marketCapUsd: number | null }>;
+}
+
+const TIER_LOCK_KEY: Record<TierKind, string> = {
+  crypto: 'agora-top20-crypto',
+  stocks: 'agora-top20-stocks',
+};
+
+export function utcToday(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function formatLockDate(date: string): string {
+  const parts = date.split('-');
+  if (parts.length !== 3) return date;
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return date;
+  if (month < 1 || month > 12) return date;
+  return `${day} ${MONTHS[month - 1]} ${year}`;
+}
+
+export function getTop20LockDate(kind: TierKind): string | null {
+  const lock = readTierLock(kind);
+  return lock ? lock.date : null;
+}
+
+function readTierLock(kind: TierKind): TierLock | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(TIER_LOCK_KEY[kind]);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<TierLock>;
+    if (parsed.date !== utcToday()) return null;
+    if (!Array.isArray(parsed.members) || parsed.members.length === 0) return null;
+    const members: TierMember[] = [];
+    for (const m of parsed.members as unknown as Array<Record<string, unknown>>) {
+      if (typeof m.id !== 'string' || !m.id) continue;
+      if (typeof m.symbol !== 'string' || !m.symbol) continue;
+      members.push({
+        id: m.id,
+        symbol: m.symbol,
+        name: typeof m.name === 'string' && m.name ? m.name : m.symbol,
+      });
+    }
+    if (members.length === 0) return null;
+    const prices: TierLock['prices'] = {};
+    const stored = (parsed.prices ?? {}) as Record<string, Record<string, unknown>>;
+    for (const m of members) {
+      const p = stored[m.id] ?? {};
+      prices[m.id] = {
+        priceUsd: typeof p.priceUsd === 'number' ? p.priceUsd : null,
+        change24h: typeof p.change24h === 'number' ? p.change24h : null,
+        marketCapUsd: typeof p.marketCapUsd === 'number' ? p.marketCapUsd : null,
+      };
+    }
+    return { date: parsed.date as string, members, prices };
+  } catch {
+    return null;
+  }
+}
+
+function writeTierLock(kind: TierKind, rows: TierRow[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const members: TierMember[] = rows.map((r) => ({ id: r.id, symbol: r.symbol, name: r.name }));
+    const prices: TierLock['prices'] = {};
+    for (const r of rows) {
+      prices[r.id] = { priceUsd: r.priceUsd, change24h: r.change24h, marketCapUsd: r.marketCapUsd };
+    }
+    localStorage.setItem(TIER_LOCK_KEY[kind], JSON.stringify({ date: utcToday(), members, prices }));
+  } catch {
+    return;
+  }
+}
+
+function rowsFromLock(lock: TierLock, fresh: Map<string, TierRow>): TierRow[] {
+  return lock.members.map((m) => {
+    const f = fresh.get(m.id);
+    if (f) return { ...f, id: m.id, symbol: m.symbol, name: m.name, priceStale: false };
+    const p = lock.prices[m.id] ?? { priceUsd: null, change24h: null, marketCapUsd: null };
+    return { id: m.id, symbol: m.symbol, name: m.name, priceUsd: p.priceUsd, change24h: p.change24h, marketCapUsd: p.marketCapUsd, priceStale: true };
+  });
 }
 
 // Stablecoins, wrapped and staked versions, and gold backed
@@ -227,7 +336,29 @@ async function fetchTierJson(path: string): Promise<unknown> {
   return fetchJson(`https://api.coingecko.com/api/v3${path}`);
 }
 
-export async function fetchTopCrypto(): Promise<TierRow[]> {
+async function fetchCryptoPricesByIds(ids: string[]): Promise<Map<string, TierRow>> {
+  const out = new Map<string, TierRow>();
+  if (ids.length === 0) return out;
+  const data = await fetchTierJson(
+    `/coins/markets?vs_currency=usd&ids=${encodeURIComponent(ids.join(','))}&order=market_cap_desc&per_page=20&page=1&price_change_percentage=24h`,
+  );
+  if (!Array.isArray(data)) return out;
+  for (const item of data as Array<Record<string, unknown>>) {
+    const id = typeof item.id === 'string' ? item.id : '';
+    if (!id) continue;
+    out.set(id, {
+      id,
+      symbol: typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '',
+      name: typeof item.name === 'string' ? item.name : id,
+      priceUsd: typeof item.current_price === 'number' ? item.current_price : null,
+      change24h: typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h : null,
+      marketCapUsd: typeof item.market_cap === 'number' ? item.market_cap : null,
+    });
+  }
+  return out;
+}
+
+async function fetchTopCryptoFresh(): Promise<TierRow[]> {
   const data = await fetchTierJson(
     '/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=30&page=1&price_change_percentage=24h',
   );
@@ -251,39 +382,84 @@ export async function fetchTopCrypto(): Promise<TierRow[]> {
   return rows;
 }
 
-export async function fetchTopStocks(): Promise<TierRow[]> {
+export async function fetchTopCrypto(): Promise<TierRow[]> {
+  const lock = readTierLock('crypto');
+  if (lock) {
+    const fresh = await fetchCryptoPricesByIds(lock.members.map((m) => m.id));
+    const rows = rowsFromLock(lock, fresh);
+    if (fresh.size > 0) writeTierLock('crypto', rows);
+    return rows;
+  }
+  const rows = await fetchTopCryptoFresh();
+  if (rows.length === 0) return [];
+  writeTierLock('crypto', rows);
+  return rows;
+}
+
+function parseStockItem(item: Record<string, unknown>): TierRow | null {
+  if (typeof item.asset_type === 'string' && item.asset_type !== 'stock') return null;
+  const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase()
+    : typeof item.ticker === 'string' ? String(item.ticker).toUpperCase() : '';
+  if (!symbol) return null;
+  // CoinGecko /rwas/markets puts price, market cap and 24h
+  // change under tokenized_market_data, not at the top level.
+  // That is why every stock row showed Price unavailable before.
+  // Read the nested fields first, top level only as fallback.
+  const tmd = (item.tokenized_market_data ?? {}) as Record<string, unknown>;
+  const price = typeof tmd.current_price === 'number' ? tmd.current_price
+    : typeof item.current_price === 'number' ? item.current_price
+    : typeof item.price === 'number' ? item.price : null;
+  const change = typeof tmd.price_change_percentage_24h === 'number' ? tmd.price_change_percentage_24h
+    : typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h
+    : typeof tmd.price_change_24h === 'number' ? tmd.price_change_24h
+    : typeof item.price_change_24h === 'number' ? item.price_change_24h : null;
+  const marketCap = typeof tmd.market_cap === 'number' ? tmd.market_cap
+    : typeof item.market_cap === 'number' ? item.market_cap : null;
+  return {
+    id: typeof item.id === 'string' ? item.id : symbol,
+    symbol,
+    name: typeof item.name === 'string' ? item.name : symbol,
+    priceUsd: price,
+    change24h: change,
+    marketCapUsd: marketCap,
+  };
+}
+
+async function fetchStocksByIds(ids: string[]): Promise<Map<string, TierRow>> {
+  const out = new Map<string, TierRow>();
+  if (ids.length === 0) return out;
+  const data = await fetchTierJson(`/rwas/markets?asset_type=stock&ids=${encodeURIComponent(ids.join(','))}&per_page=20`);
+  if (!Array.isArray(data)) return out;
+  for (const item of data as Array<Record<string, unknown>>) {
+    const row = parseStockItem(item);
+    if (row) out.set(row.id, row);
+  }
+  return out;
+}
+
+async function fetchTopStocksFresh(): Promise<TierRow[]> {
   const data = await fetchTierJson('/rwas/markets?asset_type=stock&per_page=20');
   if (!Array.isArray(data)) return [];
   const rows: TierRow[] = [];
   for (const item of data as Array<Record<string, unknown>>) {
-    if (typeof item.asset_type === 'string' && item.asset_type !== 'stock') continue;
-    const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase()
-      : typeof item.ticker === 'string' ? String(item.ticker).toUpperCase() : '';
-    if (!symbol) continue;
-    // CoinGecko /rwas/markets puts price, market cap and 24h
-    // change under tokenized_market_data, not at the top level.
-    // That is why every stock row showed Price unavailable before.
-    // Read the nested fields first, top level only as fallback.
-    const tmd = (item.tokenized_market_data ?? {}) as Record<string, unknown>;
-    const price = typeof tmd.current_price === 'number' ? tmd.current_price
-      : typeof item.current_price === 'number' ? item.current_price
-      : typeof item.price === 'number' ? item.price : null;
-    const change = typeof tmd.price_change_percentage_24h === 'number' ? tmd.price_change_percentage_24h
-      : typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h
-      : typeof tmd.price_change_24h === 'number' ? tmd.price_change_24h
-      : typeof item.price_change_24h === 'number' ? item.price_change_24h : null;
-    const marketCap = typeof tmd.market_cap === 'number' ? tmd.market_cap
-      : typeof item.market_cap === 'number' ? item.market_cap : null;
-    rows.push({
-      id: typeof item.id === 'string' ? item.id : symbol,
-      symbol,
-      name: typeof item.name === 'string' ? item.name : symbol,
-      priceUsd: price,
-      change24h: change,
-      marketCapUsd: marketCap,
-    });
+    const row = parseStockItem(item);
+    if (row) rows.push(row);
   }
   // Top 20 stocks by tokenized market cap, descending.
   rows.sort((a, b) => (b.marketCapUsd ?? 0) - (a.marketCapUsd ?? 0));
   return rows.slice(0, 20);
+}
+
+export async function fetchTopStocks(): Promise<TierRow[]> {
+  const lock = readTierLock('stocks');
+  if (lock) {
+    const fresh = await fetchStocksByIds(lock.members.map((m) => m.id));
+    const rows = rowsFromLock(lock, fresh);
+    if (fresh.size > 0) writeTierLock('stocks', rows);
+    return rows;
+  }
+  const rows = await fetchTopStocksFresh();
+  if (rows.length === 0) return [];
+  writeTierLock('stocks', rows);
+  return rows;
 }

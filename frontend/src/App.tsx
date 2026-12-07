@@ -44,7 +44,7 @@ import {
   roundThresholdUsd,
   seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
@@ -296,6 +296,8 @@ export default function App() {
   const [tierStocks, setTierStocks] = useState<TierRow[]>([]);
   const [tierLoading, setTierLoading] = useState(false);
   const [tierError, setTierError] = useState('');
+  const [tierLockDate, setTierLockDate] = useState('');
+  const [tierPriceStale, setTierPriceStale] = useState(false);
   const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
   const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
   const [liveBtcPrice, setLiveBtcPrice] = useState<LivePrice | null>(null);
@@ -644,28 +646,33 @@ export default function App() {
   // server side. Only SOL, ETH and BTC are on chain so far, the
   // rest of the list shows its CoinGecko price with a plain
   // "coming soon on chain" state, never a faked market.
+  // Daily lock: the Top 20 membership is locked once per UTC
+  // day in localStorage, in the coingecko lib. This effect
+  // fetches on every load and every 60s tick, but the lib only
+  // refetches the membership on a new day. Prices for the
+  // locked members are fetched fresh on every tick.
   useEffect(() => {
     let stop = false;
     const load = async () => {
       setTierLoading(true);
       try {
         if (assetClass === 'crypto') {
-          if (tierCrypto.length === 0) {
-            const rows = await fetchTopCrypto();
-            if (!stop) {
-              setTierCrypto(rows);
-              if (rows.length === 0) setTierError('Top crypto list is unavailable right now, retrying.');
-              else setTierError('');
-            }
+          const rows = await fetchTopCrypto();
+          if (!stop) {
+            setTierCrypto(rows);
+            setTierLockDate(getTop20LockDate('crypto') ?? '');
+            setTierPriceStale(rows.some((r) => r.priceStale));
+            if (rows.length === 0) setTierError('Top crypto list is unavailable right now, retrying.');
+            else setTierError('');
           }
         } else {
-          if (tierStocks.length === 0) {
-            const rows = await fetchTopStocks();
-            if (!stop) {
-              setTierStocks(rows);
-              if (rows.length === 0) setTierError('Top stocks list is unavailable right now, retrying.');
-              else setTierError('');
-            }
+          const rows = await fetchTopStocks();
+          if (!stop) {
+            setTierStocks(rows);
+            setTierLockDate(getTop20LockDate('stocks') ?? '');
+            setTierPriceStale(rows.some((r) => r.priceStale));
+            if (rows.length === 0) setTierError('Top stocks list is unavailable right now, retrying.');
+            else setTierError('');
           }
         }
       } catch {
@@ -2967,6 +2974,12 @@ export default function App() {
           );
         })}
         <p className="market-note">Data by CoinGecko API. {assetClass === 'crypto' ? 'SOL, ETH and BTC are live on chain now. The rest of the top 20 shows its CoinGecko price and is coming soon on chain.' : 'Stocks are not on chain yet. Prices are from CoinGecko, markets are coming soon.'}</p>
+        {tierRows.length > 0 && tierLockDate && (
+          <p className="market-note">Top 20 locked for {formatLockDate(tierLockDate)}, updates tomorrow.</p>
+        )}
+        {tierPriceStale && tierRows.length > 0 && (
+          <p className="market-note">Prices are unavailable right now, showing last known prices.</p>
+        )}
       </section>
       <section className="card" id="market">
         <h2>Market, {series.label}</h2>
