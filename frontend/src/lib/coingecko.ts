@@ -254,20 +254,36 @@ export async function fetchTopCrypto(): Promise<TierRow[]> {
 export async function fetchTopStocks(): Promise<TierRow[]> {
   const data = await fetchTierJson('/rwas/markets?asset_type=stock&per_page=20');
   if (!Array.isArray(data)) return [];
-  return (data as Array<Record<string, unknown>>).slice(0, 20).map((item) => {
+  const rows: TierRow[] = [];
+  for (const item of data as Array<Record<string, unknown>>) {
+    if (typeof item.asset_type === 'string' && item.asset_type !== 'stock') continue;
     const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase()
       : typeof item.ticker === 'string' ? String(item.ticker).toUpperCase() : '';
-    const price = typeof item.current_price === 'number' ? item.current_price
+    if (!symbol) continue;
+    // CoinGecko /rwas/markets puts price, market cap and 24h
+    // change under tokenized_market_data, not at the top level.
+    // That is why every stock row showed Price unavailable before.
+    // Read the nested fields first, top level only as fallback.
+    const tmd = (item.tokenized_market_data ?? {}) as Record<string, unknown>;
+    const price = typeof tmd.current_price === 'number' ? tmd.current_price
+      : typeof item.current_price === 'number' ? item.current_price
       : typeof item.price === 'number' ? item.price : null;
-    const change = typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h
+    const change = typeof tmd.price_change_percentage_24h === 'number' ? tmd.price_change_percentage_24h
+      : typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h
+      : typeof tmd.price_change_24h === 'number' ? tmd.price_change_24h
       : typeof item.price_change_24h === 'number' ? item.price_change_24h : null;
-    return {
+    const marketCap = typeof tmd.market_cap === 'number' ? tmd.market_cap
+      : typeof item.market_cap === 'number' ? item.market_cap : null;
+    rows.push({
       id: typeof item.id === 'string' ? item.id : symbol,
       symbol,
       name: typeof item.name === 'string' ? item.name : symbol,
       priceUsd: price,
       change24h: change,
-      marketCapUsd: typeof item.market_cap === 'number' ? item.market_cap : null,
-    };
-  }).filter((r) => r.symbol !== '');
+      marketCapUsd: marketCap,
+    });
+  }
+  // Top 20 stocks by tokenized market cap, descending.
+  rows.sort((a, b) => (b.marketCapUsd ?? 0) - (a.marketCapUsd ?? 0));
+  return rows.slice(0, 20);
 }
