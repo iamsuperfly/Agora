@@ -646,10 +646,11 @@ export default function App() {
   // server side. Only SOL, ETH and BTC are on chain so far, the
   // rest of the list shows its CoinGecko price with a plain
   // "coming soon on chain" state, never a faked market.
-  // Daily lock: the Top 20 membership is locked once per UTC
-  // day in localStorage, in the coingecko lib. This effect
-  // fetches on every load and every 10s tick, but the lib only
-  // refetches the membership on a new day. Prices for the
+  // Daily lock: the Top 20 membership is locked once per
+  // Africa/Lagos calendar day in localStorage, in the
+  // coingecko lib. This effect fetches on every load and
+  // every 10s tick, but the lib only refetches the
+  // membership on a new Lagos day. Prices for the
   // locked members are fetched fresh on every tick.
   useEffect(() => {
     let stop = false;
@@ -2943,7 +2944,11 @@ export default function App() {
         <div className="markets">
       <section className="market-list" aria-label="Markets">
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
-        <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
+        {assetClass === 'crypto' ? (
+          <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
+        ) : (
+          <p className="market-note">Stocks are not on chain yet. Prices below are tokenized prices from CoinGecko, markets are coming soon.</p>
+        )}
         {tierLoading && tierRows.length === 0 && (
           <p className="market-note">Loading top list from CoinGecko...</p>
         )}
@@ -2983,6 +2988,12 @@ export default function App() {
       </section>
       <section className="card" id="market">
         <h2>Market, {series.label}</h2>
+        {assetClass === 'stocks' ? (
+          <div>
+            <p>Stocks are not on chain yet. There is no stock market to bet on right now, the prices above are tokenized prices from CoinGecko, and stock markets are coming soon.</p>
+          </div>
+        ) : (
+        <>
         {!market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
@@ -3022,9 +3033,11 @@ export default function App() {
             )}
           </div>
         )}
+        </>
+        )}
       </section>
 
-      {market !== null && market.status === 0 && (
+      {assetClass === 'crypto' && market !== null && market.status === 0 && (
         <section className="card" id="bet">
           <h2>Place a bet <button className="info-btn" type="button" aria-label="Bet limits and multi bet slip" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
           {infoOpen('placeBet') && (

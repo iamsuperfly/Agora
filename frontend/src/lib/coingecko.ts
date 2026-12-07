@@ -198,13 +198,23 @@ export async function fetchPostedPriceAge(
 //
 // Daily lock, 8 Dec 2026, at Superfly's request: the Top 20
 // MEMBERSHIP, which 20 ids, in which order, is locked once per
-// UTC calendar day and stored in localStorage. A refresh the
+// calendar day and stored in localStorage. A refresh the
 // same day reuses the locked members. Prices and 24h change for
 // those locked members are still fetched fresh on every load,
-// by id, so prices stay live. The lock date is the UTC date,
-// not the user's local date, so every user sees the same list
-// on the same day. If localStorage is unavailable, the list is
-// fetched fresh each load, no crash.
+// by id, so prices stay live.
+//
+// Lock date, fixed 8 Dec 2026: the lock date is the calendar
+// day in Africa/Lagos (WAT), not UTC. At 00:42 WAT on 8 Dec
+// the UTC date is still 7 Dec, so a UTC lock showed
+// "Top 20 locked for 7 Dec 2026" a day behind for Superfly.
+// Intl with timeZone Africa/Lagos gives the Lagos date, and
+// the fallback is the browser local date, so the date shown
+// is the date where the user is. A lock is only written when
+// the fresh list has a full 20 rows, so a truncated first
+// fetch, for example a rate limited CoinGecko reply, can
+// never lock a wrong membership for the whole day.
+// If localStorage is unavailable, the list is fetched fresh
+// each load, no crash.
 export interface TierRow {
   id: string;
   symbol: string;
@@ -235,7 +245,29 @@ const TIER_LOCK_KEY: Record<TierKind, string> = {
 };
 
 export function utcToday(): string {
-  return new Date().toISOString().slice(0, 10);
+  return lockToday();
+}
+
+// Calendar day in Africa/Lagos, with the browser local date
+// as fallback when Intl or the time zone is unavailable.
+export function lockToday(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Lagos',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? '';
+    const date = `${get('year')}-${get('month')}-${get('day')}`;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) return date;
+  } catch {
+    // Fall through to the browser local date below.
+  }
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${now.getFullYear()}-${month}-${day}`;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -262,7 +294,7 @@ function readTierLock(kind: TierKind): TierLock | null {
     const raw = localStorage.getItem(TIER_LOCK_KEY[kind]);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<TierLock>;
-    if (parsed.date !== utcToday()) return null;
+    if (parsed.date !== lockToday()) return null;
     if (!Array.isArray(parsed.members) || parsed.members.length === 0) return null;
     const members: TierMember[] = [];
     for (const m of parsed.members as unknown as Array<Record<string, unknown>>) {
@@ -299,7 +331,7 @@ function writeTierLock(kind: TierKind, rows: TierRow[]): void {
     for (const r of rows) {
       prices[r.id] = { priceUsd: r.priceUsd, change24h: r.change24h, marketCapUsd: r.marketCapUsd };
     }
-    localStorage.setItem(TIER_LOCK_KEY[kind], JSON.stringify({ date: utcToday(), members, prices }));
+    localStorage.setItem(TIER_LOCK_KEY[kind], JSON.stringify({ date: lockToday(), members, prices }));
   } catch {
     return;
   }
@@ -392,7 +424,10 @@ export async function fetchTopCrypto(): Promise<TierRow[]> {
   }
   const rows = await fetchTopCryptoFresh();
   if (rows.length === 0) return [];
-  writeTierLock('crypto', rows);
+  // Only lock a full list. A truncated first fetch, for
+  // example a rate limited reply with fewer than 20 rows,
+  // must not lock a wrong membership for the whole day.
+  if (rows.length === 20) writeTierLock('crypto', rows);
   return rows;
 }
 
@@ -460,6 +495,7 @@ export async function fetchTopStocks(): Promise<TierRow[]> {
   }
   const rows = await fetchTopStocksFresh();
   if (rows.length === 0) return [];
-  writeTierLock('stocks', rows);
+  // Only lock a full list, same as crypto above.
+  if (rows.length === 20) writeTierLock('stocks', rows);
   return rows;
 }
