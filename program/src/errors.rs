@@ -1,11 +1,8 @@
 //! Error codes for the Solana prediction market program.
 //!
-//! 21 numbered errors, codes 0-20. The Arc Studio spec (Appendix A) listed
-//! 21 numbered error codes; the names below are this implementation's
-//! numbering, kept stable so clients can match on them. The spec document
-//! itself was not retrievable from the Arc Studio project locally, so the
-//! numbering is defined here and documented in SPEC.md, not claimed to
-//! match an unseen document byte for byte.
+//! Numbered errors, codes 0-36. The names below are this
+//! implementation's numbering, kept stable so clients can match
+//! on them, and documented in SPEC.md.
 
 use solana_program::program_error::ProgramError;
 
@@ -28,27 +25,22 @@ pub enum PredictionMarketError {
     TooEarlyToResolve = 6,
     /// Resolve called after the 10-minute settlement window (close + 600s).
     /// Retained for compatibility with older clients, the
-    /// program no longer returns it. Settlement pinning used
-    /// to reject a price published more than the pin after
-    /// close; the pin is gone since the pull route, 6 Dec 2026,
-    /// and validate_settlement_price now rejects a price that
-    /// is not the first update after close with
-    /// SettlementPriceNotFirst instead.
+    /// program no longer returns it.
     SettlementWindowPassed = 7,
-    /// Oracle price is stale relative to the clock, or from before the market close.
-    OraclePriceTooOld = 8,
-    /// Oracle confidence interval is more than 1% of the price.
-    OracleConfidenceTooHigh = 9,
-    /// Price update account is for a different feed than SOL/USD.
-    OracleFeedMismatch = 10,
-    /// Price update account is not owned by the Pyth receiver program.
-    OracleOwnerMismatch = 11,
-    /// Price update is not fully verified (Partial verification only).
-    OracleNotFullyVerified = 12,
-    /// Oracle price is zero or negative.
-    OraclePriceNonPositive = 13,
-    /// Oracle exponent is outside the supported range [-18, 0].
-    OracleExponentOutOfRange = 14,
+    /// Posted price is stale relative to the clock, or from before the market close.
+    PostedPriceTooOld = 8,
+    /// Posted price failed validation for a reason other than the named ones.
+    PostedPriceInvalid = 9,
+    /// Posted price is for a different asset than the market being priced.
+    PostedPriceSourceMismatch = 10,
+    /// The signer posting a price is not the keeper in the config account.
+    PostedPriceKeeperMismatch = 11,
+    /// Posted price is not fresh enough for the instruction using it.
+    PostedPriceNotFresh = 12,
+    /// Posted price is zero or negative.
+    PostedPriceNonPositive = 13,
+    /// Posted price timestamp is outside the supported range.
+    PostedPriceTimestampOutOfRange = 14,
     /// Signer is not allowed to do this (wrong creator, wrong bettor, wrong side).
     Unauthorized = 15,
     /// Threshold is zero.
@@ -82,8 +74,8 @@ pub enum PredictionMarketError {
     MultiAlreadySettled = 28,
     /// A multi bet stake is under 1 USDC or over 50 USDC.
     MultiStakeExceeded = 29,
-    /// A Pyth price used for cash out is older than
-    /// MAX_CASHOUT_PRICE_AGE_SECS (120 seconds). Cash out is
+    /// A CoinGecko price used for cash out is older than
+    /// MAX_CASHOUT_PRICE_AGE_SECS (300 seconds). Cash out is
     /// paused, not priced on a stale figure.
     CashoutPriceStale = 30,
     /// Cash out v3, 5 Dec 2026: a multi slip whose uncapped
@@ -106,18 +98,16 @@ pub enum PredictionMarketError {
     /// refused. The four markets of one asset are one
     /// directional bet, so the cap is per asset, not per market.
     AggregateExposureCapExceeded = 34,
-    /// Settlement pinning, first-crossing rule, 6 Dec 2026:
-    /// a Resolve price whose prev_publish_time is at or after
-    /// close is not the first update after close, so it cannot
-    /// settle the market. Only the update with
-    /// prev_publish_time below close and publish_time at or
-    /// after close settles, see validate_settlement_price.
-    /// This error was retained, unused, from 5 Dec to 6 Dec
-    /// 2026, when the time-bound pin replaced the crossing
-    /// rule; the pull route brought the crossing rule back,
-    /// because the keeper now posts the exact first update
-    /// after close instead of reading a stale push account.
+    /// Settlement pinning: a Resolve price whose price_ts is more
+    /// than 300 seconds after close is not the close price, so it
+    /// cannot settle the market. Only the CoinGecko price at close
+    /// settles, see validate_settlement_price.
     SettlementPriceNotFirst = 33,
+    /// The signer is not the keeper in the config account.
+    BadKeeper = 35,
+    /// The config account is missing, not initialised, or not the
+    /// PDA derived from the config seed.
+    BadConfig = 36,
 }
 
 impl From<PredictionMarketError> for ProgramError {

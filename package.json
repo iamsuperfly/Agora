@@ -5,16 +5,10 @@
   "description": "Agora, Solana devnet prediction market. Root package for Vercel serverless functions in api/, which need @solana/web3.js. The frontend builds from frontend/package.json, the keeper script from keeper/package.json.",
   "dependencies": {
     "@noble/curves": "1.9.7",
-    "@pythnetwork/pyth-solana-receiver": "0.17.0",
     "@solana/spl-token": "0.4.8",
     "@solana/web3.js": "1.99.0"
   },
   "overrides": {
-    "uuid": "8.3.2",
-    "jito-ts": {
-      "@solana/web3.js": {
-        "rpc-websockets": "7.5.0"
-      }
-    }
+    "uuid": "8.3.2"
   }
 }

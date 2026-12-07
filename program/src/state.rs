@@ -6,12 +6,11 @@
 //! Verified live on Solana devnet 4 Dec 2026 (see SPEC.md):
 //! - devnet USDC mint 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU, 6 decimals,
 //!   owned by the SPL Token program.
-//! - Pyth Core receiver rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ
-//!   (same address on mainnet and devnet, docs.pyth.network contract-addresses).
-//! - SOL/USD feed id ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d,
-//!   sponsored push-feed account 7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE,
+//! - Prices come from CoinGecko, posted on chain by the keeper. There is
+//!   no on-chain oracle account any more: the keeper signs every posted
+//!   price and the program checks that signature, the market id, the
+//!   close timestamp and the freshness window, see oracle.rs.
 //!   read live on devnet: owner = receiver, Full verification, price
-//!   $66.75567025, confidence $0.0316 (0.047%), publish time 2026-12-04 08:07:54 UTC.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_program::pubkey::Pubkey;
@@ -39,73 +38,70 @@ pub fn usdc_mint_devnet() -> Pubkey {
     Pubkey::from_str(USDC_MINT_DEVNET).expect("devnet USDC mint is a valid pubkey")
 }
 
-/// Pyth Core receiver program (Pyth Core, post 26 Aug 2026 upgrade).
-/// Same address on Solana mainnet and devnet.
-pub const PYTH_RECEIVER_PROGRAM_ID: &str = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ";
-
-pub fn pyth_receiver_program_id() -> Pubkey {
-    Pubkey::from_str(PYTH_RECEIVER_PROGRAM_ID).expect("pyth receiver id is a valid pubkey")
-}
-
-/// Pyth SOL/USD price feed id (32 bytes, hex).
-pub const SOL_USD_FEED_ID_HEX: &str =
-    "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
-
-pub fn sol_usd_feed_id() -> [u8; 32] {
-    feed_id_from_hex(SOL_USD_FEED_ID_HEX)
-}
-
-/// Pyth ETH/USD price feed id (32 bytes, hex).
-/// Verified 5 Dec 2026 through the Pyth price feed ids list
-/// (Hermes and the Pyth docs both list it) and live on devnet,
-/// see the Step 0 check in RUN_LOG.md.
-pub const ETH_USD_FEED_ID_HEX: &str =
-    "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace";
-
-pub fn eth_usd_feed_id() -> [u8; 32] {
-    feed_id_from_hex(ETH_USD_FEED_ID_HEX)
-}
-
-/// Pyth BTC/USD price feed id (32 bytes, hex).
-/// Verified live on devnet 5 Dec 2026, Step 0: the same PDA
-/// derivation reproduces the known SOL and ETH accounts exactly,
-/// and the BTC account is owned by the receiver, holds the BTC
-/// feed id, is Fully verified, and priced BTC at $43746.95,
-/// 47 seconds old at the check, confidence 0.08 percent.
-pub const BTC_USD_FEED_ID_HEX: &str =
-    "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43";
-
-pub fn btc_usd_feed_id() -> [u8; 32] {
-    feed_id_from_hex(BTC_USD_FEED_ID_HEX)
-}
-
-fn feed_id_from_hex(hex: &str) -> [u8; 32] {
+/// A market's price source id: the CoinGecko id of the asset, as bytes.
+/// For the three house assets it is "SOL", "ETH" or "BTC", zero padded to
+/// 32 bytes. For Tier 1 and Tier 2 assets it is the CoinGecko id
+/// (for example "bitcoin", "apple-tokenized-stock") truncated to 32
+/// bytes. The id is stored on the market at creation, and every price
+/// check after that reads it from the market, never from a fixed value.
+pub fn source_id_from_str(id: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let s = std::str::from_utf8(chunk).expect("feed id is ascii hex");
-        out[i] = u8::from_str_radix(s, 16).expect("feed id is hex");
-    }
+    let b = id.as_bytes();
+    let n = b.len().min(32);
+    out[..n].copy_from_slice(&b[..n]);
     out
 }
 
-/// The feed id a market id belongs to. Market ids are base +
+pub fn source_id_str(source_id: &[u8; 32]) -> &str {
+    let end = source_id.iter().position(|b| *b == 0).unwrap_or(32);
+    std::str::from_utf8(&source_id[..end]).unwrap_or("")
+}
+
+/// The source id a market id belongs to. Market ids are base +
 /// epoch, and the base is the asset identity: SOL series use
 /// bases 5000000 to 8000000, ETH series use bases 15000000 to
-/// 18000000, BTC series use bases 25000000 to 28000000. The feed id
-/// is stored on the market at creation, and every price check
+/// 18000000, BTC series use bases 25000000 to 28000000. The source
+/// id is stored on the market at creation, and every price check
 /// after that reads it from the market, never from a fixed
 /// value, so this mapping only runs once, at creation. Unknown
 /// ids default to SOL, which is the old behaviour, so old
 /// markets and tests keep working.
-pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
+pub fn source_id_for_market_id(id: u64) -> [u8; 32] {
     if (21_000_000..=28_999_999).contains(&id) {
-        btc_usd_feed_id()
+        source_id_from_str("BTC")
     } else if (11_000_000..=18_999_999).contains(&id) {
-        eth_usd_feed_id()
+        source_id_from_str("ETH")
     } else {
-        sol_usd_feed_id()
+        source_id_from_str("SOL")
     }
 }
+
+/// Keeper wallet: the only account allowed to post prices and to
+/// create or update the config. This is the Agora wallet, it also
+/// funds the payout pool.
+pub const KEEPER_PUBKEY_STR: &str = "H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9";
+
+pub fn keeper_pubkey() -> Pubkey {
+    Pubkey::from_str(KEEPER_PUBKEY_STR).expect("keeper pubkey is a valid pubkey")
+}
+
+/// Config account seed and size. The config holds the limits, so
+/// they can change without a redeploy. 8 discriminator + 32 admin
+/// + 32 keeper + 8 max payout + 8 max single stake + 1 max multi
+/// legs + 8 max multi stake + 8 aggregate max liability + 16
+/// reserved = 121 bytes.
+pub const CONFIG_SEED: &[u8] = b"config";
+pub const CONFIG_LEN: usize = 121;
+
+/// Default limits, used when the config account is created.
+/// Payout cap 1000 USDC per bet and per slip, single max stake
+/// 20 USDC, multi max 12 legs, multi max stake 50 USDC,
+/// aggregate exposure cap 150 USDC per asset per direction.
+pub const DEFAULT_MAX_PAYOUT_BASE: u64 = 1_000_000_000;
+pub const DEFAULT_MAX_SINGLE_STAKE_BASE: u64 = 20_000_000;
+pub const DEFAULT_MAX_MULTI_LEGS: u8 = 12;
+pub const DEFAULT_MAX_MULTI_STAKE_BASE: u64 = 50_000_000;
+pub const DEFAULT_AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000;
 
 /// House odds volatility, per hour, in basis points x10000.
 /// SOL 0.030, cash out v2, 5 Dec 2026. ETH 0.010, proposed in
@@ -130,78 +126,36 @@ pub fn feed_id_for_market_id(id: u64) -> [u8; 32] {
 /// re-checked by the program at creation.
 pub const REALISED_VOL_MIN_BPS: u32 = 50; // 0.5 percent per hour
 pub const REALISED_VOL_MAX_BPS: u32 = 200; // 2.0 percent per hour, horizon fix 5 Dec 2026: the old 800 bps ceiling (749 percent annualised) never bound on anything real, so a crash hour flattened every market to even money
-pub fn sigma_hourly_bps_for_feed(feed_id: &[u8; 32]) -> u64 {
-    if *feed_id == btc_usd_feed_id() {
+pub fn sigma_hourly_bps_for_source(source_id: &[u8; 32]) -> u64 {
+    let name = source_id_str(source_id);
+    if name == "BTC" || name == "bitcoin" {
         80
-    } else if *feed_id == eth_usd_feed_id() {
+    } else if name == "ETH" || name == "ethereum" {
         100
     } else {
         HOUSE_SIGMA_HOURLY_BPS
     }
 }
 
-/// Sponsored Pyth push-feed account for SOL/USD on Solana devnet.
-/// Owned by the Pyth receiver, continuously updated by Pyth's crank.
-/// The program does NOT hard-require this address: resolve takes any
-/// PriceUpdateV2 account and checks owner, feed id, verification and
-/// confidence itself. This constant is the convenient default for clients.
-pub const SOL_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
-    "7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE";
-
-/// Sponsored Pyth push-feed account for ETH/USD on Solana devnet,
-/// shard 1. Shard 0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC,
-/// stalled 5 Dec 2026, last publish 17:20:32 WAT, price
-/// $1289.58599899, about 4h45m stale, so ETH markets could not
-/// settle on it. Shard 1 holds the same ETH feed id, Fully
-/// verified, publishing live at the switch, see RUN_LOG.md.
-/// Shard 1 publishes slowly and irregularly, gaps over 300
-/// seconds seen live, so ETH closes still often miss the 90
-/// second pin window: this switch is a partial fix, not a full
-/// fix. Derived with Pyth's own SDK rule, seeds [shard u16 LE,
-/// feed id], program pythWSnswVUd12oZpeFP8e9CVaEqJg25g1Vtc2biRsT.
-pub const ETH_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
-    "4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo";
-
-/// Sponsored Pyth push-feed account for BTC/USD on Solana devnet,
-/// shard 0. Same derivation rule as SOL and ETH, verified live
-/// on devnet 5 Dec 2026, Step 0: the same derivation reproduces
-/// the known SOL and ETH accounts exactly, and the BTC account
-/// is owned by the receiver, holds the BTC feed id, is Fully
-/// verified, and priced BTC at $43746.95, 47 seconds old at the
-/// check, confidence 0.08 percent.
-pub const BTC_USD_PUSH_FEED_ACCOUNT_DEVNET: &str =
-    "4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo";
-
 /// Settlement window after close during which Resolve may be
 /// called: 10 minutes. The settlement price itself is the
-/// first Pyth update at or after close, see
-/// validate_settlement_price in oracle.rs. There is no
-/// per-feed pin any more: the time-bound pin, 90 seconds for
-/// SOL and BTC, 360 for ETH, was removed 6 Dec 2026 with the
-/// pull route, because it let the settlement price land up to
-/// 6 minutes after close on ETH. SETTLE_PIN_SECS,
-/// SETTLE_PIN_SECS_ETH and settle_pin_secs_for_feed are gone,
-/// do not re-add them.
+/// CoinGecko price at close, posted by the keeper, see
+/// validate_settlement_price in oracle.rs.
 pub const SETTLEMENT_WINDOW_SECS: i64 = 600;
 /// Grace period after close: 7 days. After it, anyone may cancel the market.
 pub const GRACE_PERIOD_SECS: i64 = 7 * 24 * 60 * 60;
-/// Oracle confidence limit: 1% of price (100 basis points).
-pub const MAX_CONF_BPS: u64 = 100;
-/// Oracle price must not be older than this many seconds versus the clock
-/// when resolve is called (the settlement-window check is stricter).
-pub const MAX_ORACLE_AGE_SECS: i64 = 600;
-/// Cash out v3, 5 Dec 2026: a cash out is priced on a live Pyth
-/// price, so its price must be much fresher than the 600 second
-/// resolve limit. 120 seconds, per asset, not global: the ETH
-/// push feed went 246 seconds between publishes on 5 Dec 2026
-/// while SOL and BTC kept updating, and that stale price plus
-/// the jump after it made a multi cash out preview wrong by
-/// 68 percent. Live ages seen the same day: SOL 18 to 43
-/// seconds, BTC 47 seconds, ETH 103 seconds, all inside 120.
-/// A price older than this pauses cash out, it never prices
-/// on a stale figure. The frontend already treats a Pyth age
-/// of 120 seconds or more as stale in pyth.ts, same limit.
-pub const MAX_CASHOUT_PRICE_AGE_SECS: i64 = 120;
+/// A posted price must not be older than this many seconds versus
+/// the clock when resolve is called (the settlement-window check
+/// is stricter).
+pub const MAX_POSTED_PRICE_AGE_SECS: i64 = 600;
+/// A cash out is priced on a live CoinGecko price, so its price
+/// must be much fresher than the 600 second resolve limit.
+/// 300 seconds, per asset, not global: CoinGecko updates on a
+/// slower cadence than an on-chain feed, so the window is 5
+/// minutes. A price older than this pauses cash out, it never
+/// prices on a stale figure. The frontend treats a CoinGecko
+/// age of 300 seconds or more as stale, same limit.
+pub const MAX_CASHOUT_PRICE_AGE_SECS: i64 = 300;
 /// Default market threshold for the first market: $70.00, in micro USD.
 pub const DEFAULT_THRESHOLD_MICRO_USD: u64 = 70_000_000;
 
@@ -220,18 +174,20 @@ pub const MODE_HOUSE: u8 = 1;
 /// say so: the ONLY safety is a 100 USDC payout cap per bet and
 /// per slip, no matter the stake and the odds, like Sporty. There
 /// is no per market net liability cap and no per market total
-/// stakes cap any more: a 5 USDC bet at 50.00x pays 250 USDC gross,
-/// so it pays 100 USDC capped, not 250. The pool must still cover
+/// stakes cap any more: a 20 USDC bet at 50.00x pays 1000 USDC gross,
+/// so it pays 1000 USDC capped, not more. The cap lives in the
+/// config account, see DEFAULT_MAX_PAYOUT_BASE, and can change
+/// without a redeploy. The pool must still cover
 /// the capped payout, that is the only other check. Fix 3, 5 Dec
 /// 2026, adds one more layer on top, not per market: the aggregate
 /// exposure cap, AGGREGATE_MAX_LIABILITY_BASE, 150 USDC per asset
 /// per direction across all four open markets of that asset.
-/// The 100 USDC cap is still the only per bet safety, the
+/// The 1000 USDC cap is still the only per bet safety, the
 /// aggregate cap is the only per asset safety.
-pub const HOUSE_MAX_BET_BASE: u64 = 5_000_000; // 5 USDC
+pub const HOUSE_MAX_BET_BASE: u64 = 20_000_000; // 20 USDC
 pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
 pub const HOUSE_LAST_MIN_SECS: i64 = 60;
-pub const HOUSE_MAX_PAYOUT_BASE: u64 = 100_000_000; // 100 USDC, the only safety
+pub const HOUSE_MAX_PAYOUT_BASE: u64 = 1_000_000_000; // 1000 USDC, the only safety
 pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
@@ -353,14 +309,14 @@ pub const HOUSE_SEED: &[u8] = b"house";
 /// devnet USDC from the Circle faucet and sending it to the
 /// pool until Superfly says stop.
 pub const MULTI_SEED: &[u8] = b"multi";
-pub const MULTI_MAX_LEGS: usize = 6;
+pub const MULTI_MAX_LEGS: usize = 12;
 pub const MULTI_MIN_LEGS: usize = 2;
 pub const MULTI_MIN_STAKE_BASE: u64 = 1_000_000; // 1 USDC
 pub const MULTI_MAX_STAKE_BASE: u64 = 50_000_000; // 50 USDC per slip
-pub const MULTI_MAX_PAYOUT_BASE: u64 = 100_000_000; // 100 USDC max payout
+pub const MULTI_MAX_PAYOUT_BASE: u64 = 1_000_000_000; // 1000 USDC max payout
 pub const MULTI_MAX_COMBINED_ODDS_MILLI: u32 = 1_000_000; // 1000x, display cap
 /// Borsh size of a MultiBet account: 62 byte header + 6 legs of 38 bytes.
-pub const MULTI_BET_LEN: usize = 290;
+pub const MULTI_BET_LEN: usize = 518; // 62 header + 12 legs x 38 bytes
 
 /// Multi bet status.
 pub const MULTI_STATUS_OPEN: u8 = 0;
@@ -382,7 +338,7 @@ pub const SIDE_NO: u8 = 2;
 /// Market account, 343 bytes Borsh.
 ///
 /// Field sizes: discriminator 8, creator 32, question 160, threshold 8,
-/// feed_id 32, close_ts 8, settle_deadline 8, grace_deadline 8,
+/// source_id 32, close_ts 8, settle_deadline 8, grace_deadline 8,
 /// total_yes 8, total_no 8, total_claimed 8, status 1, winning_side 1,
 /// resolved_price_micro 8, resolved_at 8, market_bump 1, vault_bump 1,
 /// reserved 35. Total: 343.
@@ -392,7 +348,7 @@ pub struct Market {
     pub creator: Pubkey,
     pub question: [u8; MAX_QUESTION_LEN],
     pub threshold_micro_usd: u64,
-    pub feed_id: [u8; 32],
+    pub source_id: [u8; 32],
     pub close_ts: i64,
     pub settle_deadline: i64,
     pub grace_deadline: i64,
@@ -418,7 +374,7 @@ impl Market {
         close_ts: i64,
         market_bump: u8,
         vault_bump: u8,
-        feed_id: [u8; 32],
+        source_id: [u8; 32],
     ) -> Self {
         let mut q = [0u8; MAX_QUESTION_LEN];
         q[..question.len()].copy_from_slice(question.as_bytes());
@@ -427,7 +383,7 @@ impl Market {
             creator,
             question: q,
             threshold_micro_usd,
-            feed_id,
+            source_id,
             close_ts,
             settle_deadline: close_ts + SETTLEMENT_WINDOW_SECS,
             grace_deadline: close_ts + GRACE_PERIOD_SECS,
@@ -515,7 +471,7 @@ impl Market {
         if (REALISED_VOL_MIN_BPS..=REALISED_VOL_MAX_BPS).contains(&stored) {
             stored as u64
         } else {
-            sigma_hourly_bps_for_feed(&self.feed_id)
+            sigma_hourly_bps_for_source(&self.source_id)
         }
     }
 
@@ -671,7 +627,7 @@ mod tests {
             1_796_371_200,
             255,
             254,
-            sol_usd_feed_id(),
+            source_id_for_market_id(5_000_000),
         );
         let bytes = borsh::to_vec(&m).unwrap();
         assert_eq!(bytes.len(), MARKET_LEN, "Market must be 343 bytes");
@@ -692,11 +648,17 @@ mod tests {
     }
 
     #[test]
-    fn multi_bet_borsh_size_is_290() {
+    fn multi_bet_borsh_size_is_518() {
         let legs = [
             MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 1810),
             MultiLeg::new(Pubkey::new_unique(), SIDE_NO, 1700),
             MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 1900),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
+            MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
             MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
             MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
             MultiLeg::new(Pubkey::new_unique(), SIDE_YES, 0),
@@ -710,7 +672,7 @@ mod tests {
             3,
         );
         let bytes = borsh::to_vec(&m).unwrap();
-        assert_eq!(bytes.len(), MULTI_BET_LEN, "MultiBet must be 290 bytes");
+        assert_eq!(bytes.len(), MULTI_BET_LEN, "MultiBet must be 518 bytes");
         assert_eq!(m.legs().len(), 3);
         assert!(!m.is_settled());
         assert_eq!(m.payout(), 58_140_000);
@@ -725,7 +687,7 @@ mod tests {
             1_796_371_200,
             255,
             254,
-            sol_usd_feed_id(),
+            source_id_for_market_id(5_000_000),
         );
         // Unset, 0, falls back to the hardcoded SOL sigma, 300 bps.
         assert_eq!(m.sigma_bps(), 0);
@@ -771,34 +733,104 @@ mod tests {
     }
 
     #[test]
-    fn feed_id_parses() {
-        assert_eq!(sol_usd_feed_id()[0], 0xef);
-        assert_eq!(sol_usd_feed_id()[31], 0x6d);
-        assert_eq!(eth_usd_feed_id()[0], 0xff);
-        assert_eq!(eth_usd_feed_id()[31], 0xce);
-        assert_eq!(btc_usd_feed_id()[0], 0xe6);
-        assert_eq!(btc_usd_feed_id()[31], 0x43);
+    fn source_id_parses() {
+        assert_eq!(source_id_str(&source_id_for_market_id(5_000_000)), "SOL");
+        assert_eq!(source_id_str(&source_id_for_market_id(15_000_000)), "ETH");
+        assert_eq!(source_id_str(&source_id_for_market_id(25_000_000)), "BTC");
+        assert_eq!(source_id_from_str("bitcoin")[0], b'b');
     }
 
     #[test]
-    fn feed_id_for_market_id_picks_eth_series() {
+    fn source_id_for_market_id_picks_eth_series() {
         // SOL series, old and house, stay SOL.
-        assert_eq!(feed_id_for_market_id(1998031), sol_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(5998031), sol_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(8020792), sol_usd_feed_id());
+        assert_eq!(source_id_for_market_id(1998031), source_id_from_str("SOL"));
+        assert_eq!(source_id_for_market_id(5998031), source_id_from_str("SOL"));
+        assert_eq!(source_id_for_market_id(8020792), source_id_from_str("SOL"));
         // ETH series 11 to 18M.
-        assert_eq!(feed_id_for_market_id(11999999), eth_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(15999999), eth_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(18000000), eth_usd_feed_id());
+        assert_eq!(source_id_for_market_id(11999999), source_id_from_str("ETH"));
+        assert_eq!(source_id_for_market_id(15999999), source_id_from_str("ETH"));
+        assert_eq!(source_id_for_market_id(18000000), source_id_from_str("ETH"));
         // BTC series 21 to 28M.
-        assert_eq!(feed_id_for_market_id(21999999), btc_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(25999999), btc_usd_feed_id());
-        assert_eq!(feed_id_for_market_id(28000000), btc_usd_feed_id());
+        assert_eq!(source_id_for_market_id(21999999), source_id_from_str("BTC"));
+        assert_eq!(source_id_for_market_id(25999999), source_id_from_str("BTC"));
+        assert_eq!(source_id_for_market_id(28000000), source_id_from_str("BTC"));
         // Unknown ids default to SOL, the old behaviour.
-        assert_eq!(feed_id_for_market_id(999), sol_usd_feed_id());
-        // Sigma follows the feed: BTC 0.008, ETH 0.010, SOL 0.030.
-        assert_eq!(sigma_hourly_bps_for_feed(&btc_usd_feed_id()), 80);
-        assert_eq!(sigma_hourly_bps_for_feed(&eth_usd_feed_id()), 100);
-        assert_eq!(sigma_hourly_bps_for_feed(&sol_usd_feed_id()), 300);
+        assert_eq!(source_id_for_market_id(999), source_id_from_str("SOL"));
+        // Sigma follows the source: BTC 0.008, ETH 0.010, SOL 0.030.
+        assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("BTC")), 80);
+        assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("ETH")), 100);
+        assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("SOL")), 300);
+    }
+}
+
+/// Config account: the limits, stored on chain so they can change
+/// without a redeploy. Created once by the keeper with
+/// CreateConfig, updated with UpdateConfig. Borsh size 121 bytes.
+#[derive(Debug, Clone, BorshSerialize, BorshDeserialize, PartialEq)]
+pub struct Config {
+    pub discriminator: [u8; 8],
+    pub admin: Pubkey,
+    pub keeper: Pubkey,
+    pub max_payout_base: u64,
+    pub max_single_stake_base: u64,
+    pub max_multi_legs: u8,
+    pub max_multi_stake_base: u64,
+    pub aggregate_max_liability_base: u64,
+    pub reserved: [u8; 16],
+}
+
+impl Config {
+    pub const DISCRIMINATOR: [u8; 8] = *b"AGORACFG";
+    pub fn new(admin: Pubkey, keeper: Pubkey) -> Self {
+        Self {
+            discriminator: Self::DISCRIMINATOR,
+            admin,
+            keeper,
+            max_payout_base: DEFAULT_MAX_PAYOUT_BASE,
+            max_single_stake_base: DEFAULT_MAX_SINGLE_STAKE_BASE,
+            max_multi_legs: DEFAULT_MAX_MULTI_LEGS,
+            max_multi_stake_base: DEFAULT_MAX_MULTI_STAKE_BASE,
+            aggregate_max_liability_base: DEFAULT_AGGREGATE_MAX_LIABILITY_BASE,
+            reserved: [0u8; 16],
+        }
+    }
+    pub fn config_pda(program_id: &Pubkey) -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[CONFIG_SEED], program_id)
+    }
+}
+
+/// Posted price account seed and size. One account per price
+/// source id, seeds ["price", source_id], written only by the
+/// keeper through PostPrice. 8 discriminator + 32 source id +
+/// 8 price micro USD + 8 price timestamp + 8 posted at = 64 bytes.
+pub const POSTED_PRICE_SEED: &[u8] = b"price";
+pub const POSTED_PRICE_LEN: usize = 64;
+
+/// A keeper posted price, stored on chain. The keeper fetches the
+/// CoinGecko price off chain and posts it here; bets, cash outs
+/// and resolves read it from this account, never from a caller
+/// supplied number, so a bettor cannot price their own bet.
+#[derive(Debug, Clone, BorshSerialize, BorshDeserialize, PartialEq)]
+pub struct PostedPriceAccount {
+    pub discriminator: [u8; 8],
+    pub source_id: [u8; 32],
+    pub price_micro_usd: i64,
+    pub price_ts: i64,
+    pub posted_at: i64,
+}
+
+impl PostedPriceAccount {
+    pub const DISCRIMINATOR: [u8; 8] = *b"AGORAPRC";
+    pub fn new(source_id: [u8; 32], price_micro_usd: i64, price_ts: i64, posted_at: i64) -> Self {
+        Self {
+            discriminator: Self::DISCRIMINATOR,
+            source_id,
+            price_micro_usd,
+            price_ts,
+            posted_at,
+        }
+    }
+    pub fn posted_price_pda(program_id: &Pubkey, source_id: &[u8; 32]) -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[POSTED_PRICE_SEED, source_id], program_id)
     }
 }

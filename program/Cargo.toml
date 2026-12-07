@@ -2,7 +2,7 @@
 name = "agora"
 version = "0.1.0"
 edition = "2021"
-description = "Yes/no USDC prediction market on Solana devnet, resolved automatically by the Pyth SOL/USD oracle"
+description = "Yes/no USDC prediction market on Solana devnet, settled on the CoinGecko price at close, posted on chain by the keeper"
 license = "MIT"
 
 [lib]

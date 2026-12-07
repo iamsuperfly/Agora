@@ -1,7 +1,7 @@
 // Agora multi bets (accumulators), step 5.
 // Pure functions, no dependencies, same maths as the program
 // (program/src/oracle.rs): leg odds multiply, payout is capped
-// at 100 USDC per slip, all legs must win, cash out is the
+// at 1000 USDC per slip, all legs must win, cash out is the
 // combined odds with the same 5 percent discount as a single
 // cash out. Do not use this file to settle anything: the program
 // locks the odds on chain at placement and pays from the pool.
@@ -10,7 +10,7 @@ export const MULTI_MIN_LEGS = 2;
 export const MULTI_MAX_LEGS = 6;
 export const MULTI_MIN_STAKE_USDC = 1;
 export const MULTI_MAX_STAKE_USDC = 50;
-export const MULTI_MAX_PAYOUT_USDC = 100;
+export const MULTI_MAX_PAYOUT_USDC = 1000;
 export const MULTI_CASHOUT_MULTIPLIER = 0.95;
 
 // Multi bet status, same numbering as the program.
@@ -51,7 +51,7 @@ export function combinedOdds(legOdds: number[]): number {
 }
 
 // Final payout for a slip: stake x combined odds, capped at
-// 100 USDC. The cap is per slip, it is not the pool target.
+// 1000 USDC. The cap is per slip, it is not the pool target.
 export function cappedPayoutUsdc(stakeUsdc: number, legOdds: number[]): number {
   if (stakeUsdc <= 0 || legOdds.length === 0) return 0;
   return Math.min(stakeUsdc * combinedOdds(legOdds), MULTI_MAX_PAYOUT_USDC);

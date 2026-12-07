@@ -1,15 +1,16 @@
 //! Solana prediction market program.
 //!
-//! Yes/no USDC prediction market on Solana devnet, resolved automatically
-//! by the Pyth SOL/USD oracle. No human resolver.
+//! Yes/no USDC prediction market on Solana devnet, settled on the
+//! CoinGecko price at close, posted on chain by the keeper. No
+//! human resolver, no on-chain oracle account.
 //!
 //! Program ID (devnet, generated for this project; the deploy keypair is
 //! `hidden_files/program-keypair.json`, local only, never in the repo):
 //! 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
 //!
-//! Eleven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Thirteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
 //! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
-//! WithdrawPool.
+//! WithdrawPool, CreateConfig, UpdateConfig.
 //! Full spec, account layouts, seeds and deploy steps: SPEC.md and README.md.
 
 #![allow(unexpected_cfgs)]

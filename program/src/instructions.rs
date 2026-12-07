@@ -1,8 +1,9 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Eleven instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Fourteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
 //! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
-//! WithdrawPool. Account order for each instruction is
+//! WithdrawPool, CreateConfig, UpdateConfig, PostPrice. Account order
+//! for each instruction is
 //! documented in SPEC.md and in the frontend
 //! (`frontend/src/lib/solana.ts` builds the same order).
 //!
@@ -27,19 +28,21 @@ use solana_program::{
 
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
-    aggregate_cap_exceeded, cashout_payout, combined_odds_milli, combined_odds_raw_milli,
-    house_claim_payout, house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
-    multi_claim_outcome, validate_price_update, validate_price_update_with_max_age,
-    validate_settlement_price, MultiClaimOutcome,
+    cashout_payout, combined_odds_milli, combined_odds_raw_milli, house_claim_payout,
+    house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
+    multi_claim_outcome, posted_price_from_account, validate_settlement_price,
+    MultiClaimOutcome,
 };
 use crate::state::{
-    sibling_market_ids, Market, MultiBet, MultiLeg, Position, HOUSE_LAST_MIN_SECS,
-    HOUSE_MAX_BET_BASE, HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE, HOUSE_SEED,
-    MARKET_LEN, MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS, MAX_QUESTION_LEN, MODE_HOUSE,
-    MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON, MULTI_MAX_LEGS,
-    MULTI_MAX_STAKE_BASE, MULTI_MIN_LEGS, MULTI_MIN_STAKE_BASE, MULTI_SEED,
-    MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED, feed_id_for_market_id, MULTI_STATUS_LOST,
-    MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN, POSITION_SEED, SIDE_NO, SIDE_YES,
+    sibling_market_ids, source_id_for_market_id, Config, Market, MultiBet, MultiLeg,
+    Position, PostedPriceAccount, CONFIG_LEN, CONFIG_SEED, HOUSE_LAST_MIN_SECS,
+    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE, HOUSE_SEED, MARKET_LEN,
+    MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS, MAX_POSTED_PRICE_AGE_SECS,
+    MAX_QUESTION_LEN, MODE_HOUSE, MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID,
+    MULTI_LEG_WON, MULTI_MAX_LEGS, MULTI_MIN_LEGS,
+    MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
+    MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
+    POSITION_SEED, POSTED_PRICE_LEN, POSTED_PRICE_SEED, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
@@ -65,17 +68,21 @@ pub enum PredictionMarketInstruction {
         sigma_bps: u32,
     },
     /// Bet on a side. Args: side (1 Yes, 2 No), amount in USDC base units (6 decimals).
-    /// House mode takes two extra trailing accounts after rent: the Pyth
-    /// price update account, then the HousePool token account, then
+    /// House mode takes trailing accounts after rent: the keeper
+    /// posted price account for the market asset, then the
+    /// HousePool token account, then the config account, then
     /// the three sibling market accounts for the aggregate
     /// exposure cap, fix 3, 5 Dec 2026, in the order
     /// sibling_market_ids returns them: the other three durations
     /// of the same asset, same creator. The program derives their
     /// PDAs and reads the aggregate book from them, so a loaded
     /// sibling cannot be omitted. A market with no series
-    /// siblings takes no sibling accounts.
+    /// siblings takes no sibling accounts. The price is read
+    /// from the posted price account, never from the caller.
     PlaceBet { side: u8, amount: u64 },
-    /// Resolve with the Pyth price of the market asset. No args.
+    /// Resolve on the CoinGecko close price posted by the keeper.
+    /// No args. Accounts: resolver (the keeper, signer), market,
+    /// posted price account for the market asset.
     Resolve,
     /// Cancel after the 7-day grace period. No args.
     CancelStale,
@@ -86,7 +93,7 @@ pub enum PredictionMarketInstruction {
     /// Cash out early, house mode only. Sell your position back to the
     /// house before close, at the current odds, minus a 5 percent cut.
     /// Accounts: bettor, market, position, payout pool, bettor token
-    /// account, token program, Pyth price update account, then the
+    /// account, token program, keeper posted price account, then the
     /// three sibling market accounts for the aggregate book, fix 3,
     /// 5 Dec 2026, same order as PlaceBet. The current odds read
     /// the aggregate book with this position's own capped payout
@@ -99,16 +106,16 @@ pub enum PredictionMarketInstruction {
     /// Place a multi bet (accumulator). Args: slip id (u64), stake
     /// in USDC base units, legs as a list of (market, side).
     /// One slip, one stake, combined odds multiply, max payout
-    /// 100 USDC. House mode only, all legs must be on open house
+    /// 1000 USDC. House mode only, all legs must be on open house
     /// markets. Accounts: bettor, multi PDA, bettor token account,
-    /// HousePool, token program, SystemProgram, rent, then one
-    /// Pyth price update account per leg, in leg order, then one
-    /// market account per leg, in leg order. One price account
-    /// per leg is what lets a slip mix SOL, ETH and BTC legs: each
-    /// leg is priced against its own asset price, checked
-    /// against that leg market's stored feed id. After the leg
-    /// markets come the sibling market accounts for the aggregate
-    /// exposure cap, fix 3, 5 Dec 2026, in the order
+    /// HousePool, token program, SystemProgram, rent, config,
+    /// then one keeper posted price account per leg, in leg
+    /// order, then one market account per leg, in leg order. One
+    /// price account per leg is what lets a slip mix SOL, ETH and
+    /// BTC legs: each leg is priced against its own asset price,
+    /// checked against that leg market's stored source id. After
+    /// the leg markets come the sibling market accounts for the
+    /// aggregate exposure cap, fix 3, 5 Dec 2026, in the order
     /// multi_expected_siblings returns them: the sibling markets
     /// of the leg assets that are not themselves a leg market.
     /// Each leg is priced from the aggregate book of its asset,
@@ -130,7 +137,7 @@ pub enum PredictionMarketInstruction {
     /// leg market is still open. The house buys the whole slip
     /// back at the current combined odds, minus a 5 percent cut.
     /// Accounts: bettor, multi PDA, HousePool, bettor token
-    /// account, token program, then one Pyth price update
+    /// account, token program, then one keeper posted price
     /// account per leg, in leg order, then one market account
     /// per leg, then the sibling market accounts for the
     /// aggregate book, fix 3, 5 Dec 2026, in the order
@@ -147,6 +154,34 @@ pub enum PredictionMarketInstruction {
     /// Accounts: authority (signer), HousePool, destination
     /// token account, token program, ProgramData account.
     WithdrawPool { amount: u64 },
+    /// Create the config account holding the limits. Only the
+    /// keeper can call it. Accounts: keeper (signer, payer),
+    /// config PDA, SystemProgram, rent sysvar. No args.
+    CreateConfig,
+    /// Update the limits in the config account. Only the config
+    /// admin can call it. A value of 0 keeps the current value,
+    /// except max_multi_legs, where 0 also keeps the current
+    /// value. Args: max payout, max single stake, max multi
+    /// legs, max multi stake, aggregate max liability, all in
+    /// USDC base units except max multi legs, which is a count.
+    /// Accounts: admin (signer), config PDA.
+    UpdateConfig {
+        max_payout_base: u64,
+        max_single_stake_base: u64,
+        max_multi_legs: u8,
+        max_multi_stake_base: u64,
+        aggregate_max_liability_base: u64,
+    },
+    /// Post a CoinGecko price on chain. Only the keeper can call
+    /// it. Args: price in micro USD, unix time the price is for,
+    /// source id (the CoinGecko id, zero padded to 32 bytes).
+    /// Accounts: keeper (signer, payer), config PDA, posted
+    /// price PDA, SystemProgram, rent sysvar.
+    PostPrice {
+        price_micro_usd: i64,
+        price_ts: i64,
+        source_id: [u8; 32],
+    },
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -199,7 +234,219 @@ pub fn process_instruction(
         PredictionMarketInstruction::WithdrawPool { amount } => {
             withdraw_pool(program_id, accounts, amount)
         }
+        PredictionMarketInstruction::CreateConfig => create_config(program_id, accounts),
+        PredictionMarketInstruction::UpdateConfig {
+            max_payout_base,
+            max_single_stake_base,
+            max_multi_legs,
+            max_multi_stake_base,
+            aggregate_max_liability_base,
+        } => update_config(
+            program_id,
+            accounts,
+            max_payout_base,
+            max_single_stake_base,
+            max_multi_legs,
+            max_multi_stake_base,
+            aggregate_max_liability_base,
+        ),
+        PredictionMarketInstruction::PostPrice {
+            price_micro_usd,
+            price_ts,
+            source_id,
+        } => post_price(program_id, accounts, price_micro_usd, price_ts, source_id),
     }
+}
+
+/// Load the config account, checking it is the config PDA and
+/// that it is initialised. Every instruction that reads limits
+/// takes the config account and calls this.
+fn load_config(program_id: &Pubkey, account: &AccountInfo) -> Result<Config, ProgramError> {
+    let (expected, _bump) = Config::config_pda(program_id);
+    if *account.key != expected {
+        return Err(PredictionMarketError::BadConfig.into());
+    }
+    let data = account.try_borrow_data()?;
+    if data.len() < CONFIG_LEN {
+        return Err(PredictionMarketError::BadConfig.into());
+    }
+    let config = Config::try_from_slice(&data[..CONFIG_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
+    if config.discriminator != Config::DISCRIMINATOR {
+        return Err(PredictionMarketError::BadConfig.into());
+    }
+    Ok(config)
+}
+
+fn save_config(account: &AccountInfo, config: &Config) -> ProgramResult {
+    let mut data = account.try_borrow_mut_data()?;
+    config
+        .serialize(&mut &mut data[..CONFIG_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
+    Ok(())
+}
+
+/// Create the config account. Only the keeper wallet can do it,
+/// and it can only be created once.
+fn create_config(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let keeper = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+    let _rent_account = next_account_info(iter)?;
+    if !keeper.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if *keeper.key != crate::state::keeper_pubkey() {
+        return Err(PredictionMarketError::BadKeeper.into());
+    }
+    let (config_pda, bump) = Config::config_pda(program_id);
+    if *config_account.key != config_pda {
+        return Err(PredictionMarketError::BadConfig.into());
+    }
+    if config_account.lamports() != 0 {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let bump_arr = [bump];
+    let seeds: [&[u8]; 2] = [CONFIG_SEED, &bump_arr];
+    create_pda_account(
+        keeper,
+        config_account,
+        system_program,
+        program_id,
+        &seeds,
+        CONFIG_LEN,
+    )?;
+    let config = Config::new(*keeper.key, *keeper.key);
+    save_config(config_account, &config)?;
+    msg!(
+        "Config created: max payout {} base units, max single stake {}, max multi legs {}",
+        config.max_payout_base,
+        config.max_single_stake_base,
+        config.max_multi_legs
+    );
+    Ok(())
+}
+
+/// Update the limits in the config account. Only the config
+/// admin can do it. A value of 0 keeps the current value.
+fn update_config(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    max_payout_base: u64,
+    max_single_stake_base: u64,
+    max_multi_legs: u8,
+    max_multi_stake_base: u64,
+    aggregate_max_liability_base: u64,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    if !admin.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if max_payout_base != 0 {
+        if max_payout_base < 1_000_000 {
+            return Err(PredictionMarketError::InvalidAmount.into());
+        }
+        config.max_payout_base = max_payout_base;
+    }
+    if max_single_stake_base != 0 {
+        if max_single_stake_base < 1_000_000 {
+            return Err(PredictionMarketError::InvalidAmount.into());
+        }
+        config.max_single_stake_base = max_single_stake_base;
+    }
+    if max_multi_legs != 0 {
+        if !(MULTI_MIN_LEGS as u8..=12).contains(&max_multi_legs) {
+            return Err(PredictionMarketError::InvalidLegCount.into());
+        }
+        config.max_multi_legs = max_multi_legs;
+    }
+    if max_multi_stake_base != 0 {
+        if max_multi_stake_base < 1_000_000 {
+            return Err(PredictionMarketError::InvalidAmount.into());
+        }
+        config.max_multi_stake_base = max_multi_stake_base;
+    }
+    if aggregate_max_liability_base != 0 {
+        if aggregate_max_liability_base < 1_000_000 {
+            return Err(PredictionMarketError::InvalidAmount.into());
+        }
+        config.aggregate_max_liability_base = aggregate_max_liability_base;
+    }
+    save_config(config_account, &config)?;
+    msg!("Config updated");
+    Ok(())
+}
+
+/// Post a CoinGecko price on chain. Only the keeper can do it.
+/// The price is bound to its source id by the PDA seeds, and
+/// to its timestamp by the stored price_ts. Callers read this
+/// account and check freshness and, for settlement, that the
+/// price_ts is the market close.
+fn post_price(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    price_micro_usd: i64,
+    price_ts: i64,
+    source_id: [u8; 32],
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let keeper = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let price_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+    let _rent_account = next_account_info(iter)?;
+    if !keeper.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if *keeper.key != crate::state::keeper_pubkey() {
+        return Err(PredictionMarketError::BadKeeper.into());
+    }
+    let config = load_config(program_id, config_account)?;
+    if config.keeper != *keeper.key {
+        return Err(PredictionMarketError::BadKeeper.into());
+    }
+    if price_micro_usd <= 0 || price_ts <= 0 {
+        return Err(PredictionMarketError::PostedPriceNonPositive.into());
+    }
+    let clock = Clock::get()?;
+    if price_ts > clock.unix_timestamp {
+        return Err(PredictionMarketError::PostedPriceTimestampOutOfRange.into());
+    }
+    let (price_pda, bump) = PostedPriceAccount::posted_price_pda(program_id, &source_id);
+    if *price_account.key != price_pda {
+        return Err(PredictionMarketError::PostedPriceInvalid.into());
+    }
+    let posted = PostedPriceAccount::new(source_id, price_micro_usd, price_ts, clock.unix_timestamp);
+    if price_account.lamports() == 0 {
+        let bump_arr = [bump];
+        let seeds: [&[u8]; 3] = [POSTED_PRICE_SEED, &source_id, &bump_arr];
+        create_pda_account(
+            keeper,
+            price_account,
+            system_program,
+            program_id,
+            &seeds,
+            POSTED_PRICE_LEN,
+        )?;
+    }
+    let mut data = price_account.try_borrow_mut_data()?;
+    posted
+        .serialize(&mut &mut data[..POSTED_PRICE_LEN])
+        .map_err(|_| ProgramError::InvalidAccountData)?;
+    msg!(
+        "Price posted: source {} price {} micro USD at {}",
+        crate::state::source_id_str(&source_id),
+        price_micro_usd,
+        price_ts
+    );
+    Ok(())
 }
 
 /// Market PDA for a creator and a market id, seeds
@@ -277,7 +524,7 @@ fn sum_sibling_liabilities(
 /// that are not themselves a leg market, as PDAs under that
 /// leg market's creator, in leg order then duration order,
 /// deduped. The caller passes them after the leg markets, in
-/// this order. Each entry carries the feed id of the asset it
+/// this order. Each entry carries the source id of the asset it
 /// belongs to, so the caller can sum the aggregate per asset.
 fn multi_expected_siblings(
     program_id: &Pubkey,
@@ -294,7 +541,7 @@ fn multi_expected_siblings(
             if expected.iter().any(|(p, _)| *p == pda) {
                 continue;
             }
-            expected.push((pda, market.feed_id));
+            expected.push((pda, market.source_id));
         }
     }
     expected
@@ -538,10 +785,10 @@ fn create_market(
         ],
     )?;
 
-    // The feed id follows the market id: ETH series bases
-    // 11000000 to 18000000 get the ETH feed, BTC series bases
-    // 21000000 to 28000000 get the BTC feed, everything else
-    // gets SOL, the old behaviour. The feed id is stored on
+    // The source id follows the market id: ETH series bases
+    // 11000000 to 18000000 get the ETH source, BTC series bases
+    // 21000000 to 28000000 get the BTC source, everything else
+    // gets SOL, the old behaviour. The source id is stored on
     // the market, offset 208, 32 bytes, and every price check
     // after creation reads it from there, never a fixed value.
     // No instruction change, no market size change.
@@ -552,7 +799,7 @@ fn create_market(
         close_ts,
         market_bump,
         vault_bump,
-        feed_id_for_market_id(id),
+        source_id_for_market_id(id),
     );
     market.set_id(id);
     market.set_mode(mode);
@@ -598,9 +845,11 @@ fn place_bet(
     let _token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
     let _rent_account = next_account_info(iter)?;
-    // House mode only, trailing accounts: Pyth price update, HousePool.
-    let price_update = iter.next();
+    // House mode only, trailing accounts: keeper posted price
+    // account, HousePool, config, then siblings.
+    let price_account = iter.next();
     let house_pool = iter.next();
+    let config_account = iter.next();
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -620,24 +869,28 @@ fn place_bet(
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
 
     // Max bet, on chain odds, pool solvency. The only per bet
-    // safety is the 100 USDC payout cap, decided 4 Dec 2026:
-    // there is no per market net liability cap and no per market
-    // total stakes cap. A bet is refused only if the pool cannot
-    // cover its capped payout after the stake lands in the pool.
-    // Fix 3, 5 Dec 2026, adds the aggregate exposure cap on top:
-    // 150 USDC per asset per direction across all four open
-    // markets of that asset, checked below after the odds lock.
+    // safety is the 1000 USDC payout cap, decided 4 Dec 2026 and
+    // raised for Agora: there is no per market net liability cap
+    // and no per market total stakes cap. A bet is refused only
+    // if the pool cannot cover its capped payout after the stake
+    // lands in the pool. Fix 3, 5 Dec 2026, adds the aggregate
+    // exposure cap on top: 150 USDC per asset per direction
+    // across all four open markets of that asset, checked below
+    // after the odds lock. The caps live in the config account,
+    // not in the code, so they can change without a redeploy.
     let time_left = market.close_ts - clock.unix_timestamp;
+    let price_account = price_account.ok_or(PredictionMarketError::PostedPriceInvalid)?;
+    let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
+    let config_account = config_account.ok_or(PredictionMarketError::BadConfig)?;
+    let config = load_config(program_id, config_account)?;
     let max_bet = if time_left < HOUSE_LAST_MIN_SECS {
         HOUSE_MAX_BET_LAST_MIN_BASE
     } else {
-        HOUSE_MAX_BET_BASE
+        config.max_single_stake_base
     };
     if amount > max_bet {
         return Err(PredictionMarketError::MaxBetExceeded.into());
     }
-    let price_account = price_update.ok_or(PredictionMarketError::OracleFeedMismatch)?;
-    let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
     let (house_pda, _bump) = house_pda(program_id);
     if *pool.key != house_pda {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -660,8 +913,17 @@ fn place_bet(
     )?;
     let agg_yes = market.yes_liability().saturating_add(sib_yes);
     let agg_no = market.no_liability().saturating_add(sib_no);
+    let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
+    if *price_account.key != price_pda {
+        return Err(PredictionMarketError::PostedPriceInvalid.into());
+    }
     let price_data = price_account.try_borrow_data()?;
-    let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
+    let price = posted_price_from_account(
+        &price_data,
+        &market.source_id,
+        clock.unix_timestamp,
+        MAX_POSTED_PRICE_AGE_SECS,
+    )?;
     let locked_odds_milli = house_odds_milli_with_sigma(
         price.price_micro_usd,
         market.threshold_micro_usd,
@@ -673,13 +935,13 @@ fn place_bet(
     )?;
     // Pool solvency, on the capped payout only: after this stake
     // lands in the pool, the pool must cover the capped payouts
-    // owed on the winning side. A 5 USDC bet at 50x owes 100
-    // capped, not 250, so that is what the pool must cover.
+    // owed on the winning side. A 20 USDC bet at 50x owes 1000
+    // capped, not more, so that is what the pool must cover.
     let capped_payout = std::cmp::min(
         (amount as u128)
             .saturating_mul(locked_odds_milli as u128)
             .saturating_div(1000) as u64,
-        HOUSE_MAX_PAYOUT_BASE,
+        config.max_payout_base,
     );
     // Aggregate exposure cap, fix 3, 5 Dec 2026: this bet is
     // refused when the aggregate liability already owed on its
@@ -687,7 +949,7 @@ fn place_bet(
     // add goes past 150 USDC. The market stays open for bets
     // on the other side. Exactly at the cap is allowed.
     let agg_side = if side == SIDE_YES { agg_yes } else { agg_no };
-    if aggregate_cap_exceeded(agg_side, capped_payout) {
+    if agg_side.saturating_add(capped_payout) > config.aggregate_max_liability_base {
         return Err(PredictionMarketError::AggregateExposureCapExceeded.into());
     }
     let new_liability = match side {
@@ -787,7 +1049,7 @@ fn place_bet(
             (amount as u128)
                 .saturating_mul(locked_odds_milli as u128)
                 .saturating_div(1000) as u64,
-            HOUSE_MAX_PAYOUT_BASE,
+            config.max_payout_base,
         );
         market.set_yes_liability(
             market
@@ -808,7 +1070,7 @@ fn place_bet(
             (amount as u128)
                 .saturating_mul(locked_odds_milli as u128)
                 .saturating_div(1000) as u64,
-            HOUSE_MAX_PAYOUT_BASE,
+            config.max_payout_base,
         );
         market.set_no_liability(
             market
@@ -842,14 +1104,17 @@ fn place_bet(
 }
 
 
-fn resolve(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+fn resolve(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let iter = &mut accounts.iter();
     let resolver = next_account_info(iter)?;
     let market_account = next_account_info(iter)?;
-    let price_update = next_account_info(iter)?;
+    let price_account = next_account_info(iter)?;
 
     if !resolver.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
+    }
+    if *resolver.key != crate::state::keeper_pubkey() {
+        return Err(PredictionMarketError::BadKeeper.into());
     }
     let mut market = load_market(market_account)?;
     match market.status {
@@ -861,20 +1126,27 @@ fn resolve(_program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     if clock.unix_timestamp < market.close_ts {
         return Err(PredictionMarketError::TooEarlyToResolve.into());
     }
-    let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
-    // Settlement pinning, first-crossing rule, 6 Dec 2026:
-    // only the first Pyth update at or after close settles
-    // the market, prev_publish_time below close and
-    // publish_time at or after close. The keeper fetches that
-    // update from Hermes and posts its signed VAA, so the
-    // price_update account here is the posted pull account,
-    // not a push feed account. A price published before close
-    // fails OraclePriceTooOld, a later update fails
-    // SettlementPriceNotFirst. If the first update is missed,
-    // the market stays open until the grace period ends, then
-    // it can be cancelled.
-    validate_settlement_price(&price, market.close_ts)?;
+    // Settlement pinning: only the CoinGecko price at close
+    // settles the market, price_ts at or after close and no more
+    // than 300 seconds after it, posted fresh. The keeper posts
+    // that close price, so the price account here is the posted
+    // price account for the market asset, not an oracle account.
+    // A price from before close fails PostedPriceTooOld, a later
+    // price fails SettlementPriceNotFirst. If the close price is
+    // missed, the market stays open until the grace period ends,
+    // then it can be cancelled.
+    let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
+    if *price_account.key != price_pda {
+        return Err(PredictionMarketError::PostedPriceInvalid.into());
+    }
+    let price_data = price_account.try_borrow_data()?;
+    let price = posted_price_from_account(
+        &price_data,
+        &market.source_id,
+        clock.unix_timestamp,
+        MAX_POSTED_PRICE_AGE_SECS,
+    )?;
+    validate_settlement_price(&price, market.close_ts, clock.unix_timestamp)?;
 
     market.winning_side = if price.price_micro_usd > market.threshold_micro_usd as i64 {
         SIDE_YES
@@ -1004,7 +1276,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let pool_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
-    let price_update = next_account_info(iter)?;
+    let price_account = next_account_info(iter)?;
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1028,7 +1300,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
 
-    // Current odds, computed on chain from the live Pyth price, time
+    // Current odds, computed on chain from the live CoinGecko price, time
     // left and liability skew, same formula as PlaceBet. The frontend
     // shows the same number, but the program never trusts it.
     // Cash out v2, 5 Dec 2026: the bettor's own capped payout is
@@ -1040,14 +1312,21 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // equals current when nothing moved, and immediate cash out
     // is 0.95 x stake, never more.
     // Cash out v3, 5 Dec 2026: the price for a cash out must be
-    // at most 120 seconds old, per asset. The 600 second resolve
-    // limit is far too lax for a live price trade: an ETH push
-    // feed went 246 seconds between publishes the same day and
-    // the jump after it made a cash out preview wrong by 68
-    // percent. A stale price fails here with CashoutPriceStale,
-    // cash out is paused, never priced on a stale figure.
-    let price_data = price_update.try_borrow_data()?;
-    let price = validate_price_update_with_max_age(price_update.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
+    // at most 300 seconds old, per asset. The 600 second resolve
+    // limit is far too lax for a live price trade. A stale price
+    // fails here with CashoutPriceStale, cash out is paused,
+    // never priced on a stale figure.
+    let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
+    if *price_account.key != price_pda {
+        return Err(PredictionMarketError::PostedPriceInvalid.into());
+    }
+    let price_data = price_account.try_borrow_data()?;
+    let price = posted_price_from_account(
+        &price_data,
+        &market.source_id,
+        clock.unix_timestamp,
+        MAX_CASHOUT_PRICE_AGE_SECS,
+    )?;
     let time_left = market.close_ts - clock.unix_timestamp;
     // Inventory skew, fix 2, 5 Dec 2026: current odds exclude
     // this position's own capped payout from its side liability,
@@ -1319,10 +1598,11 @@ fn place_multi_bet(
     let _token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
     let _rent_account = next_account_info(iter)?;
-    // One Pyth price update account per leg, in leg order, then
+    let config_account = next_account_info(iter)?;
+    // One keeper posted price account per leg, in leg order, then
     // one market account per leg, in leg order. Each leg is
     // priced against its own asset price, checked against that
-    // leg market's stored feed id, so a slip can mix SOL and
+    // leg market's stored source id, so a slip can mix SOL and
     // ETH and BTC legs. Two legs on the same asset pass the same price
     // account twice, which is fine, it is read only.
     let rest: &[AccountInfo] = iter.as_slice();
@@ -1347,10 +1627,14 @@ fn place_multi_bet(
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
     }
+    let config = load_config(program_id, config_account)?;
     if legs.len() < MULTI_MIN_LEGS || legs.len() > MULTI_MAX_LEGS {
         return Err(PredictionMarketError::InvalidLegCount.into());
     }
-    if stake < MULTI_MIN_STAKE_BASE || stake > MULTI_MAX_STAKE_BASE {
+    if legs.len() > config.max_multi_legs as usize {
+        return Err(PredictionMarketError::InvalidLegCount.into());
+    }
+    if stake < MULTI_MIN_STAKE_BASE || stake > config.max_multi_stake_base {
         return Err(PredictionMarketError::MultiStakeExceeded.into());
     }
     if price_accounts.len() != legs.len() || market_accounts.len() != legs.len() {
@@ -1420,17 +1704,17 @@ fn place_multi_bet(
         let (y, n) = sibling_liabilities(&sibling_accounts[i], pda, clock.unix_timestamp)?;
         sibling_labs.push((*feed, y, n));
     }
-    let aggregate_for_feed = |feed: &[u8; 32]| -> (u64, u64) {
+    let aggregate_for_source = |source: &[u8; 32]| -> (u64, u64) {
         let mut yes = 0u64;
         let mut no = 0u64;
         for market in markets.iter() {
-            if market.feed_id == *feed {
+            if market.source_id == *source {
                 yes = yes.saturating_add(market.yes_liability());
                 no = no.saturating_add(market.no_liability());
             }
         }
         for (f, y, n) in sibling_labs.iter() {
-            if f == feed {
+            if f == source {
                 yes = yes.saturating_add(*y);
                 no = no.saturating_add(*n);
             }
@@ -1449,10 +1733,19 @@ fn place_multi_bet(
     for (i, leg) in legs.iter().enumerate() {
         let market = &markets[i];
         let price_account = &price_accounts[i];
+        let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
+        if *price_account.key != price_pda {
+            return Err(PredictionMarketError::PostedPriceInvalid.into());
+        }
         let price_data = price_account.try_borrow_data()?;
-        let price = validate_price_update(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id)?;
+        let price = posted_price_from_account(
+            &price_data,
+            &market.source_id,
+            clock.unix_timestamp,
+            MAX_POSTED_PRICE_AGE_SECS,
+        )?;
         let time_left = market.close_ts - clock.unix_timestamp;
-        let (agg_yes, agg_no) = aggregate_for_feed(&market.feed_id);
+        let (agg_yes, agg_no) = aggregate_for_source(&market.source_id);
         let odds = house_odds_milli_with_sigma(
             price.price_micro_usd,
             market.threshold_micro_usd,
@@ -1465,21 +1758,21 @@ fn place_multi_bet(
         leg_odds.push(odds);
     }
 
-    // Combined odds multiply, payout is capped at 100 USDC, the
-    // only safety. A slip that would pay 250 USDC pays 100 capped.
+    // Combined odds multiply, payout is capped at 1000 USDC, the
+    // only safety. A slip that would pay more pays 1000 capped.
     let combined = combined_odds_milli(&leg_odds);
     let capped_payout = multi_capped_payout(stake, &leg_odds);
 
     // Cash out v3, 5 Dec 2026: a slip whose uncapped combined
-    // odds are over 100x has no legal stake, the useful max
-    // stake 100 divided by combined falls below the 1 USDC
+    // odds are over 1000x has no legal stake, the useful max
+    // stake 1000 divided by combined falls below the 1 USDC
     // minimum. The frontend gate used preview odds from when
     // legs were added, the program locks live odds at placement,
     // they diverged, and a 2961x slip placed on 5 Dec 2026
     // after the cap fix was live. This check is on the locked
     // odds, so it cannot be bypassed from the frontend. A
-    // combined of exactly 100x still fits a 1 USDC stake.
-    if combined_odds_raw_milli(&leg_odds) > 100_000 {
+    // combined of exactly 1000x still fits a 1 USDC stake.
+    if combined_odds_raw_milli(&leg_odds) > 1_000_000 {
         return Err(PredictionMarketError::MultiCombinedOddsTooHigh.into());
     }
 
@@ -1492,15 +1785,15 @@ fn place_multi_bet(
     // aggregate singles read, so a slip cannot push the book
     // over the cap and leave singles blocked behind it.
     for (i, leg) in legs.iter().enumerate() {
-        let feed = markets[i].feed_id;
+        let source = markets[i].source_id;
         let count = legs
             .iter()
             .enumerate()
-            .filter(|(j, l)| markets[*j].feed_id == feed && l.side == leg.side)
+            .filter(|(j, l)| markets[*j].source_id == source && l.side == leg.side)
             .count() as u64;
-        let (agg_yes, agg_no) = aggregate_for_feed(&feed);
+        let (agg_yes, agg_no) = aggregate_for_source(&source);
         let agg_side = if leg.side == SIDE_YES { agg_yes } else { agg_no };
-        if aggregate_cap_exceeded(agg_side, capped_payout.saturating_mul(count)) {
+        if agg_side.saturating_add(capped_payout.saturating_mul(count)) > config.aggregate_max_liability_base {
             return Err(PredictionMarketError::AggregateExposureCapExceeded.into());
         }
     }
@@ -1576,6 +1869,12 @@ fn place_multi_bet(
         MULTI_BET_LEN,
     )?;
     let mut stored_legs = [
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
+        MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
         MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
         MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
         MultiLeg::new(Pubkey::default(), SIDE_YES, 0),
@@ -1751,11 +2050,11 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     let pool_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
-    // One Pyth price update account per leg, in leg order, then
+    // One keeper posted price account per leg, in leg order, then
     // one market account per leg. The split needs the leg count,
     // which is read from the multi account below, before the
     // count check. Each open leg is priced against its own asset
-    // price, checked against that leg market's stored feed id,
+    // price, checked against that leg market's stored source id,
     // so a mixed SOL, ETH and BTC slip cashes out correctly. Two legs
     // on the same asset pass the same price account twice, which
     // is fine, it is read only.
@@ -1820,17 +2119,17 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
         let (y, n) = sibling_liabilities(&sibling_accounts[i], pda, clock.unix_timestamp)?;
         sibling_labs.push((*feed, y, n));
     }
-    let aggregate_for_feed = |feed: &[u8; 32]| -> (u64, u64) {
+    let aggregate_for_source = |source: &[u8; 32]| -> (u64, u64) {
         let mut yes = 0u64;
         let mut no = 0u64;
         for market in markets.iter() {
-            if market.feed_id == *feed {
+            if market.source_id == *source {
                 yes = yes.saturating_add(market.yes_liability());
                 no = no.saturating_add(market.no_liability());
             }
         }
         for (f, y, n) in sibling_labs.iter() {
-            if f == feed {
+            if f == source {
                 yes = yes.saturating_add(*y);
                 no = no.saturating_add(*n);
             }
@@ -1883,16 +2182,25 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 }
                 // Each open leg is priced against its own asset:
                 // the price account at the same index, validated
-                // against this leg market's stored feed id.
+                // against this leg market's stored source id.
                 // Cash out v3, 5 Dec 2026: the price for a cash
-                // out must be at most 120 seconds old, per leg
+                // out must be at most 300 seconds old, per leg
                 // asset. A stale price fails with
                 // CashoutPriceStale, the whole slip waits, it is
                 // never priced on a stale figure. Resolved legs
                 // need no price, they are already settled.
                 let price_account = &price_accounts[i];
+                let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
+                if *price_account.key != price_pda {
+                    return Err(PredictionMarketError::PostedPriceInvalid.into());
+                }
                 let price_data = price_account.try_borrow_data()?;
-                let price = validate_price_update_with_max_age(price_account.owner, &price_data, clock.unix_timestamp, &market.feed_id, MAX_CASHOUT_PRICE_AGE_SECS)?;
+                let price = posted_price_from_account(
+                    &price_data,
+                    &market.source_id,
+                    clock.unix_timestamp,
+                    MAX_CASHOUT_PRICE_AGE_SECS,
+                )?;
                 let time_left = market.close_ts - clock.unix_timestamp;
                 // Inventory skew, fix 2, 5 Dec 2026, read from
                 // the aggregate book for the leg asset, fix 3:
@@ -1903,13 +2211,13 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 // is the capped payout times the number of legs
                 // on this asset and side, not once. Excluded,
                 // locked equals current when nothing moved.
-                let (agg_yes, agg_no) = aggregate_for_feed(&market.feed_id);
+                let (agg_yes, agg_no) = aggregate_for_source(&market.source_id);
                 let legs_on_asset_side = multi
                     .legs()
                     .iter()
                     .enumerate()
                     .filter(|(j, l)| {
-                        markets[*j].feed_id == market.feed_id && l.side == leg_side
+                        markets[*j].source_id == market.source_id && l.side == leg_side
                     })
                     .count() as u64;
                 let own_in_agg = multi
@@ -2085,6 +2393,15 @@ mod encoding_tests {
         assert_eq!(claim, vec![8u8]);
         let cashout = borsh::to_vec(&PredictionMarketInstruction::CashOutMulti).unwrap();
         assert_eq!(cashout, vec![9u8]);
+        let create_config = borsh::to_vec(&PredictionMarketInstruction::CreateConfig).unwrap();
+        assert_eq!(create_config, vec![11u8]);
+        let post_price = borsh::to_vec(&PredictionMarketInstruction::PostPrice {
+            price_micro_usd: 66_000_000,
+            price_ts: 1_796_500_000,
+            source_id: [0u8; 32],
+        })
+        .unwrap();
+        assert_eq!(post_price[0], 13);
     }
 
     #[test]

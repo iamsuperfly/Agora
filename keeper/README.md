@@ -14,7 +14,7 @@ Series, one per duration:
 - 4h, 14400 seconds, base id 3000000
 - 1d, 86400 seconds, base id 4000000
 
-Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UTC epoch boundaries. Question = Will SOL close above $X in 30m / 1h / 4h / 1d? Threshold X = live SOL price from Pyth at creation, rounded to the nearest dollar.
+Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UTC epoch boundaries. Question = Will SOL close above $X in 30m / 1h / 4h / 1d? Threshold X = live SOL price from CoinGecko at creation, rounded to the nearest dollar.
 
 The id is deterministic, so a second run can never create a duplicate: the keeper checks if the market account already exists and skips it. It also tries to resolve the previous epoch market if it is open, past close, and still inside the 10 minute settle window. Resolve failures are logged and ignored, the next pass tries again while the window is open. A market is only created if at least 10 minutes are left before its close, so a late first run skips that epoch instead of creating a market with only a few minutes to bet.
 

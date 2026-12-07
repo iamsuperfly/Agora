@@ -72,7 +72,7 @@ export const HOUSE_SKEW_SCALE_USDC = 50;
 // owed 89.46 USDC on that market, so the same pile on across
 // four durations would owe 357.84 USDC per asset: the cap
 // binds well before that pile on completes. The live SOL book
-// already owes 84 USDC on Yes, so a 100 USDC cap would block
+// already owes 84 USDC on Yes, so a 1000 USDC cap would block
 // normal betting at once. Same number as
 // AGGREGATE_MAX_LIABILITY_BASE in program/src/state.rs, so
 // the preview and the locked odds agree on when it binds.
@@ -131,7 +131,7 @@ export interface HouseOddsInput {
   // Capped payout owed if Yes wins, in USDC, from the market
   // account (yesLiability, offset 317). Capped payout owed if
   // No wins (noLiability, offset 325). These price the odds, not
-  // the stakes: a 5 USDC bet at 50x owes 100 USDC, a 5 USDC bet
+  // the stakes: a 20 USDC bet at 50x owes 1000 USDC, a 20 USDC bet
   // at 1.01x owes 5.05. Omit both only for a market with no
   // liability recorded, which prices as an empty book.
   yesLiabilityUsdc?: number;
@@ -280,10 +280,10 @@ export function formatImpliedPct(prob: number): string {
 }
 
 // Final payout for a single house bet: stake x odds, capped at
-// 100 USDC, the only safety, no matter the stake and the odds.
+// 1000 USDC, the only safety, no matter the stake and the odds.
 // 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250 so it pays
-// 100 capped. Same cap as a multi bet slip, see lib/multi.ts.
-export const HOUSE_MAX_PAYOUT_USDC = 100;
+// 1000 capped. Same cap as a multi bet slip, see lib/multi.ts.
+export const HOUSE_MAX_PAYOUT_USDC = 1000;
 
 export function cappedPayoutFor(stakeUsdc: number, odds: number): number {
   if (stakeUsdc <= 0 || odds <= 0) return 0;
@@ -296,7 +296,7 @@ export function isPayoutCapped(stakeUsdc: number, odds: number): boolean {
 
 // Cash out value, SportyBet style: the house buys the bet back at
 // the current odds, with a 5 percent discount. Capped at the full
-// locked payout (stake x locked odds), and at the 100 USDC payout
+// locked payout (stake x locked odds), and at the 1000 USDC payout
 // cap, floored at 0. currentOdds is the live odds for the
 // position's side right now, from houseOdds() with the bettor's
 // own capped payout excluded from its side liability, see App.tsx.

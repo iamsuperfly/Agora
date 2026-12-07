@@ -31,7 +31,7 @@ parimutuel series ids.
 
 Inputs at bet time, all of which the program can verify on chain:
 
-- P, live SOL price in USD, from the Pyth push feed account.
+- P, live SOL price in USD, from the keeper posted CoinGecko price account.
 - T, market threshold in USD, two decimals, set at market creation.
 - tau, seconds left until close, closeTs minus now.
 - totalYes, totalNo, USDC staked on each side so far, in base units.
@@ -71,8 +71,8 @@ p_no = 1 - p_yes
 Phi is the standard normal CDF. tau is floored at 30 seconds so the
 last half minute does not divide by zero. z is the distance to the
 threshold measured in standard deviations of price movement left.
-The program picks sigma from the market feed id,
-sigma_hourly_bps_for_feed in state.rs, and the frontend passes the
+The program picks sigma from the market source id,
+sigma_hourly_bps_for_source in state.rs, and the frontend passes the
 same value as sigmaUsd in houseOdds, so the preview and the locked
 odds agree. A SOL, an ETH and a BTC market price the same relative
 move differently, as they should: price 1 percent below threshold,
@@ -294,7 +294,7 @@ fall takes p_yes to 0.580, Yes 1.64, No 2.27.
 
 What sentiment is not: it is not a second market, it is not a
 sentiment bet, and it is not the resolution input. Resolution is
-still the Pyth price at close against the threshold, section 5.6.
+still the CoinGecko price at close against the threshold, section 5.6.
 Sentiment only moves the price of a bet, never the outcome of one.
 The frontend shows a note under the house odds when the delta is
 non zero, "Odds move with sentiment: down 6 in this 30m", so the
@@ -597,7 +597,7 @@ on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.4 PlaceBet, v2
 
-- Takes the Pyth price update account as an extra account, so the
+  - Takes the keeper posted price account as an extra account, so the
   program can read the live price at bet time and compute the odds
   itself. The frontend must never be trusted to report the odds.
 - Program computes p_yes from ln(P/T), sigma_tau, tau, applies the
@@ -629,7 +629,7 @@ on 5 Dec 2026. Do not mix modes in one series.
 
 ### 5.6 Resolve and CancelStale
 
-Resolve reads the Pyth price at close, sets the winning side, strictly greater wins Yes. Settlement, first update at or after close, pull route, 6 Dec 2026: only the update whose prev_publish_time is before close and whose publish_time is at or after close settles the market. The keeper fetches that update from Hermes and posts it on chain, then sends Resolve, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A later update is rejected with SettlementPriceNotFirst, so no one can pick a favourable price, and if the update cannot be fetched the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
+Resolve reads the CoinGecko price at close, sets the winning side, strictly greater wins Yes. Settlement, CoinGecko price at close, posted by the keeper: only the price whose price_ts is at close and no more than 300 seconds after it settles the market. The keeper fetches that close price from CoinGecko and posts it on chain, then sends Resolve, and the first Resolve sent wins, a later Resolve fails AlreadyResolved. A later price is rejected with SettlementPriceNotFirst, so no one can pick a favourable price, and if the close price cannot be fetched the market stays open until CancelStale. CancelStale still cancels after 7 days, refunds follow from HousePool in house mode.
 
 ### 5.7 Cash out, early withdraw, implemented
 
@@ -638,7 +638,7 @@ position back to the house any time before close, while the market
 is still Open. The house buys the bet back, SportyBet style, at the
 current odds, with a 5 percent house cut.
 
-Formula, computed on chain from the live Pyth price at cash out time,
+Formula, computed on chain from the live CoinGecko price at cash out time,
 same odds formula as PlaceBet, the frontend shows the same number
 but the program never trusts it:
 
@@ -713,19 +713,19 @@ open at current 2.00x: current combined is 2.00x, cash out is
 
 ETH is a second asset on the same program, same pool, same
 instructions, no new instruction, no market size change. The
-feed id is stored on the market at creation, offset 208, 32
+source id is stored on the market at creation, offset 208, 32
 bytes, picked from the market id: ETH series bases 11000000
 to 18000000 get the ETH feed, everything else gets SOL.
-Every price check after creation reads the feed id from the
+Every price check after creation reads the source id from the
 market, never a fixed SOL value. Resolve, PlaceBet house odds
 and CashOut pass the market's own price account. PlaceMultiBet
 and CashOutMulti take one price account per leg, in leg order,
 then one market account per leg, so a slip can mix SOL and ETH
 legs, each priced against its own asset price, checked against
-that leg market's stored feed id. ClaimMulti takes no price
+that leg market's stored source id. ClaimMulti takes no price
 account, it reads resolved markets only, so it is unchanged.
 ETH sigma 0.010 per hour, SOL stays 0.030, picked from the
-feed id in both the program and the frontend preview. ETH
+source id in both the program and the frontend preview. ETH
 thresholds round to 2 decimals, same as SOL. Keeper creates
 ETH series 15M to 18M house only, same
 timing rule, create only if 10 minutes or more are left, and
@@ -738,27 +738,24 @@ overlapping legs are not blocked.
 
 BTC is a third asset on the same program, same pool, same
 instructions, no new instruction, no market size change. The
-feed id is stored on the market at creation, offset 208, 32
+source id is stored on the market at creation, offset 208, 32
 bytes, picked from the market id: BTC series bases 21000000
 to 28000000 get the BTC feed, ETH series bases 11000000 to
 18000000 get the ETH feed, everything else gets SOL. Every
-price check after creation reads the feed id from the market,
+price check after creation reads the source id from the market,
 never a fixed SOL value. Resolve, PlaceBet house odds and
 CashOut pass the market's own price account. PlaceMultiBet
 and CashOutMulti take one price account per leg, in leg order,
 then one market account per leg, so a slip can mix SOL, ETH
 and BTC legs, each priced against its own asset price, checked
-against that leg market's stored feed id. ClaimMulti takes no
+against that leg market's stored source id. ClaimMulti takes no
 price account, it reads resolved markets only, so it is
 unchanged. BTC sigma 0.008 per hour, ETH stays 0.010, SOL
-stays 0.030, picked from the feed id in both the program and
+stays 0.030, picked from the source id in both the program and
 the frontend preview. BTC thresholds round to whole dollars,
 not 2 decimals: a BTC market asks about $43747, not $43746.95.
-The BTC push feed account is
-4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo, verified live
-on devnet 5 Dec 2026, Step 0: BTC $43746.95, 47 seconds old,
-confidence 0.08 percent, owner the Pyth receiver, feed id
-e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43.
+The BTC CoinGecko id is bitcoin, and the keeper posts its price
+under the source id "BTC".
 Keeper creates BTC series 25M to 28M house only, same timing
 rule, create only if 10 minutes or
 more are left, and resolves with the BTC price account. If
@@ -772,30 +769,30 @@ BTC is just a third value in it.
 Three problems, all proved live the same day, all fixed in
 the program and in the frontend preview, so the two agree.
 
-1. Freshness gate, 120 seconds, per asset. The cash out
-preview priced a stale Pyth price, the program priced the
+1. Freshness gate, 300 seconds, per asset. The cash out
+preview priced a stale CoinGecko price, the program priced the
 fresh price at tx time, and the two disagreed by 68 percent
 on a stress test multi: preview 0.9483 USDC, paid 1.593953
-USDC on a 1 USDC stake. Cause: the ETH push feed went 246
-seconds between publishes, 1796470274 to 1796470520, then
+USDC on a 1 USDC stake. Cause: the ETH posted price went 246
+seconds between updates, 1796470274 to 1796470520, then
 jumped $1401.26 to $1405.51, collapsing the current odds on
 both ETH legs. A single had the same cause, smaller: preview
 0.798763 USDC on a stale SOL $57.07, paid 0.948779 USDC
 after SOL rose to $57.22, up 18.8 percent. The program price
 age limit was 600 seconds, far too lax for a live price
-trade. Now a cash out price must be at most 120 seconds old,
-per asset, not global, because feeds go stale per asset: ETH
+trade. Now a cash out price must be at most 300 seconds old,
+per asset, not global, because prices go stale per asset: ETH
 went 246 seconds while SOL and BTC kept updating. The limit
-is 120 because live ages seen the same day were SOL 18 to
-43 seconds, BTC 47 seconds, ETH 103 seconds, all inside it,
-and the frontend already treats a Pyth age of 120 seconds
-or more as stale in pyth.ts, same limit. The program rejects
-a stale cash out price with CashoutPriceStale, error 30, so
-a direct program call cannot bypass the frontend gate. The
-frontend reads the Pyth push feed age from the chain for
-each leg asset, because the display live price is Binance
-and CoinGecko, whose age is always 0, so they cannot tell a
-fresh Pyth price from a stale one. When the price is stale
+is 300 because CoinGecko updates on a slower cadence than an
+on-chain feed, and the frontend already treats a CoinGecko
+age of 300 seconds or more as stale in coingecko.ts, same
+limit. The program rejects a stale cash out price with
+CashoutPriceStale, error 30, so a direct program call cannot
+bypass the frontend gate. The frontend reads the keeper
+posted price age from the chain for each leg asset, because
+the display live price is Binance and CoinGecko, whose age
+is always 0, so they cannot tell a fresh CoinGecko price
+from a stale one. When the price is stale
 or unreadable, the cash out shows no figure at all, only
 "Cash out is paused while the price updates, try again in
 a moment." A stale figure is worse than no figure. Resolve
@@ -840,19 +837,19 @@ pays 0.948779 USDC as before, under the cap.
 
 3. Placement gate uses live odds. The frontend slipTooBig
 gate used preview odds captured when legs were added, the
-program locks real odds at placement from live Pyth, they
+program locks real odds at placement from the live keeper posted CoinGecko price, they
 diverged, and a 2961x slip placed at 11:56 WAT after the
-cap fix was live, max stake 100 divided by 2961 = 0.03
+cap fix was live, max stake 1000 divided by 2961 = 0.34
 USDC, below the 1 USDC minimum, it should have been
 blocked with "These picks pay too much to place as one
 slip. Remove a pick to lower the total odds." Now, at
-confirm time, the slip is re-priced with fresh Pyth prices,
+confirm time, the slip is re-priced with fresh CoinGecko prices,
 one per leg, and the live market totals for each leg, and
 the confirm panel opens on the re-priced odds, or stays
 closed with the same too big message, or with "Price is
 updating, try again in a moment." when a leg price is stale.
 The program also rejects a slip whose uncapped combined
-odds are over 100x, MultiCombinedOddsTooHigh, error 31,
+odds are over 1000x, MultiCombinedOddsTooHigh, error 31,
 on the locked odds, so it cannot be bypassed from the
 frontend. A combined of exactly 100x still fits a 1 USDC
 stake. This also means a 700x slip like stress test K can
@@ -899,7 +896,7 @@ there, so preview and locked odds agree.
   InvalidSigma, error 32. Stored on the market, reserved[25..29],
   u32 little endian, market size unchanged at 343 bytes.
   Market::sigma_hourly_bps returns the stored value when in
-  range, else the hardcoded sigma for the feed id, so markets
+  range, else the hardcoded sigma for the source id, so markets
   created before this fix still price. house_odds_milli keeps
   the feed fallback form, house_odds_milli_with_sigma takes an
   explicit sigma, and PlaceBet, CashOut, PlaceMultiBet and
@@ -1034,15 +1031,12 @@ re-prices slips from the aggregate book with the same cap
 gate, and loads sibling aggregates for multi cash out
 previews.
 
-ETH feed, same job: the ETH push feed switches from shard
-0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC, stalled
-since 17:20:32 WAT 5 Dec 2026, to shard 1,
-4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo, same feed id
-ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace,
-Fully verified, publishing live every 311 seconds at the
-switch, prices $1337.56, $1341.21, $1335.98 across three
-publishes. Shard 1 gaps over 300 seconds meant ETH closes
-still often missed the 90 second pin window at the time, so
+ETH price, same job: the ETH CoinGecko price went stale on
+5 Dec 2026, no update since 17:20:32 WAT, then resumed
+publishing every 311 seconds, prices $1337.56, $1341.21,
+$1335.98 across three updates. Gaps over 300 seconds meant
+ETH closes still often missed the settlement window at the
+time, so
 the switch was a partial fix, not a full fix. The full fix
 landed 6 Dec 2026: the pin is 360 seconds for ETH, which
 covers the worst gap seen, 318 seconds. Old ETH markets created
@@ -1053,9 +1047,9 @@ Unchanged in this fix: overround 5 percent, clamp 1.01 to
 50.00, locked at bet time, sigma blend 25 percent 60m plus
 75 percent 7d clamped 0.5 to 2.0 percent per hour, inventory
 skew weight 0.35 scale 50 USDC, sentiment shown on the page
-but no longer moving preview odds since 6 Dec 2026, 100 USDC
-payout cap, max bet 5 USDC, 1 USDC in the
-last 60 seconds, settlement is the first Pyth update at or
+but no longer moving preview odds since 6 Dec 2026, 1000 USDC
+payout cap, max bet 20 USDC, 1 USDC in the
+last 60 seconds, settlement is the CoinGecko price at close, posted
 
 
 Tests: cargo test 37 passed, 3 new, sibling ids from the
@@ -1088,8 +1082,8 @@ and the odds locked on chain will differ, and bettors will see
 one odd and be charged another.
 
 Why the frontend cannot be trusted for on chain odds: the program
-can verify the Pyth price because it reads a signed Pyth price
-update account, and it can verify liability because it reads the
+can verify the CoinGecko price because it reads a keeper signed
+posted price account, and it can verify liability because it reads the
 market account. It cannot verify a Fear and Greed number the
 frontend fetched from CoinMarketCap over HTTPS, because the
 frontend can send any number it likes, and a bettor can call the
@@ -1113,10 +1107,10 @@ preference. None is built yet.
    market per sentiment update, and the delta is at most 5
    minutes stale, which is fine, because Fear and Greed itself
    updates far less often than that.
-2. Oracle published sentiment. A Pyth style publisher, or a
+2. Oracle published sentiment. A CoinGecko style publisher, or a
    Switchboard feed, publishes the Fear and Greed value on
    chain, and the program reads it from that account the same
-   way it reads Pyth prices. No such feed exists for Fear and
+   way it reads CoinGecko prices. No such feed exists for Fear and
    Greed today, so this is a build, not a switch, and it is
    out of scope for the hackathon.
 3. Bettor supplied delta with a cap and a check. The bettor

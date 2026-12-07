@@ -37,7 +37,7 @@ const PROGRAM_ID = new PublicKey('8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2')
 // All twelve series the keeper creates, house odds only. The
 // source of truth is frontend/src/lib/recurring.ts SERIES; keep
 // these in sync. The bases are the asset identity too: the
-// program picks the Pyth feed id from the market id.
+// program picks the CoinGecko source id from the market id.
 const SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
   { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },

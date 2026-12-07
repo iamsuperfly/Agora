@@ -4,20 +4,11 @@ export const KEEPER_CREATOR = new PublicKey(
   'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9',
 );
 
-// The deploy wallet before the key rotation on 5 Dec 2026, about
-// 00:20 WAT. Its private key was public on GitHub, so the upgrade
-// authority moved to KEEPER_CREATOR above and the old wallet was
-// revoked. Markets created before the rotation live under this old
-// creator PDA, market seeds are [market, creator, id], so a scan
-// that only checks the new creator can never find them. Never
-// remove this address: the old markets, and any bet in them, are
-// still on chain under it.
-export const OLD_KEEPER_CREATOR = new PublicKey(
-);
-
-// Both creators, new first. The backfill scan checks both, so a
-// bet placed before the rotation is repaired just like a new one.
-export const KEEPER_CREATORS = [KEEPER_CREATOR, OLD_KEEPER_CREATOR];
+// Agora has one creator only, the Agora keeper wallet above. The
+// Gerda key rotation history does not apply here: no Agora market
+// was ever created under another creator, so there is no old
+// creator to scan for.
+export const KEEPER_CREATORS = [KEEPER_CREATOR];
 
 export interface Series {
   label: string;
@@ -30,8 +21,8 @@ export const SERIES: Series[] = [
   // House odds series. The keeper creates these markets, base ids
   // 5000000 to 8000000 for SOL, 15000000 to 18000000 for ETH and
   // 25000000 to 28000000 for BTC. The bases are the asset identity
-  // too: the program picks the Pyth feed id from the market id,
-  // same ranges, feed_id_for_market_id in state.rs.
+  // too: the program picks the CoinGecko source id from the market
+  // id, same ranges, source_id_for_market_id in state.rs.
   { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
   { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
   { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },

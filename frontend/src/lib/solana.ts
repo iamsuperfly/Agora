@@ -1,26 +1,14 @@
 // Solana wiring for the prediction market program (devnet only).
 // Constants are verified against official docs; see SPEC.md in the repo root.
 // - devnet USDC mint: Circle, 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU, 6 decimals
-// - Pyth Core receiver: rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ
-// - SOL/USD feed id: ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d
-// - SOL/USD sponsored push-feed account (devnet):
-//   7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE
-// - ETH/USD feed id: ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace
-// - ETH/USD sponsored push-feed account (devnet), shard 1, derived
-//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026:
-//   4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo
-//   Shard 0, 42amVS4KgzR9rA28tkVYqVXjq9Qa8dcZQMbH5EYFX6XC, stalled
-//   5 Dec 2026, last publish 17:20:32 WAT, about 4h45m stale, so
-//   ETH markets could not settle on it. Shard 1 holds the same
-//   ETH feed id, Fully verified, publishing live, but slowly and
-//   irregularly, gaps over 300 seconds seen live. The push
-//   accounts are only the live price for betting and cash out
-//   now, settlement uses the pull route since 6 Dec 2026, so
-//   the slow ETH push feed no longer strands settlements.
-// - BTC/USD feed id: e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43
-// - BTC/USD sponsored push-feed account (devnet), shard 0, derived
-//   with Pyth's own SDK rule and verified live on devnet 5 Dec 2026,
-//   Step 0, see RUN_LOG.md: 4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo
+// - Prices come from CoinGecko, posted on chain by the keeper into
+//   a posted price account per asset, seeds ["price", source_id].
+//   Bets, cash outs and resolves read that account, never a caller
+//   supplied price and never an on-chain oracle account.
+// - Keeper wallet (posts prices, creates the config):
+//   H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9
+// - Config account, seeds ["config"], holds the limits: payout cap
+//   1000 USDC per slip, single max stake 20 USDC, multi max 12 legs.
 import {
   Connection,
   PublicKey,
@@ -67,49 +55,55 @@ export const PROGRAM_ID = new PublicKey(
 export const USDC_MINT_DEVNET = new PublicKey(
   '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
 );
-export const PYTH_RECEIVER_PROGRAM_ID = new PublicKey(
-  'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ',
+export const KEEPER_PUBKEY = new PublicKey(
+  'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9',
 );
-export const SOL_USD_PUSH_FEED_ACCOUNT = new PublicKey(
-  '7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE',
-);
-export const SOL_USD_FEED_ID_HEX =
-  'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d';
-export const ETH_USD_PUSH_FEED_ACCOUNT = new PublicKey(
-  '4Ruku1Seg5iaUQT9pQmbfR9RB1r4iYWmiZhrh9A2idwo',
-);
-export const ETH_USD_FEED_ID_HEX =
-  'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace';
-export const BTC_USD_PUSH_FEED_ACCOUNT = new PublicKey(
-  '4cSM2e6rvbGQUFiJbqytoVMi5GgghSMr8LwVrT9VPSPo',
-);
-export const BTC_USD_FEED_ID_HEX =
-  'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43';
 
-/** Push feed account for an asset, 'SOL', 'ETH' or 'BTC'. */
-export function pushFeedAccountForAsset(asset: string): PublicKey {
-  if (asset === 'BTC') return BTC_USD_PUSH_FEED_ACCOUNT;
-  return asset === 'ETH' ? ETH_USD_PUSH_FEED_ACCOUNT : SOL_USD_PUSH_FEED_ACCOUNT;
+/** Source id for an asset: "SOL", "ETH" or "BTC", the CoinGecko
+ * id the keeper posts under, zero padded to 32 bytes on chain. */
+export function sourceIdForAsset(asset: string): string {
+  if (asset === 'BTC') return 'BTC';
+  return asset === 'ETH' ? 'ETH' : 'SOL';
 }
 
-/** Feed id hex for an asset, 'SOL', 'ETH' or 'BTC'. */
-export function feedIdHexForAsset(asset: string): string {
-  if (asset === 'BTC') return BTC_USD_FEED_ID_HEX;
-  return asset === 'ETH' ? ETH_USD_FEED_ID_HEX : SOL_USD_FEED_ID_HEX;
+/** Source id bytes for an asset, 32 bytes, zero padded. */
+export function sourceIdBytesForAsset(asset: string): Uint8Array {
+  const out = new Uint8Array(32);
+  const bytes = new TextEncoder().encode(sourceIdForAsset(asset));
+  out.set(bytes.slice(0, 32));
+  return out;
 }
 
-/** Asset for a market feed id hex. Unknown ids are SOL, the old
+/** Posted price account PDA for an asset, seeds ["price", source_id]. */
+export function postedPricePda(asset: string): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('price'), sourceIdBytesForAsset(asset)],
+    PROGRAM_ID,
+  );
+}
+
+/** Posted price account for an asset, 'SOL', 'ETH' or 'BTC'. */
+export function postedPriceAccountForAsset(asset: string): PublicKey {
+  return postedPricePda(asset)[0];
+}
+
+/** Config account PDA, seeds ["config"]. */
+export function configPda(): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([Buffer.from('config')], PROGRAM_ID);
+}
+
+/** Asset for a market source id. Unknown ids are SOL, the old
  * behaviour, so markets created before ETH keep working. */
-export function assetForFeedIdHex(feedIdHex: string): 'SOL' | 'ETH' | 'BTC' {
-  const hex = feedIdHex.toLowerCase();
-  if (hex === BTC_USD_FEED_ID_HEX) return 'BTC';
-  return hex === ETH_USD_FEED_ID_HEX ? 'ETH' : 'SOL';
+export function assetForSourceId(sourceId: string): 'SOL' | 'ETH' | 'BTC' {
+  const id = sourceId.trim().toUpperCase();
+  if (id === 'BTC' || id === 'BITCOIN') return 'BTC';
+  return id === 'ETH' || id === 'ETHEREUM' ? 'ETH' : 'SOL';
 }
 
 /** Asset for a market id. ETH series use bases 11000000 to
  * 18000000, BTC series use bases 21000000 to 28000000, SOL
  * series use 1000000 to 8000000, same rule as the program,
- * feed_id_for_market_id in state.rs. */
+ * source_id_for_market_id in state.rs. */
 export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
   if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
@@ -212,15 +206,17 @@ export const SETTLEMENT_WINDOW_SECS = 600;
 export const GRACE_PERIOD_SECS = 7 * 24 * 60 * 60;
 
 // House odds limits, revised 4 Dec 2026, 23:13 WAT, at Superfly's
-// say so: the ONLY safety is a 100 USDC payout cap per bet and
-// per slip, no matter the stake and the odds, like Sporty. There
-// is no per market net liability cap and no per market total
-// stakes cap any more. A 5 USDC bet at 50.00x pays 250 USDC gross,
-// so it pays 100 USDC capped, not 250.
-export const HOUSE_MAX_BET_USDC = 5;
+// say so, and raised for Agora: the ONLY safety is a 1000 USDC
+// payout cap per bet and per slip, no matter the stake and the
+// odds, like Sporty. There is no per market net liability cap
+// and no per market total stakes cap any more. A 20 USDC bet at
+// 50.00x pays 1000 USDC gross, so it pays 1000 USDC capped, not
+// more. The caps live in the config account on chain, these are
+// the defaults, used for display until the config is read.
+export const HOUSE_MAX_BET_USDC = 20;
 export const HOUSE_MAX_BET_LAST_MIN_USDC = 1;
 export const HOUSE_LAST_MIN_SECS = 60;
-export const HOUSE_MAX_PAYOUT_USDC = 100;
+export const HOUSE_MAX_PAYOUT_USDC = 1000;
 
 export const FIRST_MARKET_QUESTION = 'Will SOL close above $70 by Friday?';
 export const FIRST_MARKET_THRESHOLD_MICRO_USD = 70_000_000; // $70.00
@@ -370,13 +366,12 @@ export async function confirmTransactionHttps(
 }
 
 // Manual settling is gone, 6 Dec 2026. Settlement uses the
-// pull route now: the keeper fetches the first Pyth update at
-// or after close from Hermes and posts it, and the program
-// only accepts that update. A browser cannot fetch Hermes,
-// the key must stay server side, and a push feed price no
-// longer settles a market, so there is no wait-for-a-fresh
-// push price helper any more. The keeper settles every
-// market within about a minute of close.
+// keeper posted price now: the keeper fetches the CoinGecko
+// price at close and posts it on chain, and the program only
+// accepts a price whose price_ts is at close. A browser cannot
+// post a price, only the keeper signs PostPrice, so there is
+// no wait-for-a-fresh price helper any more. The keeper settles
+// every market within about a minute of close.
 
 export function marketPda(creator: PublicKey, id: bigint): [PublicKey, number] {
   const idBytes = new Uint8Array(8);
@@ -428,12 +423,12 @@ export interface MarketState {
   creator: PublicKey;
   question: string;
   thresholdMicroUsd: bigint;
-  /** Pyth feed id stored on the market, offset 208, 32 bytes.
+  /** CoinGecko source id stored on the market, offset 208, 32 bytes.
    * This is the authority for which price settles the market:
-   * SOL feed for SOL markets, ETH feed for ETH markets, BTC
-   * feed for BTC markets. The asset is read from here, never
+   * SOL source for SOL markets, ETH source for ETH markets, BTC
+   * source for BTC markets. The asset is read from here, never
    * guessed from the market id. */
-  feedIdHex: string;
+  sourceId: string;
   closeTs: bigint;
   settleDeadline: bigint;
   graceDeadline: bigint;
@@ -478,7 +473,7 @@ export function decodeMarket(address: PublicKey, data: Uint8Array): MarketState 
     creator: readPubkey(data, 8),
     question: readString(data, 40, 160),
     thresholdMicroUsd: readU64(d, 200),
-    feedIdHex: Buffer.from(data.slice(208, 240)).toString('hex'),
+    sourceId: new TextDecoder().decode(data.slice(208, 240)).replace(/\0+$/, ''),
     closeTs: readI64(d, 240),
     settleDeadline: readI64(d, 248),
     graceDeadline: readI64(d, 256),
@@ -598,7 +593,7 @@ export async function placeBetIx(
   market: PublicKey,
   side: number,
   amountUsdcBaseUnits: bigint,
-  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  asset: string = 'SOL',
   // Sibling markets for the aggregate exposure cap, fix 3,
   // 5 Dec 2026, in the order siblingMarketIds returns them.
   // The program derives their PDAs and refuses the bet when
@@ -620,15 +615,18 @@ export async function placeBetIx(
     { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
   ];
   // Every bet needs the live price to lock the odds, and the pool
-  // to take the stake, as two trailing accounts after rent.
-  // The price account is the market's own asset price, SOL,
-  // ETH or BTC, never a fixed SOL account. After the pool come
-  // the sibling markets, so the program can read the aggregate
-  // book for the asset.
+  // to take the stake, as trailing accounts after rent. The price
+  // account is the keeper posted price account for the market's
+  // own asset, SOL, ETH or BTC, never a fixed SOL account. After
+  // the pool comes the config account, then the sibling markets,
+  // so the program can read the aggregate book for the asset.
   const [pool] = housePoolPda();
+  const [config] = configPda();
+  const [postedPrice] = postedPricePda(asset);
   keys.push(
-    { pubkey: feedAccount, isSigner: false, isWritable: false },
+    { pubkey: postedPrice, isSigner: false, isWritable: false },
     { pubkey: pool, isSigner: false, isWritable: true },
+    { pubkey: config, isSigner: false, isWritable: false },
     ...siblingMarkets.map((m) => ({
       pubkey: m,
       isSigner: false,
@@ -645,20 +643,87 @@ export async function placeBetIx(
 export function resolveIx(
   resolver: PublicKey,
   market: PublicKey,
-  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  asset: string = 'SOL',
 ): TransactionInstruction {
+  const [postedPrice] = postedPricePda(asset);
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
       { pubkey: resolver, isSigner: true, isWritable: true },
       { pubkey: market, isSigner: false, isWritable: true },
       {
-        pubkey: feedAccount,
+        pubkey: postedPrice,
         isSigner: false,
         isWritable: false,
       },
     ],
     data: instructionData(2),
+  });
+}
+
+/** Create the config account. Only the keeper can call it. */
+export function createConfigIx(keeper: PublicKey): TransactionInstruction {
+  const [config] = configPda();
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: keeper, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(11),
+  });
+}
+
+/** Update the limits in the config account. A value of 0 keeps
+ * the current value. Only the config admin can call it. */
+export function updateConfigIx(
+  admin: PublicKey,
+  maxPayoutBase: bigint,
+  maxSingleStakeBase: bigint,
+  maxMultiLegs: number,
+  maxMultiStakeBase: bigint,
+  aggregateMaxLiabilityBase: bigint,
+): TransactionInstruction {
+  const [config] = configPda();
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: admin, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: true },
+    ],
+    data: instructionData(
+      12,
+      borshU64(maxPayoutBase),
+      borshU64(maxSingleStakeBase),
+      new Uint8Array([maxMultiLegs]),
+      borshU64(maxMultiStakeBase),
+      borshU64(aggregateMaxLiabilityBase),
+    ),
+  });
+}
+
+/** Post a CoinGecko price on chain. Only the keeper can call it. */
+export function postPriceIx(
+  keeper: PublicKey,
+  asset: string,
+  priceMicroUsd: bigint,
+  priceTs: bigint,
+): TransactionInstruction {
+  const sourceId = sourceIdBytesForAsset(asset);
+  const [config] = configPda();
+  const [postedPrice] = postedPricePda(asset);
+  return new TransactionInstruction({
+    programId: PROGRAM_ID,
+    keys: [
+      { pubkey: keeper, isSigner: true, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: postedPrice, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(13, borshI64(priceMicroUsd), borshI64(priceTs), sourceId),
   });
 }
 
@@ -710,12 +775,13 @@ export async function claimIx(
 export async function cashOutIx(
   bettor: PublicKey,
   market: PublicKey,
-  feedAccount: PublicKey = SOL_USD_PUSH_FEED_ACCOUNT,
+  asset: string = 'SOL',
   siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
   const [pool] = housePoolPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  const [postedPrice] = postedPricePda(asset);
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -725,7 +791,7 @@ export async function cashOutIx(
       { pubkey: pool, isSigner: false, isWritable: true },
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: feedAccount, isSigner: false, isWritable: false },
+      { pubkey: postedPrice, isSigner: false, isWritable: false },
       ...siblingMarkets.map((m) => ({
         pubkey: m,
         isSigner: false,
@@ -754,12 +820,12 @@ export function fundPoolIx(funder: PublicKey): TransactionInstruction {
   });
 }
 
-export const MULTI_BET_LEN = 290;
+export const MULTI_BET_LEN = 518;
 export const MULTI_MIN_LEGS = 2;
-export const MULTI_MAX_LEGS = 6;
+export const MULTI_MAX_LEGS = 12;
 export const MULTI_MIN_STAKE_USDC = 1;
 export const MULTI_MAX_STAKE_USDC = 50;
-export const MULTI_MAX_PAYOUT_USDC = 100;
+export const MULTI_MAX_PAYOUT_USDC = 1000;
 
 // Multi bet PDA, seeds ["multi", bettor, id_le]. The id is the
 // slip id the bettor passes at placement, for example the time
@@ -794,7 +860,7 @@ export interface MultiBetState {
   legs: MultiLegState[];
 }
 
-/** Decode a MultiBet account (290 bytes, Borsh, fixed layout). */
+/** Decode a MultiBet account (518 bytes, Borsh, fixed layout). */
 export function decodeMultiBet(address: PublicKey, data: Uint8Array): MultiBetState {
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const legCount = data[60];
@@ -823,19 +889,19 @@ export function decodeMultiBet(address: PublicKey, data: Uint8Array): MultiBetSt
 export interface MultiLegArg {
   market: PublicKey;
   side: number;
-  /** Pyth push feed account for this leg's asset. Defaults to
+  /** Asset for this leg, 'SOL', 'ETH' or 'BTC'. Defaults to
    * SOL when not given, the old behaviour. A mixed slip passes
-   * the SOL account for SOL legs, the ETH account for ETH legs
-   * and the BTC account for BTC legs, one price account per
-   * leg, in leg order. */
-  feedAccount?: PublicKey;
+   * each leg's own asset, one posted price account per leg,
+   * in leg order. */
+  asset?: string;
 }
 
 // Place a multi bet: one slip, one stake, combined odds multiply,
-// max payout 100 USDC. Discriminant 7. The legs are encoded as a
-// Borsh vec: u32 count, then per leg the market pubkey and the side.
-// The program computes each leg's odds on chain from the live Pyth
-// price, it never takes odds from the caller.
+// max payout 1000 USDC, max 12 legs. Discriminant 7. The legs are
+// encoded as a Borsh vec: u32 count, then per leg the market
+// pubkey and the side. The program computes each leg's odds on
+// chain from the keeper posted CoinGecko price, it never takes
+// odds from the caller.
 export async function placeMultiBetIx(
   bettor: PublicKey,
   id: bigint,
@@ -849,6 +915,7 @@ export async function placeMultiBetIx(
 ): Promise<TransactionInstruction> {
   const [multi] = multiPda(bettor, id);
   const [pool] = housePoolPda();
+  const [config] = configPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
   const legBytes = new Uint8Array(4 + legs.length * 33);
   new DataView(legBytes.buffer).setUint32(0, legs.length, true);
@@ -866,13 +933,14 @@ export async function placeMultiBetIx(
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
-      // One price account per leg, in leg order, then one market
+      { pubkey: config, isSigner: false, isWritable: false },
+      // One posted price account per leg, in leg order, then one market
       // account per leg. Each leg is priced against its own asset
       // price, so a slip can mix SOL, ETH and BTC legs. After
       // the leg markets come the sibling markets for the
       // aggregate exposure cap, fix 3, 5 Dec 2026.
       ...legs.map((leg) => ({
-        pubkey: leg.feedAccount ?? SOL_USD_PUSH_FEED_ACCOUNT,
+        pubkey: postedPricePda(leg.asset ?? 'SOL')[0],
         isSigner: false,
         isWritable: false,
       })),
@@ -929,7 +997,7 @@ export async function cashOutMultiIx(
   bettor: PublicKey,
   multi: PublicKey,
   legMarkets: PublicKey[],
-  priceAccounts?: PublicKey[],
+  legAssets?: string[],
   // Sibling markets for the aggregate book, fix 3, 5 Dec 2026,
   // in the order siblingMarketPdasForLegs returns them. Each
   // open leg is priced from the aggregate book of its asset.
@@ -945,13 +1013,13 @@ export async function cashOutMultiIx(
       { pubkey: pool, isSigner: false, isWritable: true },
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      // One price account per leg, in leg order, then one market
+      // One posted price account per leg, in leg order, then one market
       // account per leg. Defaults to one SOL account per leg,
       // the old behaviour. A mixed slip passes each leg's own
       // asset price account here. After the leg markets come
       // the sibling markets for the aggregate book.
-      ...(priceAccounts ?? legMarkets.map(() => SOL_USD_PUSH_FEED_ACCOUNT)).map((a) => ({
-        pubkey: a,
+      ...(legAssets ?? legMarkets.map(() => 'SOL')).map((a) => ({
+        pubkey: postedPricePda(a)[0],
         isSigner: false,
         isWritable: false,
       })),

@@ -99,8 +99,8 @@ Current migrations, apply in order:
 
 What is NOT in this migration, on purpose:
 - ETH and BTC: a future migration only. Adding ETH and BTC needs
-  an asset column on bets and share codes, plus separate Pyth
-  feeds in the program.
+  an asset column on bets and share codes, plus separate
+  CoinGecko source ids in the program.
 
 ## How the tables are protected
 

@@ -10,8 +10,8 @@ import {
   HOUSE_MAX_BET_USDC,
   HOUSE_MAX_PAYOUT_USDC,
   baseUnitsToUsdc,
-  assetForFeedIdHex,
-  feedIdHexForAsset,
+  assetForSourceId,
+  sourceIdForAsset,
   cashOutIx,
   cashOutMultiIx,
   claimIx,
@@ -25,7 +25,6 @@ import {
   fetchWalletUsdcBalance,
   marketPda,
   microUsdToUsd,
-  pushFeedAccountForAsset,
   multiPda,
   placeBetIx,
   placeMultiBetIx,
@@ -45,7 +44,7 @@ import {
   roundThresholdUsd,
   seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPythFeedAge, fetchPythFeedPrice, type LivePrice } from './lib/pyth';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, type LivePrice } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
@@ -72,7 +71,7 @@ import {
   type Sentiment,
   type SentimentSample,
 } from './lib/sentiment';
-import { AGORA_LOGO_DATA_URI } from './lib/logo';
+import { AGORA_LOGO_URL } from './lib/logo';
 import {
   fetchMyBets,
   fetchMyMultiBets,
@@ -106,13 +105,12 @@ import {
   type SignedIn,
 } from './lib/auth';
 
-// Cash out v3, 5 Dec 2026: a cash out is priced on a live Pyth
-// price, so its price must be at most 120 seconds old, per asset.
-// The ETH push feed went 246 seconds between publishes on 5 Dec
-// 2026 while SOL and BTC kept updating, and that stale price
-// plus the jump after it made a multi cash out preview wrong by
-// 68 percent. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
-const CASHOUT_MAX_PRICE_AGE_SECS = 120;
+// Cash out v3, 5 Dec 2026: a cash out is priced on a live
+// CoinGecko price, posted on chain by the keeper, so its price
+// must be at most 300 seconds old, per asset. CoinGecko updates
+// on a slower cadence than an on-chain feed, so the window is 5
+// minutes. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
+const CASHOUT_MAX_PRICE_AGE_SECS = 300;
 
 // Multi bet reprice, 7 Dec 2026: the page re-checks every leg's
 // live odds before it confirms a slip. The program accepts prices
@@ -161,14 +159,7 @@ type FoundBet = {
 // Scan the last few markets in one series from the chain and
 // return the bets this wallet placed there. Market and position
 // reads run six at a time, so a full scan does not take a minute.
-// Both keeper creators are checked: markets created before the
-// 5 Dec 2026 key rotation live under OLD_KEEPER_CREATOR, markets
-// after it under KEEPER_CREATOR, and the two are different
-// accounts for the same market id, so checking only the new
-// creator misses every pre rotation bet, including the user 20
-// USDC win on 1h market 2498998 and the bettor 5 USDC win on 30m
-// market 1997989. A wallet can hold a bet in both parallel
-// markets for one id, so both are kept, never deduped by id.
+// Agora has one keeper creator, so only that creator is checked.
 async function scanSeriesBets(
   conn: ReturnType<typeof makeConnection>,
   wallet: import('@solana/web3.js').PublicKey,
@@ -437,7 +428,7 @@ export default function App() {
   const [copiedShared, setCopiedShared] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   // Multi bet slip. One slip, several picks, one stake, combined
-  // odds multiply, max payout 100 USDC. Tapping Add to slip on a
+  // odds multiply, max payout 1000 USDC. Tapping Add to slip on a
   // market adds that pick at the live house odds shown at the
   // time. Tapping the same pick again removes it, tapping the
   // opposite side swaps it. The slip stays while the page switches
@@ -456,17 +447,18 @@ export default function App() {
   // the bottom when the slip clears.
   const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
   const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number } | null>(null);
-  // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
-  // feed price per asset, read from the chain, not from the
-  // display price. A fallback display price has age 0 always, so
-  // it cannot tell a fresh Pyth price from a stale one. Null or
-  // missing means unknown, treated as stale, cash out pauses.
-  const [pythAge, setPythAge] = useState<Record<string, number | null>>({});
+  // Cash out v3, 5 Dec 2026: the age in seconds of the keeper
+  // posted CoinGecko price per asset, read from the chain, not
+  // from the display price. A fallback display price has age 0
+  // always, so it cannot tell a fresh posted price from a stale
+  // one. Null or missing means unknown, treated as stale, cash
+  // out pauses.
+  const [priceAge, setPriceAge] = useState<Record<string, number | null>>({});
   // Cash out v3, 5 Dec 2026: the slip re-priced at confirm time
-  // with fresh Pyth prices, one per leg, read from the chain.
+  // with fresh CoinGecko prices, one per leg, read from the chain.
   // The preview odds from when legs were added go stale, and the
   // program locks live odds at placement, so a slip that looked
-  // placeable at add time can be over 100x at confirm time.
+  // placeable at add time can be over 1000x at confirm time.
   // Null means no reprice has run yet for this slip.
   const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean; aggBlocked: boolean; aggBlockedText: string; siblings: string[] } | null>(null);
   // Max stake auto-adjust note, 7 Dec 2026: set when the reprice
@@ -639,36 +631,36 @@ export default function App() {
     };
   }, [connection]);
 
-  // Cash out v3, 5 Dec 2026: poll the Pyth push feed age for the
-  // assets that have an open cash out, every 10 seconds, same
-  // cadence as the live price tick. Only assets with an open
+  // Cash out v3, 5 Dec 2026: poll the keeper posted price age
+  // for the assets that have an open cash out, every 10 seconds,
+  // same cadence as the live price tick. Only assets with an open
   // single position or an open multi leg are read, so the page
   // does not spend RPC reads when nothing can be cashed out.
-  // An age over 120 seconds, or an unreadable feed, pauses the
+  // An age over 300 seconds, or an unreadable price, pauses the
   // cash out, it never shows a stale figure.
   useEffect(() => {
     let stop = false;
     const tick = async () => {
       const assets = new Set<string>();
       if (position && market && market.status === 0 && !position.claimed && position.lockedOddsMilli > 0) {
-        assets.add(assetForFeedIdHex(market.feedIdHex));
+        assets.add(assetForSourceId(market.sourceId));
       }
       for (const m of myMultis) {
         if (m.row.status !== 'open') continue;
         for (const l of m.row.legs) assets.add(l.asset ?? 'SOL');
       }
       if (assets.size === 0) {
-        if (!stop) setPythAge({});
+        if (!stop) setPriceAge({});
         return;
       }
       const entries = await Promise.all(
         [...assets].map(async (a) => {
-          const age = await fetchPythFeedAge(a as 'SOL' | 'ETH' | 'BTC', connection);
+          const age = await fetchPostedPriceAge(a as 'SOL' | 'ETH' | 'BTC', connection);
           return [a, age] as const;
         }),
       );
       if (stop) return;
-      setPythAge(Object.fromEntries(entries));
+      setPriceAge(Object.fromEntries(entries));
     };
     tick();
     const t = setInterval(tick, 10_000);
@@ -933,7 +925,7 @@ export default function App() {
             creator: KEEPER_CREATOR,
             question: `Will ${row.asset ?? 'SOL'} close above ${formatThresholdUsd(row.asset ?? 'SOL', row.threshold_usd)} in ${row.series}?`,
             thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
-            feedIdHex: feedIdHexForAsset(row.asset ?? 'SOL'),
+            sourceId: sourceIdForAsset(row.asset ?? 'SOL'),
             closeTs: BigInt(row.close_ts),
             settleDeadline: BigInt(row.close_ts + 600),
             graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
@@ -1487,7 +1479,7 @@ export default function App() {
       const bet: BetInput = {
         market_address: market.address.toBase58(),
         market_id: Number(marketId),
-        asset: market ? assetForFeedIdHex(market.feedIdHex) : asset,
+        asset: market ? assetForSourceId(market.sourceId) : asset,
         series: series.label,
         side: betSide,
         stake_usdc: betAmountNum,
@@ -1571,7 +1563,7 @@ export default function App() {
       marketId: Number(marketId),
       series: series.label,
       side,
-      asset: assetForFeedIdHex(market.feedIdHex),
+      asset: assetForSourceId(market.sourceId),
       odds,
       thresholdUsd: Number(market.thresholdMicroUsd) / 1000000,
       closeTs: Number(market.closeTs),
@@ -1615,18 +1607,18 @@ export default function App() {
   }
 
   // Cash out v3, 5 Dec 2026: re-price the whole slip at confirm
-  // time with fresh Pyth prices, one per leg, read from the
+  // time with fresh CoinGecko prices, one per leg, read from the
   // chain, and the live market totals for each leg. The preview
   // odds from when legs were added go stale, and the program
-  // locks live odds at placement from live Pyth, so the two can
-  // diverge, a 2961x slip placed on 5 Dec 2026 after the cap
-  // fix was live. If any leg price is older than 120 seconds
-  // or cannot be read, the slip is stale and does not confirm.
-  // If the re-priced combined is over 100x, the useful max
-  // stake falls below the 1 USDC minimum, the slip is too big
-  // and does not confirm. Otherwise the confirm panel opens
-  // on the re-priced odds, and the program re-checks the same
-  // 100x limit on the locked odds as a backstop.
+  // locks live odds at placement from the keeper posted price,
+  // so the two can diverge, a 2961x slip placed on 5 Dec 2026
+  // after the cap fix was live. If any leg price is older than
+  // 300 seconds or cannot be read, the slip is stale and does
+  // not confirm. If the re-priced combined is over 1000x, the
+  // useful max stake falls below the 1 USDC minimum, the slip
+  // is too big and does not confirm. Otherwise the confirm panel
+  // opens on the re-priced odds, and the program re-checks the
+  // same 1000x limit on the locked odds as a backstop.
   async function repriceSlipAndConfirm(): Promise<void> {
     if (!publicKey || liveSlipLegs.length < MULTI_MIN_LEGS || slipRepriceBusy) return;
     setSlipRepriceBusy(true);
@@ -1651,15 +1643,15 @@ export default function App() {
       const legResults = await Promise.all(
         liveSlipLegs.map(async (leg) => {
           const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
-          const [pythPrice, info] = await Promise.all([
-            fetchPythFeedPrice(legAsset, conn),
+          const [postedPrice, info] = await Promise.all([
+            fetchPostedPrice(legAsset, conn),
             fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
           ]);
-          return { leg, legAsset, pythPrice, info };
+          return { leg, legAsset, postedPrice, info };
         }),
       );
-      for (const { leg, legAsset, pythPrice, info } of legResults) {
-        if (!pythPrice || pythPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) {
+      for (const { leg, legAsset, postedPrice, info } of legResults) {
+        if (!postedPrice || postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) {
           stale = true;
           break;
         }
@@ -1709,7 +1701,7 @@ export default function App() {
         const agg = aggByAsset.get(legAsset) ?? { yes: 0, no: 0 };
         legMarketsForAgg.push({ marketId: leg.marketId, creator: legMarket.creator, side: leg.side, asset: legAsset });
         const o = houseOdds({
-          livePriceUsd: pythPrice.priceUsd,
+          livePriceUsd: postedPrice.priceUsd,
           thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
           timeLeftSecs: timeLeftLeg,
           yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000,
@@ -1728,7 +1720,7 @@ export default function App() {
       const maxStake = maxStakeForCap(odds);
       // Max stake auto-adjust, 7 Dec 2026: the stake filled from
       // the preview odds can go stale when the live odds move,
-      // the max for the 100 USDC cap drops and the filled stake
+      // the max for the 1000 USDC cap drops and the filled stake
       // no longer fits, which greys out the confirm button.
       // Bring the stake down to the new max here so the slip
       // stays placeable, and say so. Only down, never up, and
@@ -1812,7 +1804,7 @@ export default function App() {
       const bet: BetInput = {
         market_address: market.address.toBase58(),
         market_id: Number(marketId),
-        asset: assetForFeedIdHex(market.feedIdHex),
+        asset: assetForSourceId(market.sourceId),
         series: series.label,
         side: position.side,
         stake_usdc: positionStakeUsdc,
@@ -2068,13 +2060,13 @@ export default function App() {
   }
 
   // Manual settling is gone, 6 Dec 2026. Settlement uses the
-  // pull route now: the keeper fetches the first Pyth update at
-  // or after close from Hermes and posts it, and the program
-  // only accepts that update. A browser cannot fetch Hermes,
-  // the key must stay server side, and a push feed price no
-  // longer settles a market, so the Settle buttons are gone.
-  // The keeper settles every market within about a minute of
-  // close, and this page only claims winnings after that.
+  // keeper posted price now: the keeper fetches the CoinGecko
+  // price at close and posts it on chain, and the program only
+  // accepts a price whose price_ts is at close. A browser cannot
+  // post a price, only the keeper signs PostPrice, so the Settle
+  // buttons are gone. The keeper settles every market within
+  // about a minute of close, and this page only claims winnings
+  // after that.
 
   const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
   const pctVsThreshold = livePrice && threshold !== null
@@ -2094,7 +2086,7 @@ export default function App() {
   // odds: the program takes no sentiment input, so a preview that
   // shifted with it showed odds the program would never lock.
   // The odds on a bet already placed are locked and do not move.
-  const marketAsset = market ? assetForFeedIdHex(market.feedIdHex) : asset;
+  const marketAsset = market ? assetForSourceId(market.sourceId) : asset;
   // Aggregate book for this asset, fix 3, 5 Dec 2026: the
   // capped payouts owed on each side, summed across this
   // market and its three sibling durations. Only open markets
@@ -2171,16 +2163,16 @@ export default function App() {
         ? houseCashOut.yesOdds
         : houseCashOut.noOdds
       : null;
-  // Cash out v3, 5 Dec 2026: the Pyth price for this market's
-  // asset must be at most 120 seconds old. A fallback display
-  // price has age 0 always, so only the chain read in pythAge
-  // can drive this gate. Unknown age is stale, cash out pauses
-  // and shows no figure at all.
+  // Cash out v3, 5 Dec 2026: the keeper posted CoinGecko price
+  // for this market's asset must be at most 300 seconds old. A
+  // fallback display price has age 0 always, so only the chain
+  // read in priceAge can drive this gate. Unknown age is stale,
+  // cash out pauses and shows no figure at all.
   const cashOutPriceStale =
     market === null ||
-    pythAge[marketAsset] === undefined ||
-    pythAge[marketAsset] === null ||
-    (pythAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
+    priceAge[marketAsset] === undefined ||
+    priceAge[marketAsset] === null ||
+    (priceAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
   const cashOutValue =
     !cashOutPriceStale &&
     lockedOdds !== null && positionCurrentOdds !== null
@@ -2194,7 +2186,7 @@ export default function App() {
     !position.claimed &&
     cashOutValue !== null &&
     cashOutValue > 0;
-  // Cash out is paused, not priced, when the Pyth price is stale.
+  // Cash out is paused, not priced, when the posted price is stale.
   // The figure is hidden on purpose, a stale figure is worse
   // than no figure: on 5 Dec 2026 a stale ETH price made a
   // multi preview wrong by 68 percent.
@@ -2211,11 +2203,11 @@ export default function App() {
       ? HOUSE_MAX_BET_LAST_MIN_USDC
       : HOUSE_MAX_BET_USDC;
   // Single bet payout cap, 5 Dec 2026, same treatment as the
-  // multi slip: a win pays at most 100 USDC, so the useful
-  // max stake at these odds is 100 divided by the odds, never
-  // above the house max bet. At 36.96x that is 2.71 USDC, at
-  // 1.01x the house max of 5 USDC still binds. Small stakes
-  // keep the 50x clamp: 1 USDC at 36.96x pays 36.96 in full.
+  // multi slip: a win pays at most 1000 USDC, so the useful
+  // max stake at these odds is 1000 divided by the odds, never
+  // above the house max bet of 20 USDC. At 36.96x that is 20
+  // USDC, the house max binds. Small stakes keep the 50x clamp:
+  // 1 USDC at 36.96x pays 36.96 in full.
   // The program already caps the payout on chain, this only
   // stops the app offering a stake whose extra USDC can never
   // pay. maxStakeForCap lives in lib/multi.ts and is already
@@ -2275,20 +2267,20 @@ export default function App() {
   const multiStakeNum = Number.parseFloat(multiStake) || 0;
   const slipPayout = cappedPayoutUsdc(multiStakeNum, slipOdds);
   const slipMaxStake = maxStakeForCap(slipOdds);
-  // When the combined odds are over 100x, the useful max stake
+  // When the combined odds are over 1000x, the useful max stake
   // falls below the 1 USDC minimum stake, so no legal stake
-  // exists. The program would take 1 USDC and pay 100, but the
+  // exists. The program would take 1 USDC and pay 1000, but the
   // app must not offer a slip that can never be placed. Cash
   // out v3, 5 Dec 2026: this preview gate is not the binding
   // one any more. At confirm time the slip is re-priced with
-  // fresh Pyth prices, and the program rejects a slip whose
-  // locked combined is over 100x, because the preview odds
+  // fresh CoinGecko prices, and the program rejects a slip whose
+  // locked combined is over 1000x, because the preview odds
   // from when legs were added go stale and a 2961x slip placed
   // after the cap fix was live.
   const slipTooBig = slipMaxStake < MULTI_MIN_STAKE_USDC;
-  // Cap the stake in the app at the useful max: 100 divided by
+  // Cap the stake in the app at the useful max: 1000 divided by
   // the combined odds, never above the 50 USDC slip limit.
-  // Above this stake a win still only pays 100 USDC, so the
+  // Above this stake a win still only pays 1000 USDC, so the
   // extra stake is wasted. No program change, app only.
   // The Max button sets the max rounded to 2 decimals, for
   // example 3.90 when the true max is 3.8986, so the gate
@@ -2486,7 +2478,7 @@ export default function App() {
             const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
             const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
             const prevCashedOut = row.status === 'cashed_out';
-            // House payout is capped at 100 USDC, the only safety.
+            // House payout is capped at 1000 USDC, the only safety.
             // An old parimutuel row has no locked odds, so its saved
             // payout is shown as it is, the cap only applies to
             // house rows, which always have locked odds.
@@ -2562,14 +2554,14 @@ export default function App() {
                 .map((l) => (l.locked_odds_milli ?? 0) / 1000),
             ) || 1;
             // Cash out v3, 5 Dec 2026: every still open leg needs
-            // a Pyth price at most 120 seconds old, per leg asset.
+            // a CoinGecko price at most 300 seconds old, per leg asset.
             // Won and void legs need no price. A stale or unknown
             // price pauses the cash out, it never shows a stale
             // figure: on 5 Dec 2026 a stale ETH price made a
             // multi preview wrong by 68 percent.
             const multiPriceStale = legs.some(({ leg }, i) => {
               if (results[i] !== 'pending') return false;
-              const age = pythAge[leg.asset ?? 'SOL'];
+              const age = priceAge[leg.asset ?? 'SOL'];
               return age === undefined || age === null || age > CASHOUT_MAX_PRICE_AGE_SECS;
             });
             const multiCurrentOdds = legs.map(({ leg, market: legMarket }, i) => {
@@ -2673,7 +2665,7 @@ export default function App() {
                                     publicKey!,
                                     new PublicKey(row.multi_address),
                                     row.legs.map((l) => new PublicKey(l.market_address)),
-                                    row.legs.map((l) => pushFeedAccountForAsset(l.asset ?? 'SOL')),
+                                    row.legs.map((l) => l.asset ?? 'SOL'),
                                     siblings,
                                   ),
                                 );
@@ -2860,7 +2852,7 @@ export default function App() {
         ) : (
           <div className="price price-loading">Loading price</div>
         )}
-        <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
+        <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
         <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Opening price ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={infoOpen('strictlyAbove')} onClick={() => toggleInfo('strictlyAbove')}>i</button></p>
         {infoOpen('strictlyAbove') && (
           <div className="info-panel">
@@ -2919,7 +2911,7 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
@@ -2938,7 +2930,7 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
                 <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
@@ -2995,7 +2987,7 @@ export default function App() {
             )}
           </div>
           {overSingleMaxStake && (
-            <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 100 USDC.</p>
+            <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 1000 USDC.</p>
           )}
           {aggCapText !== null && (
             <p>{aggCapText}</p>
@@ -3011,7 +3003,7 @@ export default function App() {
                     market.address,
                     betSide,
                     usdcToBaseUnits(betAmount),
-                    pushFeedAccountForAsset(marketAsset),
+                    marketAsset,
                     siblingMarketPdas(market.creator, Number(marketId), nowSecs),
                   ),
                 );
@@ -3121,7 +3113,7 @@ export default function App() {
                   onClick={() => {
                     const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
                     placedMultiId.current = id;
-                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, feedAccount: pushFeedAccountForAsset(l.asset ?? 'SOL') }));
+                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, asset: l.asset ?? 'SOL' }));
                     const siblings = (slipReprice?.siblings ?? []).map((s) => new PublicKey(s));
                     const confirmOdds = slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined;
                     const confirmLegs = liveSlipLegs.length;
@@ -3181,7 +3173,7 @@ export default function App() {
                 onClick={() =>
                   run('Cash out', async () => {
                     const tx = new Transaction().add(
-                      await cashOutIx(publicKey!, market.address, pushFeedAccountForAsset(marketAsset), siblingMarketPdas(market.creator, Number(marketId), nowSecs)),
+                      await cashOutIx(publicKey!, market.address, marketAsset, siblingMarketPdas(market.creator, Number(marketId), nowSecs)),
                     );
                     return tx;
                   })
@@ -3198,11 +3190,11 @@ export default function App() {
       {market !== null && canClaim && (
         <section className="card">
           <h2>Claim winnings</h2>
-          <p>Settlement uses the first Pyth price at or after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
+          <p>Settlement uses the CoinGecko price at close, posted by the keeper. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
           {infoOpen('settleClaim') && (
             <div className="info-panel">
               <p>When the market closes, Agora settles it, then winners can claim their winnings.</p>
-              <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+              <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
               <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
             </div>
           )}
@@ -3247,7 +3239,7 @@ export default function App() {
         <div className="footer-inner">
           <div className="footer-top">
             <div className="footer-signature">
-              {AGORA_LOGO_DATA_URI ? <img src={AGORA_LOGO_DATA_URI} alt="Agora logo" width="28" height="28" /> : null}
+              <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
               <a className="footer-brand" href="#pick">AGORA</a>
               <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
             </div>
@@ -3255,7 +3247,7 @@ export default function App() {
           </div>
         </div>
         <div className="footer-giant" aria-hidden="true">AGORA</div>
-        <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
+        <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
       </footer>
     </div>
   );

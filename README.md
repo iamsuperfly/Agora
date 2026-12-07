@@ -10,7 +10,7 @@ Tier 1: the top 20 crypto by market cap, stablecoins, wrapped tokens and staked 
 
 Tier 2: any user can create a market on any CoinGecko verified Solana token. Winner takes all. Winners split the pool pro rata to stake. No odds, no cash out, no multi bet legs.
 
-This is a new feature built from 1 Dec 2026, based on Gerda code, with a new program and a new settlement path. Gerda settled on Pyth. Agora settles on a posted CoinGecko close price.
+This is a new feature built from 1 Dec 2026, based on Gerda code, with a new program and a new settlement path. Gerda settled on an on-chain oracle. Agora settles on a posted CoinGecko close price.
 
 ## Limits
 
@@ -56,7 +56,7 @@ Clean rebuild pushed as the first commit. Not yet done:
 - The program is not deployed yet. The program keypair is saved locally only, never in the repo.
 - The Supabase project is not created yet. The migrations in `supabase/migrations/` are the Gerda schema, plus a `tier` and `coingecko_id` column and a new `user_markets` table still to be added.
 - The Vercel project is not created yet.
-- The settle path change is the next step: the program code in this commit is still the Gerda baseline, with Pyth feed IDs for SOL, ETH and BTC in `program/src/state.rs`. Those will be replaced by the posted CoinGecko price path, the config account, and the 12 leg multi bet account of 518 bytes.
+  - The settle path change is done: the program uses the posted CoinGecko price path, with a config account holding the limits and a 12 leg multi bet account of 518 bytes. No on-chain oracle account remains.
 - The program is not verified yet. Verification happens right after the deploy, first with `solana-verify` locally, then with a GitHub Action, with the manual `solana program dump` sha256 comparison as fallback.
 
 ## Setup

@@ -211,6 +211,6 @@ create policy share_codes_anon_select_by_code
 -- table, or a group id on bets, plus a new program instruction.
 -- Do not add multi bet columns here.
 -- ETH/BTC: a future migration only. Adding ETH and BTC needs an
--- asset column on bets and share_codes, plus separate Pyth feeds
--- in the program. Do not add an asset column here.
+-- asset column on bets and share_codes, plus separate CoinGecko
+-- source ids in the program. Do not add an asset column here.
 -- ----------------------------------------------------------------
