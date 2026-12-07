@@ -1,0 +1,152 @@
+// User registration, through /api/auth.
+// Registration is not just connecting a wallet. Connecting is
+// temporary, registering is signing a short message, "Sign in to
+// Agora", which proves the wallet is yours. No password, no email,
+// no gas, no KYC.
+//
+// The signed message is only the proof at sign-in. After that
+// check, the server issues a session token, random, valid 30
+// days, stored only as a hash server side, tied to the wallet,
+// revocable. The browser keeps the token in localStorage, so it
+// lasts across tabs and reloads, and sends it on every call
+// instead of signing again. There is no 9 minute re-sign and no
+// per tab re-sign. After 30 days the token expires and the wallet
+// signs once again for a new one. Signing out revokes the token
+// server side and clears it locally, the wallet stays registered,
+// it is not deleted.
+//
+// A referral code is one per-user code given at sign-up, distinct
+// from the per-bet share codes. A new user can sign up with one,
+// it is recorded once, at first sign-up, and never changed after.
+// There is no incentive on it, and no referral payout anywhere.
+//
+// On localhost there is no Vercel function, so these calls return
+// null and the page carries on without registration.
+import type { BetAuth, ServerAuth } from './mybets';
+
+export interface Profile {
+  wallet_address: string;
+  first_seen: string;
+  last_seen: string;
+  total_bets: number;
+  total_volume_usdc: number;
+  total_wins: number;
+  total_losses: number;
+  // Cashed out bets, counted separately, never as a win and
+  // never as a loss.
+  total_cashed_out: number;
+  // USDC won: the payout on won and claimed bets only, from
+  // Supabase, counted fresh on every profile read. A cashed out
+  // bet adds nothing here, its cash out amount is not a win.
+  total_won_usdc: number;
+  referral_code: string | null;
+  referred_by: string | null;
+}
+
+export interface Session {
+  wallet: string;
+  token: string;
+  expires_at: string;
+}
+
+export interface SignedIn {
+  profile: Profile;
+  session: Session;
+  auth: BetAuth | null;
+}
+
+const SESSION_KEY = 'agora.session.v1';
+
+async function callAuth(body: Record<string, unknown>): Promise<any | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const res = await fetch(`${window.location.origin}/api/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function storeSession(signedIn: SignedIn): void {
+  try {
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify(signedIn));
+  } catch {
+    // Storage is best effort, the sign-in still stands.
+  }
+}
+
+// Sign in, or sign up on first sign-in. The referral code is
+// optional, and only counts on a first sign-up. A bad code fails
+// the sign-up, so a mistyped code is never silently dropped.
+export async function signIn(auth: BetAuth, referralCode?: string): Promise<SignedIn | null> {
+  const code = typeof referralCode === 'string' && referralCode.trim() ? referralCode.trim() : undefined;
+  const data = await callAuth({
+    action: 'register',
+    ...auth,
+    referral_code: code ?? null,
+  });
+  if (!data || !data.profile || !data.session || !data.session.token) return null;
+  const signedIn: SignedIn = { profile: data.profile as Profile, session: data.session as Session, auth };
+  storeSession(signedIn);
+  return signedIn;
+}
+
+// Refresh the profile with the session token, no fresh sign
+// needed. A token that has expired or been revoked returns null.
+// A fresh signature works too, for a wallet that has no token
+// yet, and the server issues a token for it in return.
+export async function fetchProfile(auth: Session | ServerAuth): Promise<SignedIn | null> {
+  const body =
+    'token' in auth
+      ? { action: 'profile', wallet: auth.wallet, token: auth.token }
+      : { action: 'profile', ...auth };
+  const data = await callAuth(body);
+  if (!data || !data.profile || !data.session || !data.session.token) return null;
+  const signedIn: SignedIn = { profile: data.profile as Profile, session: data.session as Session, auth: null };
+  storeSession(signedIn);
+  return signedIn;
+}
+
+// The stored sign-in, from localStorage, while the token is
+// still valid. A stored signature from the old 9 minute session
+// has no token, so it is ignored and the wallet signs once more.
+export function storedSignIn(wallet: string): SignedIn | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SignedIn;
+    if (!parsed || !parsed.profile || !parsed.session || !parsed.session.token) return null;
+    if (parsed.session.wallet !== wallet) return null;
+    if (new Date(parsed.session.expires_at).getTime() <= Date.now()) return null;
+    return { ...parsed, auth: null };
+  } catch {
+    return null;
+  }
+}
+
+// Sign out: revoke the token server side, then clear it locally.
+export async function signOut(session?: Session | null): Promise<void> {
+  if (typeof window === 'undefined') return;
+  if (session?.token) {
+    try {
+      await fetch(`${window.location.origin}/api/auth`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'signout', wallet: session.wallet, token: session.token }),
+      });
+    } catch {
+      // The token is cleared locally below either way.
+    }
+  }
+  try {
+    window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Nothing stored, nothing to clear.
+  }
+}

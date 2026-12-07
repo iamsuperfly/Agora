@@ -1,0 +1,17 @@
+[package]
+name = "agora"
+version = "0.1.0"
+edition = "2021"
+description = "Yes/no USDC prediction market on Solana devnet, resolved automatically by the Pyth SOL/USD oracle"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "1.18"
+spl-token = { version = "4", features = ["no-entrypoint"] }
+borsh = "0.10"
+
+[dev-dependencies]
+solana-program = "1.18"

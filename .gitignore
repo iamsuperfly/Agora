@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+data/
+**/keypair.json
+program/target/
+frontend/dist/
+frontend/node_modules/
+hidden_files/
+# Local only, faucet test sweep, not repo code
+keeper/sweep-test-1-80-to-agora.mjs

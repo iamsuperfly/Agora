@@ -1,0 +1,24 @@
+{
+  "dependencies": {
+    "@noble/curves": "^1.9.7",
+    "@pythnetwork/pyth-solana-receiver": "0.17.0",
+    "@solana/spl-token": "^0.4.8",
+    "@solana/web3.js": "^1.98.0"
+  },
+  "description": "Agora recurring market keeper, devnet only. Creates the next market in each duration series and settles the previous one.",
+  "name": "agora-keeper",
+  "private": true,
+  "scripts": {
+    "dry": "node recurring.mjs --once --dry-run",
+    "start": "node recurring.mjs --once"
+  },
+  "type": "module",
+  "version": "0.1.0",
+  "overrides": {
+    "jito-ts": {
+      "@solana/web3.js": {
+        "rpc-websockets": "7.5.0"
+      }
+    }
+  }
+}

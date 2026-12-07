@@ -1,0 +1,3262 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PublicKey, Transaction } from '@solana/web3.js';
+import { useConnection, useWallet } from '@solana/wallet-adapter-react';
+import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
+import {
+  SIDE_NO,
+  SIDE_YES,
+  HOUSE_LAST_MIN_SECS,
+  HOUSE_MAX_BET_LAST_MIN_USDC,
+  HOUSE_MAX_BET_USDC,
+  HOUSE_MAX_PAYOUT_USDC,
+  baseUnitsToUsdc,
+  assetForFeedIdHex,
+  feedIdHexForAsset,
+  cashOutIx,
+  cashOutMultiIx,
+  claimIx,
+  claimMultiIx,
+  confirmTransactionHttps,
+  connection as makeConnection,
+  decodeMarket,
+  decodeMultiBet,
+  decodePosition,
+  fetchAccountInfoWithRetry,
+  fetchWalletUsdcBalance,
+  marketPda,
+  microUsdToUsd,
+  pushFeedAccountForAsset,
+  multiPda,
+  placeBetIx,
+  placeMultiBetIx,
+  positionPda,
+  siblingMarketPdas,
+  siblingMarketPdasForLegs,
+  usdcToBaseUnits,
+} from './lib/solana';
+import {
+  KEEPER_CREATOR,
+  KEEPER_CREATORS,
+  SERIES,
+  closeTsFor,
+  marketIdFor,
+  formatThresholdUsd,
+  questionFor,
+  roundThresholdUsd,
+  seriesForAsset,
+} from './lib/recurring';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPythFeedAge, fetchPythFeedPrice, type LivePrice } from './lib/pyth';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaUsdForMarket } from './lib/houseOdds';
+import {
+  MULTI_MAX_LEGS,
+  MULTI_MAX_PAYOUT_USDC,
+  MULTI_MAX_STAKE_USDC,
+  MULTI_MIN_LEGS,
+  MULTI_MIN_STAKE_USDC,
+  cappedPayoutUsdc,
+  combinedOdds,
+  legResult,
+  maxStakeForCap,
+  multiCashOutFor,
+  multiProgress,
+  progressText,
+  type SlipLeg,
+} from './lib/multi';
+import {
+  fetchFearGreedCached,
+  fetchGlobalMetricsCached,
+  fetchTrendingCached,
+  loadSentimentSamples,
+  recordSentimentSample,
+  seedSentimentHistory,
+  type Sentiment,
+  type SentimentSample,
+} from './lib/sentiment';
+import { AGORA_LOGO_DATA_URI } from './lib/logo';
+import {
+  fetchMyBets,
+  fetchMyMultiBets,
+  recordBet,
+  recordCashOut,
+  recordMultiBet,
+  recordMultiCashOut,
+  refreshMarket as refreshMarketInSupabase,
+  refreshMultiBet,
+  signAuth,
+  type BetAuth,
+  type BetInput,
+  type BetRow,
+  type MultiBetInput,
+  type MultiBetRow,
+  type ServerAuth,
+} from './lib/mybets';
+import {
+  copyShare,
+  createMultiShareDetailed,
+  extractShareCode,
+  resolveShare,
+  type ShareRow,
+} from './lib/share';
+import {
+  fetchProfile,
+  signIn as signInToAgora,
+  signOut as clearSignIn,
+  storedSignIn,
+  type Session,
+  type SignedIn,
+} from './lib/auth';
+
+// Cash out v3, 5 Dec 2026: a cash out is priced on a live Pyth
+// price, so its price must be at most 120 seconds old, per asset.
+// The ETH push feed went 246 seconds between publishes on 5 Dec
+// 2026 while SOL and BTC kept updating, and that stale price
+// plus the jump after it made a multi cash out preview wrong by
+// 68 percent. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
+const CASHOUT_MAX_PRICE_AGE_SECS = 120;
+
+// Multi bet reprice, 7 Dec 2026: the page re-checks every leg's
+// live odds before it confirms a slip. The program accepts prices
+// up to 600 seconds old, so the preview uses 300, well inside
+// what the chain allows, instead of the 120 second cash out
+// limit that kept marking slips stale and blocking placement.
+const MULTI_REPRICE_MAX_PRICE_AGE_SECS = 300;
+
+// All twelve series the keeper creates, house odds only,
+// 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
+// series of the picked asset, but a wallet can have bets in any of
+// the twelve, so the repair scan below walks all of them. Old
+// parimutuel markets are not scanned any more: every parimutuel
+// position is settled and claimed, and the old rows already saved
+// in Supabase still show in My bets.
+const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
+  { label: '30m', seconds: 1800, baseId: 5000000, asset: 'SOL' },
+  { label: '1h', seconds: 3600, baseId: 6000000, asset: 'SOL' },
+  { label: '4h', seconds: 14400, baseId: 7000000, asset: 'SOL' },
+  { label: '1d', seconds: 86400, baseId: 8000000, asset: 'SOL' },
+  { label: '30m', seconds: 1800, baseId: 15000000, asset: 'ETH' },
+  { label: '1h', seconds: 3600, baseId: 16000000, asset: 'ETH' },
+  { label: '4h', seconds: 14400, baseId: 17000000, asset: 'ETH' },
+  { label: '1d', seconds: 86400, baseId: 18000000, asset: 'ETH' },
+  { label: '30m', seconds: 1800, baseId: 25000000, asset: 'BTC' },
+  { label: '1h', seconds: 3600, baseId: 26000000, asset: 'BTC' },
+  { label: '4h', seconds: 14400, baseId: 27000000, asset: 'BTC' },
+  { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
+];
+
+type FoundBet = {
+  marketId: number;
+  address: ReturnType<typeof marketPda>[0];
+  market: ReturnType<typeof decodeMarket>;
+  position: ReturnType<typeof decodePosition>;
+  positionAddress: ReturnType<typeof positionPda>[0];
+};
+
+// How far back the once per session full repair scan looks, in
+// markets per series. 50 covers about 25 hours of 30m markets,
+// about 2 days of 1h, about 8 days of 4h and 50 days of 1d. The
+// old last 10 only covered 5 hours of 30m markets, so a 5 USDC
+// bet on 30m market 1997989, 27 epochs back, was never repaired.
+// The per load diff below still uses 10, only the full scan uses
+// 50, so the cost lands once per page session, not every load.
+// Scan the last few markets in one series from the chain and
+// return the bets this wallet placed there. Market and position
+// reads run six at a time, so a full scan does not take a minute.
+// Both keeper creators are checked: markets created before the
+// 5 Dec 2026 key rotation live under OLD_KEEPER_CREATOR, markets
+// after it under KEEPER_CREATOR, and the two are different
+// accounts for the same market id, so checking only the new
+// creator misses every pre rotation bet, including the user 20
+// USDC win on 1h market 2498998 and the bettor 5 USDC win on 30m
+// market 1997989. A wallet can hold a bet in both parallel
+// markets for one id, so both are kept, never deduped by id.
+async function scanSeriesBets(
+  conn: ReturnType<typeof makeConnection>,
+  wallet: import('@solana/web3.js').PublicKey,
+  def: { label: string; seconds: number; baseId: number },
+  count: number,
+): Promise<FoundBet[]> {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const epoch = Math.floor(nowSecs / def.seconds);
+  const ids: { id: bigint; creator: import('@solana/web3.js').PublicKey }[] = [];
+  for (const creator of KEEPER_CREATORS) {
+    for (let offset = 1; offset <= count; offset += 1) {
+      ids.push({ id: BigInt(def.baseId + epoch - offset), creator });
+    }
+  }
+  const found: FoundBet[] = [];
+  for (let start = 0; start < ids.length; start += 6) {
+    const batch = await Promise.all(
+      ids.slice(start, start + 6).map(async ({ id, creator }) => {
+        let addr;
+        try {
+          [addr] = marketPda(creator, id);
+        } catch {
+          return null;
+        }
+        let info;
+        try {
+          info = await fetchAccountInfoWithRetry(conn, addr, 1);
+        } catch {
+          return null;
+        }
+        if (!info) return null;
+        let decoded;
+        try {
+          decoded = decodeMarket(addr, info.data);
+        } catch {
+          return null;
+        }
+        let posAddr;
+        let posInfo;
+        try {
+          [posAddr] = positionPda(addr, wallet);
+          posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+        } catch {
+          return null;
+        }
+        if (!posInfo) return null;
+        const pos = decodePosition(posInfo.data);
+        if (pos.amountYes + pos.amountNo === 0n) return null;
+        return {
+          marketId: Number(id),
+          address: addr,
+          market: decoded,
+          position: pos,
+          positionAddress: posAddr,
+        };
+      }),
+    );
+    for (const item of batch) if (item) found.push(item);
+  }
+  return found;
+}
+
+function labelForMarketId(marketId: number): string {
+  const base = Math.floor(marketId / 1000000) * 1000000;
+  const labels: Record<number, string> = {
+    1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
+    5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
+    11000000: '30m', 12000000: '1h', 13000000: '4h', 14000000: '1d',
+    15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
+    21000000: '30m', 22000000: '1h', 23000000: '4h', 24000000: '1d',
+    25000000: '30m', 26000000: '1h', 27000000: '4h', 28000000: '1d',
+  };
+  return labels[base] ?? '30m';
+}
+
+/** Asset for a market id, same rule as the program. */
+function assetForMarketId(marketId: number): string {
+  if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
+  return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
+}
+
+function betInputFor(found: FoundBet): BetInput {
+  return {
+    market_address: found.address.toBase58(),
+    market_id: found.marketId,
+    asset: assetForMarketId(found.marketId),
+    series: labelForMarketId(found.marketId),
+    side: found.position.side,
+    stake_usdc: Number(found.position.amountYes + found.position.amountNo) / 1000000,
+    locked_odds_milli: found.position.lockedOddsMilli > 0 ? found.position.lockedOddsMilli : null,
+    threshold_usd: Number(found.market.thresholdMicroUsd) / 1000000,
+    close_ts: Number(found.market.closeTs),
+  };
+}
+
+const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
+function formatTimeLeft(secs: number): string {
+  if (secs <= 0) return 'Closed';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+// Clock labels, 5 Dec 2026: formatTimeLeft used to return a bare
+// "18:32" under an hour, which reads as 18 hours 32 minutes, it
+// is 18 minutes 32 seconds. The closes line used to show a local
+// wall clock with no timezone, so a judge in another timezone
+// saw a different time. Both now name the unit and the zone, so
+// the countdown and the closes time are one clock, not two.
+function formatCloseTime(tsSecs: number): string {
+  return new Date(tsSecs * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+}
+
+function formatCloseDateTime(tsSecs: number): string {
+  return new Date(tsSecs * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+}
+
+export default function App() {
+  const { connection } = useConnection();
+  const { publicKey, sendTransaction, signMessage } = useWallet();
+  // Asset picker, SOL, ETH or BTC, default SOL. Everything below
+  // follows the pick: live price, threshold, market list, odds.
+  // Multi slips can still mix all three assets, a leg keeps its
+  // own asset, the picker only chooses what the main market shows.
+  const [asset, setAsset] = useState<'SOL' | 'ETH' | 'BTC'>('SOL');
+  const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
+  const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
+  const [liveBtcPrice, setLiveBtcPrice] = useState<LivePrice | null>(null);
+  // Live price of the picked asset. All three assets are fetched,
+  // so a multi slip with legs in any of them still prices each
+  // leg live.
+  const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : liveSolPrice;
+  const [priceError, setPriceError] = useState('');
+  const [, setSentiment] = useState<Sentiment | null>(null);
+  const [, setSentimentSamples] = useState<SentimentSample[]>(() =>
+    loadSentimentSamples(),
+  );
+  const livePriceRef = useRef<LivePrice | null>(null);
+  const [duration, setDuration] = useState(0);
+  const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
+  const [marketError, setMarketError] = useState('');
+  // Sibling markets for the aggregate exposure cap, fix 3, 5 Dec
+  // 2026: the other three durations of this asset, same creator,
+  // read in loadMarket alongside the market itself. Missing
+  // siblings stay out of the list and count as zero liability,
+  // the program still takes their PDAs, so the aggregate the
+  // page shows is the aggregate the program reads.
+  const [siblingMarkets, setSiblingMarkets] = useState<ReturnType<typeof decodeMarket>[]>([]);
+  // Last ten settled markets, public results, fix 4, 5 Dec 2026:
+  // read from the market accounts on chain, previous epochs of
+  // all twelve series, both keeper creators, newest close first.
+  // The odds offered come from /api/settled, the earliest bet
+  // recorded per side per market in Supabase, because the chain
+  // does not store offered odds. A market nobody bet on has no
+  // odds to show. This is a public list of settled markets only,
+  // never personal bet history. If Supabase is down the list
+  // still shows from the chain, with the odds marked unavailable.
+  type SettledMarket = {
+    marketId: number;
+    address: string;
+    asset: string;
+    label: string;
+    thresholdUsd: number;
+    closeTs: number;
+    resolvedPriceUsd: number;
+    winningSide: number;
+  };
+  const [settledMarkets, setSettledMarkets] = useState<SettledMarket[]>([]);
+  const [settledOdds, setSettledOdds] = useState<Record<number, { yes: number | null; no: number | null }>>({});
+  const [settledError, setSettledError] = useState('');
+  const settledInFlight = useRef(false);
+  // Sibling-only aggregate liabilities for multi slip legs,
+  // fix 3, 5 Dec 2026: per asset, the aggregate Yes and No
+  // liabilities of the sibling markets of the open leg markets,
+  // open and before close only. The multi cash out preview adds
+  // the slip's own leg markets on top, exactly as the program
+  // sums leg markets plus siblings, so the preview prices from
+  // the same aggregate book as the program.
+  const [multiSibAggByAsset, setMultiSibAggByAsset] = useState<Record<string, { yes: number; no: number }>>({});
+  const [position, setPosition] = useState<ReturnType<typeof decodePosition> | null>(null);
+  // My bets, from Supabase through /api/bets, full history, no
+  // row limit, newest first. The old stopgap only ever loaded the
+  // last 3 markets from the chain, so a bet vanished from the page
+  // once the epoch rolled over and its Claim button went dead.
+  // Each entry keeps its saved row plus the live market and
+  // position from the chain, so Settle and Claim still work per
+  // entry. When Supabase has no rows for a wallet yet, the page
+  // backfills the last 50 markets from the chain, both keeper
+  // creators, and saves them, then refreshes any that already
+  // resolved so the profile counts the win and the payout.
+  const [myBets, setMyBets] = useState<
+    { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]
+  >([]);
+  const myBetsInFlight = useRef(false);
+  // My bets filter: All bets, Single bets or Multi bets.
+  // Default All, so single bets and multi slips show together.
+  const [betsFilter, setBetsFilter] = useState<'all' | 'single' | 'multi'>('all');
+  // My bets status filter: All, Active, Won, Lost or Cashed out.
+  // Default All, so every status shows. It filters the rows
+  // already loaded, no new read, and combines with the type
+  // filter above: type AND status.
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'won' | 'lost' | 'cashed_out'>('all');
+  // The filter menus are custom, not native <select>s, so they
+  // match the Agora theme instead of the phone system menu.
+  const [betsFilterOpen, setBetsFilterOpen] = useState(false);
+  const [statusFilterOpen, setStatusFilterOpen] = useState(false);
+  // Each info icon opens only its own panel. One shared boolean
+  // used to open every panel at once, so each panel now has its
+  // own key in this set.
+  const [openInfo, setOpenInfo] = useState<ReadonlySet<string>>(new Set());
+  const toggleInfo = (key: string) =>
+    setOpenInfo((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const infoOpen = (key: string) => openInfo.has(key);
+  // True while My bets or My multi bets are loading, so the
+  // section can say Loading instead of "No bets yet" while the
+  // first load is still running.
+  const [myBetsLoading, setMyBetsLoading] = useState(false);
+  const [myMultisLoading, setMyMultisLoading] = useState(false);
+  // The full repair scan runs once per wallet per page session,
+  // not on every 30 second reload, because it reads all eight
+  // series. The selected series diff below runs every load.
+  const fullBackfillWallet = useRef<string | null>(null);
+  // The profile is refreshed every time a stored sign-in is
+  // restored, on every load, not only once per wallet per page
+  // session. Before this it was refreshed once, so a bet placed
+  // before Supabase could record it, or a save that failed,
+  // stayed missing from the profile until the next bet or a
+  // manual Refresh tap.
+  const authRef = useRef<BetAuth | null>(null);
+  // The long session token, issued at sign-in, valid 30 days.
+  // It is the first proof getAuth tries, so a signed-in wallet
+  // never signs again until the token expires.
+  const sessionRef = useRef<Session | null>(null);
+  // Share codes. A link looks like /bet/ABC123. The code is read
+  // from the address, the shared bet is loaded from /api/share
+  // with no sign in, and Copy this bet fills the bet card with
+  // the same side and stake, at the current odds. There is no
+  // referral here: a share code only copies a bet, referred_by
+  // is a per-user code given at sign-up, in the registration step.
+  // The code can also be pasted into the box below, as a code on
+  // its own or as a full link, and the same shared bet loads.
+  const [sharedCode, setSharedCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const m = window.location.pathname.match(/^\/bet\/([A-Za-z0-9]{6,10})\/?$/);
+    return m ? m[1].toUpperCase() : null;
+  });
+  // /profile is a profile-only page, like /bet/<code> is a shared-bet
+  // page. On /profile the profile shows even with no wallet, with
+  // the connect prompt. On / the profile stays hidden until a
+  // wallet is connected.
+  const [isProfilePage] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return /^\/profile\/?$/.test(window.location.pathname);
+  });
+  const [pasteInput, setPasteInput] = useState('');
+  const [pasteError, setPasteError] = useState(false);
+  const [sharedBet, setSharedBet] = useState<ShareRow | null>(null);
+  const [sharedBetMissing, setSharedBetMissing] = useState(false);
+  const [copiedShared, setCopiedShared] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  // Multi bet slip. One slip, several picks, one stake, combined
+  // odds multiply, max payout 100 USDC. Tapping Add to slip on a
+  // market adds that pick at the live house odds shown at the
+  // time. Tapping the same pick again removes it, tapping the
+  // opposite side swaps it. The slip stays while the page switches
+  // between times, so picks from different markets collect in it.
+  // Odds lock on chain when the slip is placed, not when a pick
+  // is added, and the saved slip reads the locked odds back from
+  // the chain. A pick whose market closed while the slip was
+  // being built is dropped from the slip, with a plain note.
+  const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
+  const [multiStake, setMultiStake] = useState('5');
+  const [multiConfirm, setMultiConfirm] = useState(false);
+  // Bet confirmation, 7 Dec 2026: after a bet lands, show the
+  // confirmation right where the user placed it, so they do not
+  // have to scroll to the top to see it worked. The panel also
+  // holds the slip section open, so the page does not jump to
+  // the bottom when the slip clears.
+  const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
+  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number } | null>(null);
+  // Cash out v3, 5 Dec 2026: the age in seconds of the Pyth push
+  // feed price per asset, read from the chain, not from the
+  // display price. A fallback display price has age 0 always, so
+  // it cannot tell a fresh Pyth price from a stale one. Null or
+  // missing means unknown, treated as stale, cash out pauses.
+  const [pythAge, setPythAge] = useState<Record<string, number | null>>({});
+  // Cash out v3, 5 Dec 2026: the slip re-priced at confirm time
+  // with fresh Pyth prices, one per leg, read from the chain.
+  // The preview odds from when legs were added go stale, and the
+  // program locks live odds at placement, so a slip that looked
+  // placeable at add time can be over 100x at confirm time.
+  // Null means no reprice has run yet for this slip.
+  const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean; aggBlocked: boolean; aggBlockedText: string; siblings: string[] } | null>(null);
+  // Max stake auto-adjust note, 7 Dec 2026: set when the reprice
+  // brings the stake down because the odds moved.
+  const [stakeAdjustedNote, setStakeAdjustedNote] = useState<string | null>(null);
+  const [slipRepriceBusy, setSlipRepriceBusy] = useState(false);
+  // The slip id of the multi bet just placed, so the save after
+  // the transaction lands reads back the same slip account.
+  const placedMultiId = useRef<bigint | null>(null);
+  // My multi bets, from Supabase through /api/multi, each with
+  // its legs and the live leg markets from the chain, so the
+  // slip shows each leg Won or Lost and Claim only when every
+  // leg has won. There is no chain backfill for multi bets: a
+  // multi account is found by its slip id, which only the
+  // bettor knows, so the save after placement is the record.
+  const [myMultis, setMyMultis] = useState<
+    { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[]
+  >([]);
+  const myMultisInFlight = useRef(false);
+  const [multiShareByAddress, setMultiShareByAddress] = useState<Record<string, ShareRow>>({});
+  const [multiCashOutConfirm, setMultiCashOutConfirm] = useState<string | null>(null);
+  // Registration. Connecting a wallet is temporary, signing in
+  // registers the wallet: the wallet signs "Sign in to Agora",
+  // no password, no email, no gas. The profile holds the wallet's
+  // referral code, one per user, given at sign-up, and its totals.
+  // The referral code is not a share code, and there is no
+  // incentive on it. Signing out clears the sign-in, the wallet
+  // stays registered.
+  const [signedIn, setSignedIn] = useState<SignedIn | null>(null);
+  // True while a profile refresh is in flight, so the profile
+  // section can say it is updating instead of showing old
+  // totals with no sign anything is happening.
+  const [profileLoading, setProfileLoading] = useState(false);
+  // The wallet's USDC balance, read from its token account only.
+  // Null until the read lands, so the card shows Loading, not a
+  // wrong zero, and a failed read never blocks the stats.
+  const [walletUsdc, setWalletUsdc] = useState<number | null>(null);
+  const [walletUsdcKnown, setWalletUsdcKnown] = useState(false);
+  const [referralInput, setReferralInput] = useState('');
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [cashOutConfirm, setCashOutConfirm] = useState(false);
+  const [betSide, setBetSide] = useState<number>(SIDE_YES);
+  const [betAmount, setBetAmount] = useState('5');
+  const [busy, setBusy] = useState('');
+  const [notice, setNotice] = useState('');
+  const [slipFull, setSlipFull] = useState(false);
+  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const loadInFlight = useRef(false);
+
+  const assetSeries = seriesForAsset(asset);
+  const series = assetSeries[duration] ?? SERIES[duration];
+  const seriesClose = closeTsFor(series, nowSecs);
+  const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd, asset) : null;
+  const previewQuestion = previewThreshold !== null
+    ? questionFor(series, previewThreshold)
+    : `Will ${asset} close above the live price in ${series.label}?`;
+
+  // marketId is a bigint that only changes when the epoch
+  // rolls, so the market address below is stable for the whole epoch.
+  // Before this, the address was rebuilt every second from nowSecs,
+  // which rebuilt loadMarket every second, which fired a fresh RPC
+  // read every second and flooded the public RPC into rate limiting.
+  const marketId = marketIdFor(series, nowSecs);
+  const marketAddress = useMemo(() => {
+    try {
+      return marketPda(KEEPER_CREATOR, marketId)[0];
+    } catch {
+      return null;
+    }
+  }, [marketId]);
+
+  const loadMarket = useCallback(async () => {
+    if (!marketAddress) return;
+    if (loadInFlight.current) return;
+    loadInFlight.current = true;
+    const conn = makeConnection();
+    try {
+      let info: { data: Uint8Array } | null;
+      try {
+        info = await fetchAccountInfoWithRetry(conn, marketAddress);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : 'unknown error';
+        console.error('[Agora] market load failed', marketAddress.toBase58(), reason);
+        setMarket(null);
+        setMarketError(`Could not load this market from the chain (${reason}), retrying.`);
+        return;
+      }
+      if (!info) {
+        setMarket(null);
+        setSiblingMarkets([]);
+        setMarketError('This market opens soon, pick another time or wait a moment.');
+        return;
+      }
+      let decoded: ReturnType<typeof decodeMarket>;
+      try {
+        decoded = decodeMarket(marketAddress, info.data);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : 'unknown error';
+        console.error('[Agora] market decode failed', marketAddress.toBase58(), reason);
+        setMarket(null);
+        setMarketError(`Could not read this market from the chain (${reason}), retrying.`);
+        return;
+      }
+      setMarketError('');
+      setMarket(decoded);
+      // Sibling markets for the aggregate book, fix 3, 5 Dec
+      // 2026: the other three durations of this asset, same
+      // creator as this market. A sibling that does not exist
+      // yet is skipped here and counts as zero, the program
+      // still takes its PDA. Best effort, a failed read leaves
+      // the last siblings in place rather than blocking the
+      // market, and the next load retries.
+      try {
+        const sibAddrs = siblingMarketPdas(decoded.creator, Number(marketId), Math.floor(Date.now() / 1000));
+        const sibs: ReturnType<typeof decodeMarket>[] = [];
+        for (const addr of sibAddrs) {
+          try {
+            const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
+            if (sibInfo) sibs.push(decodeMarket(addr, sibInfo.data));
+          } catch {
+            // Missing or unreadable sibling counts as zero.
+          }
+        }
+        setSiblingMarkets(sibs);
+      } catch {
+        // Keep the last siblings, the next load retries.
+      }
+      setCashOutConfirm(false);
+      if (publicKey) {
+        try {
+          const [pos] = positionPda(marketAddress, publicKey);
+          const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+          setPosition(posInfo ? decodePosition(posInfo.data) : null);
+        } catch {
+          setPosition(null);
+        }
+      }
+    } finally {
+      loadInFlight.current = false;
+    }
+  }, [marketAddress, publicKey]);
+
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      try {
+        const [sol, eth, btc] = await Promise.all([
+          fetchLivePrice('SOL', connection),
+          fetchLiveEthPrice(connection),
+          fetchLiveBtcPrice(connection),
+        ]);
+        if (stop) return;
+        if (sol) setLiveSolPrice(sol);
+        if (eth) setLiveEthPrice(eth);
+        if (btc) setLiveBtcPrice(btc);
+        if (sol || eth || btc) {
+          setPriceError('');
+        } else {
+          setPriceError('Live price is unavailable right now, retrying.');
+        }
+      } catch {
+        if (!stop) setPriceError('Live price is unavailable right now, retrying.');
+      }
+    };
+    tick();
+    const t = setInterval(tick, 10_000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [connection]);
+
+  // Cash out v3, 5 Dec 2026: poll the Pyth push feed age for the
+  // assets that have an open cash out, every 10 seconds, same
+  // cadence as the live price tick. Only assets with an open
+  // single position or an open multi leg are read, so the page
+  // does not spend RPC reads when nothing can be cashed out.
+  // An age over 120 seconds, or an unreadable feed, pauses the
+  // cash out, it never shows a stale figure.
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      const assets = new Set<string>();
+      if (position && market && market.status === 0 && !position.claimed && position.lockedOddsMilli > 0) {
+        assets.add(assetForFeedIdHex(market.feedIdHex));
+      }
+      for (const m of myMultis) {
+        if (m.row.status !== 'open') continue;
+        for (const l of m.row.legs) assets.add(l.asset ?? 'SOL');
+      }
+      if (assets.size === 0) {
+        if (!stop) setPythAge({});
+        return;
+      }
+      const entries = await Promise.all(
+        [...assets].map(async (a) => {
+          const age = await fetchPythFeedAge(a as 'SOL' | 'ETH' | 'BTC', connection);
+          return [a, age] as const;
+        }),
+      );
+      if (stop) return;
+      setPythAge(Object.fromEntries(entries));
+    };
+    tick();
+    const t = setInterval(tick, 10_000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [connection, position, market, myMultis]);
+
+  useEffect(() => {
+    livePriceRef.current = livePrice;
+  }, [livePrice]);
+
+  useEffect(() => {
+    // Market sentiment, per timeframe, not a static card.
+    // Every Fear and Greed fetch records a sample with the live SOL
+    // price at that moment. Samples are still recorded, but they no
+    // longer move the preview odds: the on chain program takes no
+    // sentiment input, so the program is the authority.
+    // Each feed has its own interval, approved 4 Dec 2026: Fear
+    // and Greed every 2 hours, global metrics every 1 hour,
+    // community trending every 30 minutes. Live SOL price stays
+    // every 10 seconds in its own effect, untouched.
+    let stop = false;
+    const emptySentiment: Sentiment = { fearGreed: null, globalMetrics: null, trending: null };
+    const tickFearGreed = async () => {
+      try {
+        const fearGreed = await fetchFearGreedCached();
+        if (stop) return;
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), fearGreed }));
+        if (fearGreed) {
+          setSentimentSamples(
+            recordSentimentSample(fearGreed, livePriceRef.current?.priceUsd ?? null),
+          );
+        }
+      } catch {
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), fearGreed: null }));
+      }
+    };
+    const tickGlobal = async () => {
+      try {
+        const globalMetrics = await fetchGlobalMetricsCached();
+        if (stop) return;
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), globalMetrics }));
+      } catch {
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), globalMetrics: null }));
+      }
+    };
+    const tickTrending = async () => {
+      try {
+        const trending = await fetchTrendingCached();
+        if (stop) return;
+        setSentiment((prev) => ({ ...(prev ?? emptySentiment), trending }));
+      } catch {
+        if (!stop) setSentiment((prev) => ({ ...(prev ?? emptySentiment), trending: null }));
+      }
+    };
+    tickFearGreed();
+    tickGlobal();
+    tickTrending();
+    seedSentimentHistory()
+      .then((seeded) => {
+        if (!stop) setSentimentSamples(seeded);
+      })
+      .catch(() => {});
+    const tFearGreed = setInterval(tickFearGreed, 2 * 60 * 60_000);
+    const tGlobal = setInterval(tickGlobal, 60 * 60_000);
+    const tTrending = setInterval(tickTrending, 30 * 60_000);
+    return () => {
+      stop = true;
+      clearInterval(tFearGreed);
+      clearInterval(tGlobal);
+      clearInterval(tTrending);
+    };
+  }, []);
+
+  useEffect(() => {
+    const t = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // The session token first, a fresh signature only when there
+  // is no token. A signed-in wallet sends the token, valid 30
+  // days, kept in localStorage, so there is no 9 minute re-sign
+  // and no per tab re-sign. A wallet that has never signed in
+  // signs once, as before, so My bets still works for it.
+  const getAuth = useCallback(async (): Promise<ServerAuth | null> => {
+    if (!publicKey) return null;
+    const session = sessionRef.current;
+    if (session && session.wallet === publicKey.toBase58()) {
+      if (new Date(session.expires_at).getTime() > Date.now()) {
+        return { wallet: session.wallet, token: session.token };
+      }
+      sessionRef.current = null;
+    }
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (authRef.current) {
+      const signedAt = Number(authRef.current.message.split('\n')[2]?.replace('Time: ', ''));
+      if (Number.isFinite(signedAt) && nowSecs - signedAt < 540) return authRef.current;
+    }
+    const auth = await signAuth(publicKey, signMessage);
+    if (auth) authRef.current = auth;
+    return auth;
+  }, [publicKey, signMessage]);
+
+  // Restore a sign-in from localStorage, while the token is
+  // still valid, up to 30 days. A stored sign-in for another
+  // wallet is ignored. The profile is refreshed on every
+  // restore, with the token, so the totals are never stale on
+  // load. The wallet USDC balance is read here too, from the
+  // token account only, and it never blocks the stats: a slow
+  // or failed balance read leaves the stats alone.
+  useEffect(() => {
+    if (!publicKey) {
+      setSignedIn(null);
+      sessionRef.current = null;
+      setWalletUsdc(null);
+      setWalletUsdcKnown(false);
+      return;
+    }
+    const stored = storedSignIn(publicKey.toBase58());
+    if (stored) {
+      setSignedIn(stored);
+      sessionRef.current = stored.session;
+      void refreshProfile();
+    } else {
+      setSignedIn(null);
+      sessionRef.current = null;
+    }
+    let cancelled = false;
+    setWalletUsdcKnown(false);
+    void (async () => {
+      const balance = await fetchWalletUsdcBalance(connection, publicKey);
+      if (cancelled) return;
+      if (balance !== null) setWalletUsdc(balance);
+      setWalletUsdcKnown(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [publicKey]);
+
+  // Sign in to Agora, or sign up on first sign-in. The referral
+  // code box is optional, and only counts on a first sign-up.
+  async function signInNow(): Promise<void> {
+    if (!publicKey) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    // Sign-in always signs fresh: the signature is the proof
+    // at sign-in, and the server issues the 30 day token for it.
+    const auth = await signAuth(publicKey, signMessage);
+    if (!auth) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    setAccountBusy(true);
+    try {
+      const done = await signInToAgora(auth, referralInput || undefined);
+      if (done) {
+        setSignedIn(done);
+        sessionRef.current = done.session;
+        setReferralInput('');
+        setNotice('Signed in to Agora.');
+      } else {
+        setNotice('Could not sign in, try again.');
+      }
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  // Refresh the profile from the server, with totals counted
+  // fresh from the bets table.
+  async function refreshProfile(): Promise<void> {
+    if (!publicKey) return;
+    setProfileLoading(true);
+    try {
+      const session = sessionRef.current;
+      if (session && session.wallet === publicKey.toBase58()) {
+        const done = await fetchProfile(session);
+        if (done) {
+          setSignedIn(done);
+          sessionRef.current = done.session;
+        } else {
+          // The token expired or was revoked, sign in again.
+          setSignedIn(null);
+          sessionRef.current = null;
+        }
+        return;
+      }
+      const auth = await getAuth();
+      if (!auth) return;
+      const done = await fetchProfile(auth);
+      if (done) {
+        setSignedIn(done);
+        sessionRef.current = done.session;
+      }
+    } finally {
+      setProfileLoading(false);
+    }
+  }
+
+  async function signOutNow(): Promise<void> {
+    await clearSignIn(sessionRef.current);
+    sessionRef.current = null;
+    authRef.current = null;
+    setSignedIn(null);
+    setNotice('Signed out. Your wallet stays registered.');
+  }
+
+  // Load My bets from Supabase, then enrich each saved row with
+  // the live market and position from the chain, so the Settle and
+  // Claim buttons know the real status. Rows that are already
+  // settled and claimed need no chain read, the saved row is
+  // enough. The backfill diffs the chain against the saved rows
+  // on every load, all eight series once per page session and the
+  // selected series every load, and records any bet it finds
+  // missing, so a bet placed before Supabase could record it, or
+  // a save that failed, is repaired on the next load instead of
+  // staying missing from the profile forever.
+  const loadMyBets = useCallback(async () => {
+    if (!publicKey) {
+      setMyBets([]);
+      return;
+    }
+    if (myBetsInFlight.current) return;
+    myBetsInFlight.current = true;
+    setMyBetsLoading(true);
+    const conn = makeConnection();
+    try {
+      // Enrich saved rows with the live market and position.
+      // Settled and claimed rows need no chain read.
+      const enrichRows = async (rowsToEnrich: BetRow[]): Promise<{ row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[]> => {
+      // Enrich every saved row with the live market and position.
+      // Settled and claimed rows need no chain read.
+      const enriched: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
+      for (const row of rowsToEnrich) {
+        const addr = new PublicKey(row.market_address);
+        let decoded: ReturnType<typeof decodeMarket> | null = null;
+        let pos: ReturnType<typeof decodePosition> | null = null;
+        try {
+          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          if (info) decoded = decodeMarket(addr, info.data);
+        } catch {
+          decoded = null;
+        }
+        try {
+          const [posAddr] = positionPda(addr, publicKey);
+          const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+          if (posInfo) pos = decodePosition(posInfo.data);
+        } catch {
+          pos = null;
+        }
+        if (!decoded || !pos) {
+          // The chain read failed for this bet. Show the saved
+          // row anyway, with the saved result, rather than
+          // dropping the bet from the list. Settle and Claim
+          // still work from the saved address.
+          const stubMarket = {
+            address: addr,
+            creator: KEEPER_CREATOR,
+            question: `Will ${row.asset ?? 'SOL'} close above ${formatThresholdUsd(row.asset ?? 'SOL', row.threshold_usd)} in ${row.series}?`,
+            thresholdMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            feedIdHex: feedIdHexForAsset(row.asset ?? 'SOL'),
+            closeTs: BigInt(row.close_ts),
+            settleDeadline: BigInt(row.close_ts + 600),
+            graceDeadline: BigInt(row.close_ts + 7 * 24 * 3600),
+            totalYes: 0n,
+            totalNo: 0n,
+            status: row.status === 'open' || row.status === 'cashed_out' ? 0 : row.status === 'cancelled' ? 2 : 1,
+            winningSide: row.status === 'won' ? row.side : row.side === SIDE_YES ? SIDE_NO : SIDE_YES,
+            resolvedPriceMicroUsd: BigInt(Math.round(row.threshold_usd * 1000000)),
+            resolvedAt: BigInt(row.close_ts),
+            yesLiability: 0n,
+            noLiability: 0n,
+            sigmaBps: 0,
+          };
+          const stakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
+          const stubPosition = {
+            market: addr,
+            bettor: publicKey,
+            side: row.side,
+            claimed: row.claimed,
+            amountYes: row.side === SIDE_YES ? stakeBase : 0n,
+            amountNo: row.side === SIDE_NO ? stakeBase : 0n,
+            lockedOddsMilli: row.locked_odds_milli ?? 0,
+          };
+          enriched.push({ row, market: stubMarket, position: stubPosition });
+          continue;
+        }
+        enriched.push({ row, market: decoded, position: pos });
+      }
+      return enriched;
+      };
+      const auth = await getAuth();
+      let rows: BetRow[] | null = auth ? await fetchMyBets(auth) : null;
+      if (rows !== null) {
+        // Show the saved bets right away, before the slow
+        // backfill scan below, so My bets loads on its own
+        // in seconds instead of only once the scan finishes.
+        const enriched = await enrichRows(rows);
+        setMyBets(enriched);
+        // Refresh saved rows that are still open. Before this,
+        // only a bet found missing by the backfill below was
+        // ever refreshed, so a bet recorded as open stayed open
+        // in Supabase forever, even after its market resolved
+        // and the bettor claimed it on chain. That is why the
+        // profile showed 8 bets, 1 won, 0 lost, 53 staked, 20
+        // won on 5 Dec 2026, when the chain truth was 4 won,
+        // 2 lost, 1 cashed out, 41.96 won: only the row that
+        // was filled in by hand as claimed was ever counted as
+        // a win. A row whose market is still open and whose
+        // position is unclaimed is skipped, it has no result
+        // yet. A row whose market is still open but whose
+        // position is claimed was cashed out, record that with
+        // no amount, the amount is not on chain. A row whose
+        // market resolved or cancelled is refreshed from the
+        // chain, which sets won, lost, claimed or refunded
+        // with the payout, and a lost bet with a claimed
+        // position is a cash out, not a loss, see api/bets.ts.
+        if (auth) {
+          let refreshedAny = false;
+          for (const item of enriched) {
+            if (item.row.status !== 'open') continue;
+            if (item.market.status === 0 && !item.position.claimed) continue;
+            const addr = item.market.address.toBase58();
+            const [posAddr] = positionPda(item.market.address, publicKey);
+            try {
+              if (item.market.status === 0) {
+                const done = await recordCashOut(
+                  auth,
+                  {
+                    market_address: addr,
+                    market_id: item.row.market_id,
+                    asset: item.row.asset ?? 'SOL',
+                    series: item.row.series,
+                    side: item.row.side,
+                    stake_usdc: item.row.stake_usdc,
+                    locked_odds_milli: item.row.locked_odds_milli,
+                    threshold_usd: item.row.threshold_usd,
+                    close_ts: item.row.close_ts,
+                  },
+                  null,
+                  undefined,
+                  posAddr.toBase58(),
+                );
+                if (done) refreshedAny = true;
+              } else {
+                await refreshMarketInSupabase(auth, addr, posAddr.toBase58());
+                refreshedAny = true;
+              }
+            } catch (e) {
+              console.error('[Agora] saved bet refresh failed', addr, e instanceof Error ? e.message : 'unknown error');
+            }
+          }
+          if (refreshedAny) {
+            const fresh = await fetchMyBets(auth);
+            if (fresh) setMyBets(await enrichRows(fresh));
+          }
+        }
+      }
+      // Backfill, every load, not only when Supabase has zero rows.
+      // Before this, the backfill only ran when rows.length was 0,
+      // so once any one bet was saved the older bets were never
+      // repaired, and a bet placed before Supabase could record it
+      // stayed missing from the profile forever. Now the page diffs
+      // the chain against the saved rows on every load and records
+      // any bet it finds missing, so a failed save is retried on
+      // the next load instead of being lost silently.
+      // The full repair runs once per wallet per page session: all
+      // twelve series, both creators, last 50 markets each. Every
+      // load after that diffs only the
+      // selected series, last 10 markets, both creators, which is
+      // cheap because the reads are cached.
+      // A bet found on chain but missing from Supabase is recorded
+      // with its position as proof, exactly like a bet that just
+      // landed, so the server still checks chain truth first.
+      if (auth) {
+        const savedAddrs = new Set((rows ?? []).map((r) => r.market_address));
+        const savedByAddr = new Map((rows ?? []).map((r) => [r.market_address, r]));
+        let scanned: FoundBet[] = [];
+        if (fullBackfillWallet.current !== publicKey.toBase58()) {
+          fullBackfillWallet.current = publicKey.toBase58();
+          for (const def of ALL_SERIES) {
+            const found = await scanSeriesBets(conn, publicKey, def, 50);
+            scanned.push(...found);
+          }
+        } else {
+          scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 10);
+        }
+        let added = false;
+        for (const found of scanned) {
+          const addr = found.address.toBase58();
+          if (!savedAddrs.has(addr)) {
+            const savedRow = await recordBet(auth, betInputFor(found), undefined, found.positionAddress.toBase58());
+            if (savedRow) {
+              savedAddrs.add(addr);
+              savedByAddr.set(addr, savedRow);
+              added = true;
+              // A bet recorded here is saved as open, even when
+              // its market already resolved long ago, and the
+              // keeper only refreshes markets it settles itself,
+              // so nothing would ever mark it won or claimed and
+              // the profile would count the stake but never the
+              // win or the payout. Refresh it right away, with
+              // this wallet's position as proof, so a claimed win
+              // lands as claimed with its payout. The server
+              // refresh skips cashed out rows and never moves a
+              // claimed bet back, so this is safe to repeat.
+              if (found.market.status !== 0) {
+                await refreshMarketInSupabase(auth, addr, found.positionAddress.toBase58());
+              }
+            } else {
+              // A failed save is not silent any more. It stays
+              // missing, so the diff on the next load retries it.
+              console.error('[Agora] backfill record failed', addr);
+            }
+          }
+          // A bet already claimed on an open market was cashed
+          // out. The cash out amount is not on chain, only the
+          // fact of it, so only the status is recorded here, with
+          // no amount. A cash out recorded live keeps its amount.
+          const savedRow = savedByAddr.get(addr);
+          if (
+            found.market.status === 0 &&
+            found.position.claimed &&
+            savedRow &&
+            savedRow.status !== 'cashed_out'
+          ) {
+            const done = await recordCashOut(auth, betInputFor(found), null, undefined, found.positionAddress.toBase58());
+            if (done) {
+              savedByAddr.set(addr, done);
+              added = true;
+            } else {
+              console.error('[Agora] backfill cash out record failed', addr);
+            }
+          }
+        }
+        if (added) {
+          const fresh = await fetchMyBets(auth);
+          if (fresh) setMyBets(await enrichRows(fresh));
+        }
+      }
+      if (rows === null) {
+        // Supabase is not reachable, or this wallet cannot sign.
+        // Fall back to the chain, last 50 markets in this series,
+        // both creators, and save what is found, not just display
+        // it: before this the fallback never called recordBet, so
+        // a bet shown here was never saved, and the next load
+        // showed it missing again. A save that fails here is
+        // retried by the diff on the next load, once Supabase
+        // answers again.
+        const scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 50);
+        if (auth) {
+          for (const item of scanned) {
+            const savedRow = await recordBet(auth, betInputFor(item), undefined, item.positionAddress.toBase58());
+            if (!savedRow) console.error('[Agora] fallback record failed', item.address.toBase58());
+            if (item.market.status === 0 && item.position.claimed) {
+              await recordCashOut(auth, betInputFor(item), null, undefined, item.positionAddress.toBase58());
+            }
+            if (item.market.status !== 0) {
+              await refreshMarketInSupabase(auth, item.address.toBase58(), item.positionAddress.toBase58());
+            }
+          }
+        }
+        const found: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = scanned.map((item) => {
+          const stake = Number(item.position.amountYes + item.position.amountNo) / 1000000;
+          return {
+            row: {
+              id: `chain-${item.address.toBase58()}`,
+              wallet_address: publicKey.toBase58(),
+              market_address: item.address.toBase58(),
+              market_id: item.marketId,
+              series: series.label,
+              // Every market scanned now is house odds, mode 1.
+              // Parimutuel markets are not scanned any more.
+              mode: 1,
+              side: item.position.side,
+              stake_usdc: stake,
+              locked_odds_milli: item.position.lockedOddsMilli > 0 ? item.position.lockedOddsMilli : null,
+              threshold_usd: Number(item.market.thresholdMicroUsd) / 1000000,
+              close_ts: Number(item.market.closeTs),
+              status: item.market.status === 0 && item.position.claimed
+                ? 'cashed_out'
+                : item.market.status === 1
+                  ? (item.market.winningSide === item.position.side ? 'won' : 'lost')
+                  : item.market.status === 2 ? 'cancelled' : 'open',
+              payout_usdc: null,
+              cashout_usdc: null,
+              claimed: item.position.claimed,
+              created_at: new Date(Number(item.market.closeTs) * 1000).toISOString(),
+              updated_at: new Date(Number(item.market.closeTs) * 1000).toISOString(),
+            },
+            market: item.market,
+            position: item.position,
+          };
+        });
+        setMyBets(found);
+        return;
+      }
+    } finally {
+      myBetsInFlight.current = false;
+      setMyBetsLoading(false);
+    }
+  }, [getAuth, marketId, publicKey, series.label]);
+
+  useEffect(() => {
+    loadMarket();
+    const t = setInterval(loadMarket, 10_000);
+    return () => clearInterval(t);
+  }, [loadMarket]);
+
+  // Last ten settled markets, fix 4, 5 Dec 2026, server side
+  // since 6 Dec 2026: the browser used to read the previous
+  // three epochs of all twelve series itself, 72 market accounts
+  // one read each, and the list stayed empty in real browsers.
+  // The scan now runs in /api/settled, one Helius call for all
+  // 72 accounts, and the browser makes one fetch. Refreshes
+  // every 60 seconds, not every 10 like the live market,
+  // because settled results do not move between closes. A
+  // failure leaves the previous list on screen instead of
+  // hiding it, and the list shows settled markets even when
+  // nobody bet on them, with the odds where a bet exists.
+  const loadSettledMarkets = useCallback(async () => {
+    if (settledInFlight.current) return;
+    settledInFlight.current = true;
+    try {
+      const r = await fetch('/api/settled', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (!r.ok) {
+        setSettledError('Settled results are unavailable right now, check back after the next close.');
+        return;
+      }
+      const data = await r.json();
+      const list = Array.isArray(data?.markets) ? data.markets : [];
+      const markets: SettledMarket[] = [];
+      const odds: Record<number, { yes: number | null; no: number | null }> = {};
+      for (const m of list) {
+        if (
+          typeof m?.marketId !== 'number' ||
+          typeof m?.address !== 'string' ||
+          typeof m?.asset !== 'string' ||
+          typeof m?.label !== 'string' ||
+          typeof m?.thresholdUsd !== 'number' ||
+          typeof m?.closeTs !== 'number' ||
+          typeof m?.resolvedPriceUsd !== 'number' ||
+          typeof m?.winningSide !== 'number'
+        ) {
+          continue;
+        }
+        markets.push({
+          marketId: m.marketId,
+          address: m.address,
+          asset: m.asset,
+          label: m.label,
+          thresholdUsd: m.thresholdUsd,
+          closeTs: m.closeTs,
+          resolvedPriceUsd: m.resolvedPriceUsd,
+          winningSide: m.winningSide,
+        });
+        odds[m.marketId] = {
+          yes: typeof m?.yesOddsMilli === 'number' ? m.yesOddsMilli / 1000 : null,
+          no: typeof m?.noOddsMilli === 'number' ? m.noOddsMilli / 1000 : null,
+        };
+      }
+      setSettledMarkets(markets);
+      setSettledOdds(odds);
+      setSettledError('');
+    } catch {
+      setSettledError('Settled results are unavailable right now, check back after the next close.');
+    } finally {
+      settledInFlight.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSettledMarkets();
+    const t = setInterval(loadSettledMarkets, 60_000);
+    return () => clearInterval(t);
+  }, [loadSettledMarkets]);
+
+  useEffect(() => {
+    loadMyBets();
+    const t = setInterval(loadMyBets, 30_000);
+    return () => clearInterval(t);
+  }, [loadMyBets]);
+
+  // Load My multi bets from Supabase, then enrich each leg with
+  // its live market from the chain, so the slip shows each leg
+  // Won or Lost and Claim only when every leg has won. A slip
+  // whose legs are all settled still reads its leg markets, so
+  // the per leg result shows even after the slip is claimed.
+  const loadMyMultis = useCallback(async () => {
+    if (!publicKey) {
+      setMyMultis([]);
+      return;
+    }
+    if (myMultisInFlight.current) return;
+    myMultisInFlight.current = true;
+    setMyMultisLoading(true);
+    const conn = makeConnection();
+    try {
+      const auth = await getAuth();
+      let rows = auth ? await fetchMyMultiBets(auth) : null;
+      // A multi slip with no picks is a broken save, never show
+      // it, no Claim or Share for a 0-pick slip.
+      let rowsWithLegs = rows ? rows.filter((r) => r.legs && r.legs.length > 0) : null;
+      if (!rowsWithLegs) {
+        setMyMultis([]);
+        return;
+      }
+      // Refresh saved slips that are still open. Before this,
+      // a multi slip was never refreshed on load at all, so a
+      // slip recorded as open stayed open in Supabase forever,
+      // even after every leg market resolved. That is part of
+      // why the profile showed 1 won on 5 Dec 2026 when the
+      // chain truth was 4 won and 2 lost: the user 5 USDC multi
+      // slip lost one leg and should have counted as a loss.
+      // Only slips with a settled leg are refreshed here, the
+      // leg markets are read for the list below anyway, so a
+      // slip whose legs are all still running costs no extra
+      // call and stays open, as it should.
+      const enriched: { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[] = [];
+      for (const row of rowsWithLegs) {
+        const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
+        for (const leg of row.legs) {
+          let decoded: ReturnType<typeof decodeMarket> | null = null;
+          try {
+            const addr = new PublicKey(leg.market_address);
+            const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+            if (info) decoded = decodeMarket(addr, info.data);
+          } catch {
+            decoded = null;
+          }
+          legs.push({ leg, market: decoded });
+        }
+        enriched.push({ row, legs });
+      }
+      if (auth) {
+        let refreshedAny = false;
+        for (const item of enriched) {
+          if (item.row.status !== 'open') continue;
+          if (!item.legs.some((l) => l.market && l.market.status !== 0)) continue;
+          try {
+            await refreshMultiBet(auth, item.row.multi_address);
+            refreshedAny = true;
+          } catch (e) {
+            console.error('[Agora] saved multi refresh failed', item.row.multi_address, e instanceof Error ? e.message : 'unknown error');
+          }
+        }
+        if (refreshedAny) {
+          const fresh = await fetchMyMultiBets(auth);
+          const freshWithLegs = fresh ? fresh.filter((r) => r.legs && r.legs.length > 0) : null;
+          if (freshWithLegs) {
+            rowsWithLegs = freshWithLegs;
+            enriched.length = 0;
+            for (const row of rowsWithLegs) {
+              const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
+              for (const leg of row.legs) {
+                let decoded: ReturnType<typeof decodeMarket> | null = null;
+                try {
+                  const addr = new PublicKey(leg.market_address);
+                  const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+                  if (info) decoded = decodeMarket(addr, info.data);
+                } catch {
+                  decoded = null;
+                }
+                legs.push({ leg, market: decoded });
+              }
+              enriched.push({ row, legs });
+            }
+          }
+        }
+      }
+      // Sibling aggregates for open multi legs, fix 3, 5 Dec
+      // 2026: per leg asset, the Yes and No liabilities of the
+      // sibling markets of the open leg markets, open and
+      // before close only. The multi cash out preview adds the
+      // slip's own leg markets on top, exactly as the program
+      // sums leg markets plus siblings.
+      try {
+        const sibAgg: Record<string, { yes: number; no: number }> = {};
+        const seenAssets = new Set<string>();
+        for (const item of enriched) {
+          for (const { leg, market: legMarket } of item.legs) {
+            if (!legMarket || legMarket.status !== 0) continue;
+            const assetKey = leg.asset ?? 'SOL';
+            if (seenAssets.has(assetKey)) continue;
+            seenAssets.add(assetKey);
+            const entries: { yesLiabilityUsdc: number; noLiabilityUsdc: number; status: number; closeTs: number }[] = [];
+            try {
+              const sibAddrs = siblingMarketPdas(legMarket.creator, leg.market_id, Math.floor(Date.now() / 1000));
+              for (const addr of sibAddrs) {
+                try {
+                  const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
+                  if (sibInfo) {
+                    const sib = decodeMarket(addr, sibInfo.data);
+                    entries.push({
+                      yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
+                      noLiabilityUsdc: Number(sib.noLiability) / 1000000,
+                      status: sib.status,
+                      closeTs: Number(sib.closeTs),
+                    });
+                  }
+                } catch {
+                  // Missing sibling counts as zero.
+                }
+              }
+            } catch {
+              // Sibling aggregate falls back to zero.
+            }
+            sibAgg[assetKey] = aggregateLiabilities(entries, Math.floor(Date.now() / 1000));
+          }
+        }
+        setMultiSibAggByAsset(sibAgg);
+      } catch {
+        // Multi cash out preview falls back to per market odds.
+      }
+      setMyMultis(enriched);
+    } finally {
+      myMultisInFlight.current = false;
+      setMyMultisLoading(false);
+    }
+  }, [getAuth, publicKey]);
+
+  useEffect(() => {
+    loadMyMultis();
+    const t = setInterval(loadMyMultis, 30_000);
+    return () => clearInterval(t);
+  }, [loadMyMultis]);
+
+  // Reload My bets once the sign-in is restored, so a first
+  // load that ran before the stored session was ready does
+  // not stay empty until the 30 second interval.
+  useEffect(() => {
+    if (signedIn) {
+      loadMyBets();
+      loadMyMultis();
+    }
+  }, [signedIn, loadMyBets, loadMyMultis]);
+
+  // Load a shared bet from the link, /bet/<code>. No sign in is
+  // needed to open one. The saved bet is shown even if the
+  // market read fails, the live market is added when it loads.
+  // Pasting a code into the box below sets the same code, so the
+  // same load runs, and an expired code still loads and shows
+  // the result, just like opening the link.
+  function loadPastedCode(): void {
+    const code = extractShareCode(pasteInput);
+    if (!code) {
+      setPasteError(true);
+      return;
+    }
+    setPasteError(false);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', `/bet/${code}`);
+    }
+    setSharedCode(code);
+  }
+
+  useEffect(() => {
+    if (!sharedCode) return;
+    let stop = false;
+    setSharedBet(null);
+    setSharedBetMissing(false);
+    resolveShare(sharedCode)
+      .then(async (shared) => {
+        if (stop) return;
+        if (!shared) {
+          setSharedBetMissing(true);
+          return;
+        }
+        setSharedBet(shared);
+      })
+      .catch(() => {
+        if (!stop) setSharedBetMissing(true);
+      });
+    return () => {
+      stop = true;
+    };
+  }, [sharedCode]);
+
+  // A shared multi slip is done once its own slip is claimed,
+  // cashed out, refunded or lost. The shared card then only shows
+  // an old slip, so clear it. My bets keep the slip, only the
+  // shared view goes. A slip that is not yours never matches a
+  // row here, so it is never cleared this way.
+  useEffect(() => {
+    if (!sharedBet?.is_multi || !sharedBet.multi_address) return;
+    const mine = myMultis.find((m) => m.row.multi_address === sharedBet.multi_address);
+    if (mine && ['claimed', 'cashed_out', 'refunded', 'lost'].includes(mine.row.status)) {
+      clearSharedBet();
+    }
+    // clearSharedBet is left out of the deps on purpose: it is
+    // rebuilt every render, and this only needs to run when the
+    // shared bet or My multi bets change.
+  }, [myMultis, sharedBet]);
+
+  // Save a bet that just landed, so My bets can show it from
+  // Supabase next time, with no chain scan. The odds are read
+  // back from the position the program wrote, not from the
+  // preview, so the saved odds are the locked odds.
+  async function recordJustPlacedBet(sig: string): Promise<void> {
+    if (!publicKey || !market) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const conn = makeConnection();
+      const [posAddr] = positionPda(market.address, publicKey);
+      const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+      const pos = posInfo ? decodePosition(posInfo.data) : null;
+      const bet: BetInput = {
+        market_address: market.address.toBase58(),
+        market_id: Number(marketId),
+        asset: market ? assetForFeedIdHex(market.feedIdHex) : asset,
+        series: series.label,
+        side: betSide,
+        stake_usdc: betAmountNum,
+        locked_odds_milli: pos && pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
+        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(market.closeTs),
+      };
+      await recordBet(auth, bet, sig, posAddr.toBase58());
+    } catch (e) {
+      // Saving the bet is best effort here, but it is not silent
+      // any more. The bet is on chain, and the backfill diff in
+      // loadMyBets runs on every load and records any bet it
+      // finds missing, so this save is retried on the next load.
+      console.error('[Agora] record just placed bet failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // Copy a shared multi bet slip into the slip: every leg whose
+  // market is still open, at the odds the slip was shared at.
+  // The odds lock again when the slip is placed, at the current
+  // odds, and the slip says so. Legs whose markets already
+  // closed are skipped, with a plain note. The copy is counted
+  // on the server.
+  async function copySharedMulti(): Promise<void> {
+    if (!sharedBet || !sharedBet.is_multi || !sharedBet.legs) return;
+    await copyShare(sharedBet.code);
+    setCopiedShared(true);
+    const openLegs = sharedBet.legs.filter((l) => l.close_ts > nowSecs);
+    const legs: SlipLeg[] = openLegs.map((l) => ({
+      marketAddress: l.market_address,
+      marketId: l.market_id,
+      series: l.series,
+      side: l.side,
+      asset: l.asset ?? 'SOL',
+      odds: l.locked_odds_milli !== null && l.locked_odds_milli !== undefined
+        ? l.locked_odds_milli / 1000
+        : 1.9,
+      thresholdUsd: l.threshold_usd,
+      closeTs: l.close_ts,
+      question: `Will ${l.asset ?? 'SOL'} close above ${formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in ${l.series}?`,
+    }));
+    setSlipLegs(legs);
+    setSlipFull(false);
+    setMultiStake(String(sharedBet.stake_usdc));
+    setStakeAdjustedNote(null);
+    setMultiConfirm(false);
+    if (openLegs.length < sharedBet.legs.length) {
+      setNotice('Some picks in this slip had already closed, so only the open ones were copied.');
+    }
+    document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  // Clear the shared bet view: the shared card goes away, the
+  // paste box is emptied, and the address goes back to / (or
+  // /profile on the profile page), with no reload. My bets are
+  // never touched, only the shared / pasted code view. This is
+  // also what clears the view once a shared slip is done: placed,
+  // claimed, cashed out or finished.
+  function clearSharedBet(): void {
+    setSharedBet(null);
+    setSharedBetMissing(false);
+    setSharedCode(null);
+    setCopiedShared(false);
+    setPasteInput('');
+    setPasteError(false);
+    if (typeof window !== 'undefined') {
+      window.history.pushState(null, '', isProfilePage ? '/profile' : '/');
+    }
+  }
+
+  // Add the current market to the slip, at the live house odds
+  // shown now. Tapping the same pick again removes it, tapping
+  // the opposite side swaps it. One pick per market, at most 6
+  // picks per slip. Multi bets are house only.
+  function addToSlip(side: number): void {
+    if (!market || !house) return;
+    setConfirmedMulti(null);
+    const odds = side === SIDE_YES ? house.yesOdds : house.noOdds;
+    const leg: SlipLeg = {
+      marketAddress: market.address.toBase58(),
+      marketId: Number(marketId),
+      series: series.label,
+      side,
+      asset: assetForFeedIdHex(market.feedIdHex),
+      odds,
+      thresholdUsd: Number(market.thresholdMicroUsd) / 1000000,
+      closeTs: Number(market.closeTs),
+      question: market.question,
+    };
+    // A tap on a pick already in the slip removes it or swaps its
+    // side, so it never counts as a new pick and never hits the
+    // limit. A tap on a new pick when the slip already holds 6
+    // picks shows the warning and adds nothing.
+    const existingLeg = slipLegs.find((l) => l.marketAddress === leg.marketAddress);
+    if (!existingLeg && slipLegs.length >= MULTI_MAX_LEGS) {
+      setSlipFull(true);
+      setMultiConfirm(false);
+      setSlipReprice(null);
+      return;
+    }
+    setSlipFull(false);
+    setSlipLegs((prev) => {
+      const existing = prev.find((l) => l.marketAddress === leg.marketAddress);
+      if (existing && existing.side === side) {
+        return prev.filter((l) => l.marketAddress !== leg.marketAddress);
+      }
+      if (existing) {
+        return prev.map((l) => (l.marketAddress === leg.marketAddress ? leg : l));
+      }
+      if (prev.length >= MULTI_MAX_LEGS) return prev;
+      return [...prev, leg];
+    });
+    setMultiConfirm(false);
+    setSlipReprice(null);
+    setStakeAdjustedNote(null);
+  }
+
+  function removeSlipLeg(marketAddress: string): void {
+    setConfirmedMulti(null);
+    setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
+    setSlipFull(false);
+    setMultiConfirm(false);
+    setSlipReprice(null);
+    setStakeAdjustedNote(null);
+  }
+
+  // Cash out v3, 5 Dec 2026: re-price the whole slip at confirm
+  // time with fresh Pyth prices, one per leg, read from the
+  // chain, and the live market totals for each leg. The preview
+  // odds from when legs were added go stale, and the program
+  // locks live odds at placement from live Pyth, so the two can
+  // diverge, a 2961x slip placed on 5 Dec 2026 after the cap
+  // fix was live. If any leg price is older than 120 seconds
+  // or cannot be read, the slip is stale and does not confirm.
+  // If the re-priced combined is over 100x, the useful max
+  // stake falls below the 1 USDC minimum, the slip is too big
+  // and does not confirm. Otherwise the confirm panel opens
+  // on the re-priced odds, and the program re-checks the same
+  // 100x limit on the locked odds as a backstop.
+  async function repriceSlipAndConfirm(): Promise<void> {
+    if (!publicKey || liveSlipLegs.length < MULTI_MIN_LEGS || slipRepriceBusy) return;
+    setSlipRepriceBusy(true);
+    setSlipReprice(null);
+    try {
+      const conn = makeConnection();
+      const now = Math.floor(Date.now() / 1000);
+      const odds: number[] = [];
+      let stale = false;
+      // Aggregate books per leg asset, fix 3, 5 Dec 2026, read
+      // once per asset and shared by its legs. Each leg is
+      // priced from the aggregate book of its asset, and the
+      // slip is checked against the 150 USDC aggregate cap
+      // before it confirms, same as the program.
+      const aggByAsset = new Map<string, { yes: number; no: number }>();
+      const legMarketsForAgg: { marketId: number; creator: import('@solana/web3.js').PublicKey; side: number; asset: string }[] = [];
+      // Fetch every leg's price and market account at the same
+      // time, 7 Dec 2026. A 6-leg slip used to make 12 or more
+      // network calls one after another, and one slow or failed
+      // call marked the whole slip stale. Parallel fetches cut
+      // the reprice to the slowest single call.
+      const legResults = await Promise.all(
+        liveSlipLegs.map(async (leg) => {
+          const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
+          const [pythPrice, info] = await Promise.all([
+            fetchPythFeedPrice(legAsset, conn),
+            fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+          ]);
+          return { leg, legAsset, pythPrice, info };
+        }),
+      );
+      for (const { leg, legAsset, pythPrice, info } of legResults) {
+        if (!pythPrice || pythPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) {
+          stale = true;
+          break;
+        }
+        const legMarket = decodeMarket(new PublicKey(leg.marketAddress), info.data);
+        const timeLeftLeg = Number(legMarket.closeTs) - now;
+        if (timeLeftLeg <= 0) {
+          stale = true;
+          break;
+        }
+        if (!aggByAsset.has(legAsset)) {
+          const entries = [
+            {
+              yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000,
+              noLiabilityUsdc: Number(legMarket.noLiability) / 1000000,
+              status: legMarket.status,
+              closeTs: Number(legMarket.closeTs),
+            },
+          ];
+          try {
+            const sibAddrs = siblingMarketPdas(legMarket.creator, leg.marketId, now);
+            const sibInfos = await Promise.all(
+              sibAddrs.map(async (addr) => {
+                try {
+                  return { addr, sibInfo: await fetchAccountInfoWithRetry(conn, addr, 1) };
+                } catch {
+                  // Missing sibling counts as zero.
+                  return { addr, sibInfo: null };
+                }
+              }),
+            );
+            for (const { addr, sibInfo } of sibInfos) {
+              if (sibInfo) {
+                const sib = decodeMarket(addr, sibInfo.data);
+                entries.push({
+                  yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
+                  noLiabilityUsdc: Number(sib.noLiability) / 1000000,
+                  status: sib.status,
+                  closeTs: Number(sib.closeTs),
+                });
+              }
+            }
+          } catch {
+            // Aggregate falls back to this leg market alone.
+          }
+          aggByAsset.set(legAsset, aggregateLiabilities(entries, now));
+        }
+        const agg = aggByAsset.get(legAsset) ?? { yes: 0, no: 0 };
+        legMarketsForAgg.push({ marketId: leg.marketId, creator: legMarket.creator, side: leg.side, asset: legAsset });
+        const o = houseOdds({
+          livePriceUsd: pythPrice.priceUsd,
+          thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
+          timeLeftSecs: timeLeftLeg,
+          yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000,
+          noLiabilityUsdc: Number(legMarket.noLiability) / 1000000,
+          aggYesLiabilityUsdc: agg.yes,
+          aggNoLiabilityUsdc: agg.no,
+          sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
+        });
+        odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
+      }
+      if (stale) {
+        setSlipReprice({ combined: 0, maxStake: 0, tooBig: false, stale: true, aggBlocked: false, aggBlockedText: '', siblings: [] });
+        return;
+      }
+      const combined = combinedOdds(odds);
+      const maxStake = maxStakeForCap(odds);
+      // Max stake auto-adjust, 7 Dec 2026: the stake filled from
+      // the preview odds can go stale when the live odds move,
+      // the max for the 100 USDC cap drops and the filled stake
+      // no longer fits, which greys out the confirm button.
+      // Bring the stake down to the new max here so the slip
+      // stays placeable, and say so. Only down, never up, and
+      // never below the 1 USDC minimum, a slip that small is
+      // too big and keeps its own message.
+      let placedStakeNum = multiStakeNum;
+      if (multiStakeNum > maxStake && maxStake >= MULTI_MIN_STAKE_USDC) {
+        placedStakeNum = maxStake;
+        setMultiStake(maxStake.toFixed(2));
+        setStakeAdjustedNote(`Stake adjusted to ${maxStake.toFixed(2)} USDC because the odds moved.`);
+      }
+      // Aggregate cap gate, fix 3: the slip adds its capped
+      // payout to every leg market it touches, so the aggregate
+      // for an asset grows by the capped payout times the
+      // number of legs on that asset and side. If that goes
+      // past 150 USDC on any leg, the slip does not confirm.
+      const slipCapped = cappedPayoutUsdc(placedStakeNum, odds);
+      let aggBlockedText = '';
+      for (const [assetKey, agg] of aggByAsset) {
+        for (const side of [SIDE_YES, SIDE_NO]) {
+          const count = legMarketsForAgg.filter((l) => l.asset === assetKey && l.side === side).length;
+          if (count === 0) continue;
+          const aggSide = side === SIDE_YES ? agg.yes : agg.no;
+          if (aggregateCapBlocks(aggSide, slipCapped * count)) {
+            aggBlockedText = `Too many bets already on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}. Remove a ${assetKey} pick on that side, or lower the stake.`;
+            break;
+          }
+        }
+        if (aggBlockedText) break;
+      }
+      const siblings = siblingMarketPdasForLegs(legMarketsForAgg, now).map((p) => p.toBase58());
+      setSlipReprice({ combined, maxStake, tooBig: maxStake < MULTI_MIN_STAKE_USDC, stale: false, aggBlocked: aggBlockedText !== '', aggBlockedText, siblings });
+      if (maxStake >= MULTI_MIN_STAKE_USDC && aggBlockedText === '') setMultiConfirm(true);
+    } finally {
+      setSlipRepriceBusy(false);
+    }
+  }
+
+  async function copyLink(link: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(link);
+      setNotice('Link copied.');
+    } catch {
+      setNotice(`Copy this link: ${link}`);
+    }
+  }
+
+  async function copyCode(code: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(code);
+      setNotice('Code copied.');
+    } catch {
+      setNotice(`Copy this code: ${code}`);
+    }
+  }
+
+  // After a claim lands, tell the server to read the market and
+  // the position from the chain and update the saved bet.
+  async function refreshSavedBet(targetMarket: ReturnType<typeof decodeMarket>): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const [posAddr] = positionPda(targetMarket.address, publicKey);
+      await refreshMarketInSupabase(auth, targetMarket.address.toBase58(), posAddr.toBase58());
+    } catch {
+      // Best effort, the next load will refresh it anyway.
+    }
+  }
+
+  // After a cash out lands, tell the server to record it, with
+  // the amount the page showed when the cash out was confirmed.
+  // Without this the saved bet stays open, and when the market
+  // later resolves the refresh writes it as a full win or a loss.
+  async function recordCashOutNow(amountUsdc: number | null): Promise<void> {
+    if (!publicKey || !market || !position) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const [posAddr] = positionPda(market.address, publicKey);
+      const bet: BetInput = {
+        market_address: market.address.toBase58(),
+        market_id: Number(marketId),
+        asset: assetForFeedIdHex(market.feedIdHex),
+        series: series.label,
+        side: position.side,
+        stake_usdc: positionStakeUsdc,
+        locked_odds_milli: position.lockedOddsMilli > 0 ? position.lockedOddsMilli : null,
+        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(market.closeTs),
+      };
+      const saved = await recordCashOut(auth, bet, amountUsdc, undefined, posAddr.toBase58());
+      if (!saved) console.error('[Agora] record cash out failed', market.address.toBase58());
+    } catch (e) {
+      console.error('[Agora] record cash out failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // Save a multi bet slip that just landed, so My bets can show
+  // it from Supabase next time. The legs and the odds are read
+  // back from the multi account the program wrote, not from the
+  // slip preview, so the saved odds are the locked odds.
+  async function recordJustPlacedMulti(sig: string): Promise<void> {
+    if (!publicKey || placedMultiId.current === null) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const conn = makeConnection();
+      const [multiAddr] = multiPda(publicKey, placedMultiId.current);
+      const info = await fetchAccountInfoWithRetry(conn, multiAddr, 1);
+      if (!info) {
+        console.error('[Agora] record just placed multi failed, no multi account', multiAddr.toBase58());
+        return;
+      }
+      const multi = decodeMultiBet(multiAddr, info.data);
+      const bet: MultiBetInput = {
+        multi_address: multiAddr.toBase58(),
+        multi_id: Number(placedMultiId.current),
+        stake_usdc: Number(multi.stake) / 1000000,
+        combined_odds_milli: multi.combinedOddsMilli > 0 ? multi.combinedOddsMilli : null,
+        capped_payout_usdc: Number(multi.cappedPayout) / 1000000,
+        legs: multi.legs.map((l) => {
+          const slip = slipLegs.find((s) => s.marketAddress === l.market.toBase58());
+          return {
+            market_address: l.market.toBase58(),
+            market_id: slip ? slip.marketId : 0,
+            asset: slip ? (slip.asset ?? 'SOL') : 'SOL',
+            series: slip ? slip.series : '',
+            side: l.side,
+            locked_odds_milli: l.lockedOddsMilli > 0 ? l.lockedOddsMilli : null,
+            threshold_usd: slip ? slip.thresholdUsd : 0,
+            close_ts: slip ? slip.closeTs : 0,
+          };
+        }),
+      };
+      const saved = await recordMultiBet(auth, bet, sig);
+      if (!saved) console.error('[Agora] record just placed multi failed', multiAddr.toBase58());
+    } catch (e) {
+      // Saving the slip is best effort here. The slip is on
+      // chain, and the next load reads it from Supabase only
+      // when it was saved, so a failed save here stays missing
+      // until the slip is placed again. It is logged, not silent.
+      console.error('[Agora] record just placed multi failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // After a multi cash out lands, tell the server to record it,
+  // with the amount the page showed when the cash out was
+  // confirmed. Without this the saved slip stays open, and when
+  // the legs later resolve the refresh writes it as a full win
+  // or a loss.
+  async function recordMultiCashOutNow(
+    row: MultiBetRow,
+    amountUsdc: number | null,
+  ): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const bet: MultiBetInput = {
+        multi_address: row.multi_address,
+        multi_id: row.multi_id,
+        stake_usdc: row.stake_usdc,
+        combined_odds_milli: row.combined_odds_milli,
+        capped_payout_usdc: row.capped_payout_usdc,
+        legs: row.legs.map((l) => ({
+          market_address: l.market_address,
+          market_id: l.market_id,
+          asset: l.asset ?? 'SOL',
+          series: l.series,
+          side: l.side,
+          locked_odds_milli: l.locked_odds_milli,
+          threshold_usd: l.threshold_usd,
+          close_ts: l.close_ts,
+        })),
+      };
+      const saved = await recordMultiCashOut(auth, bet, amountUsdc, undefined);
+      if (!saved) console.error('[Agora] record multi cash out failed', row.multi_address);
+    } catch (e) {
+      console.error('[Agora] record multi cash out failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
+  // Make a share code for one of My multi bets. An existing code
+  // for that slip is reused, so the same slip never gets two codes.
+  // When the saved slip has no picks, refresh it first: the
+  // server backfills missing legs from the chain, so a slip
+  // saved before the legs fix can still be shared. When sharing
+  // still fails, say why in plain words instead of only
+  // "Could not make a share link, try again."
+  async function shareMyMulti(row: MultiBetRow): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    setShareBusy(true);
+    try {
+      let slip = row;
+      if (slip.legs.length < 2) {
+        try {
+          await refreshMultiBet(auth, slip.multi_address);
+          const rows = await fetchMyMultiBets(auth);
+          const fresh = rows?.find((r) => r.multi_address === slip.multi_address);
+          if (fresh) slip = fresh;
+        } catch {
+          // Refresh is best effort, the share call below
+          // will say plainly if the slip still has no picks.
+        }
+      }
+      if (slip.legs.length < 2) {
+        setNotice('This slip has no picks saved yet. Refresh My bets and try again.');
+        return;
+      }
+      const bet: MultiBetInput = {
+        multi_address: slip.multi_address,
+        multi_id: slip.multi_id,
+        stake_usdc: slip.stake_usdc,
+        combined_odds_milli: slip.combined_odds_milli,
+        capped_payout_usdc: slip.capped_payout_usdc,
+        legs: slip.legs.map((l) => ({
+          market_address: l.market_address,
+          market_id: l.market_id,
+          series: l.series,
+          side: l.side,
+          locked_odds_milli: l.locked_odds_milli,
+          threshold_usd: l.threshold_usd,
+          close_ts: l.close_ts,
+        })),
+      };
+      const { share: shared, error } = await createMultiShareDetailed(auth, bet, undefined);
+      if (shared) setMultiShareByAddress((prev) => ({ ...prev, [slip.multi_address]: shared }));
+      else if (error === 'Bad bet') setNotice('This slip has no picks saved yet. Refresh My bets and try again.');
+      else setNotice(`Could not make a share link: ${error ?? 'try again.'}`);
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  // Plain language for a failed transaction, instead of the wallet's
+  // generic "simulation failed". Program error codes, program/src/errors.rs:
+  // 21 was the old 20 USDC liability cap, removed 4 Dec 2026, kept here
+  // so an old cached build still gets a plain message. 22 is the pool
+  // not covering the capped payout, 24 is over the max bet.
+  function plainTxError(err: unknown): string {
+    const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
+    if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
+      return 'That bet would pay more than the payout limit allows on that market. Try a smaller stake, a different pick, or a longer market.';
+    }
+    if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
+      return 'Agora cannot pay that win right now. Try a smaller stake.';
+    }
+    if (/0x18|Custom: 24|MaxBetExceeded/i.test(text)) {
+      return 'That is over the max bet right now. Lower the amount and try again.';
+    }
+    if (/0x02|Custom: 2|MarketNotOpen/i.test(text)) {
+      return 'That market is closed now. Pick another time.';
+    }
+    if (/0x05|Custom: 5|AlreadyClaimed/i.test(text)) {
+      return 'That bet was already claimed.';
+    }
+    if (/insufficient funds|insufficient lamports/i.test(text)) {
+      return 'Not enough USDC in your wallet for that stake. Lower the amount and try again.';
+    }
+    if (/simulation failed/i.test(text)) {
+      return 'That bet could not be placed, the chain refused it. Try a smaller stake or a different pick.';
+    }
+    return '';
+  }
+
+  async function run(
+    label: string,
+    build: () => Promise<Transaction>,
+    targetMarket?: ReturnType<typeof decodeMarket>,
+    targetMultiAddress?: string,
+    multiCashOutValue?: number | null,
+    onConfirmed?: (sig: string) => void,
+  ) {
+    if (!publicKey) {
+      setNotice('Connect a wallet first.');
+      return;
+    }
+    setBusy(label);
+    setNotice('');
+    let sig = '';
+    try {
+      const tx = await build();
+      sig = await sendTransaction(tx, connection);
+      await confirmTransactionHttps(connection, sig);
+    } catch (err) {
+      const plain = plainTxError(err);
+      setNotice(plain ? `${label} failed. ${plain}` : `${label} failed, try again.`);
+      setBusy('');
+      return;
+    }
+    // The transaction landed. Show the confirmation and free the
+    // button now, before the reloads. The bet already landed in
+    // about a second, but the button used to stay on "Working"
+    // through the confirmation poll plus five reloads after it.
+    // The reloads refresh the data in the background and must
+    // not hold "Working" up. A reload failing must not
+    // un-confirm a landed bet.
+    setNotice(`${label} confirmed.`);
+    setBusy('');
+    if (onConfirmed) onConfirmed(sig);
+    try {
+      if (label === 'Place bet') await recordJustPlacedBet(sig);
+      if (label === 'Place multi bet') {
+        await recordJustPlacedMulti(sig);
+        setSlipLegs([]);
+        setSlipFull(false);
+        setMultiConfirm(false);
+        setStakeAdjustedNote(null);
+        // The slip came from a shared code, so the shared card
+        // is done now that the bet is placed.
+        if (copiedShared) clearSharedBet();
+      }
+      if (label === 'Cash out' && market) await recordCashOutNow(cashOutValue);
+      if (label === 'Cash out multi' && targetMultiAddress) {
+        const row = myMultis.find((m) => m.row.multi_address === targetMultiAddress)?.row;
+        if (row) await recordMultiCashOutNow(row, multiCashOutValue ?? null);
+        setMultiCashOutConfirm(null);
+        if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
+      }
+      if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
+      if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
+      if (label === 'Claim multi' && targetMultiAddress) {
+        const auth = await getAuth();
+        if (auth) await refreshMultiBet(auth, targetMultiAddress);
+        if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
+      }
+      await loadMarket();
+      await loadMyBets();
+      await loadMyMultis();
+      await refreshProfile();
+    } catch {
+      // Reloads are best effort after a landed transaction.
+    }
+  }
+
+  // Manual settling is gone, 6 Dec 2026. Settlement uses the
+  // pull route now: the keeper fetches the first Pyth update at
+  // or after close from Hermes and posts it, and the program
+  // only accepts that update. A browser cannot fetch Hermes,
+  // the key must stay server side, and a push feed price no
+  // longer settles a market, so the Settle buttons are gone.
+  // The keeper settles every market within about a minute of
+  // close, and this page only claims winnings after that.
+
+  const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
+  const pctVsThreshold = livePrice && threshold !== null
+    ? ((livePrice.priceUsd - threshold) / threshold) * 100
+    : null;
+  const pctText = pctVsThreshold === null
+    ? null
+    : `${pctVsThreshold >= 0 ? '+' : '-'}${Math.abs(pctVsThreshold).toFixed(2)}%`;
+  const pctClass = pctVsThreshold === null ? '' : pctVsThreshold >= 0 ? 'pct-up' : 'pct-down';
+  const displayQuestion = market ? market.question : previewQuestion;
+  const timeLeft = market ? Number(market.closeTs) - nowSecs : seriesClose - nowSecs;
+  // Odds, v2, live. Winners are paid their stake times the
+  // locked odds from the payout pool. The odds for a new bet move
+  // with the live price, with time left, and with the inventory
+  // skew from the payouts owed on each side, see houseOdds.ts.
+  // Sentiment is shown on the page but no longer moves the preview
+  // odds: the program takes no sentiment input, so a preview that
+  // shifted with it showed odds the program would never lock.
+  // The odds on a bet already placed are locked and do not move.
+  const marketAsset = market ? assetForFeedIdHex(market.feedIdHex) : asset;
+  // Aggregate book for this asset, fix 3, 5 Dec 2026: the
+  // capped payouts owed on each side, summed across this
+  // market and its three sibling durations. Only open markets
+  // before close count. The odds skew and the cap check below
+  // both read this book, same as the program.
+  const aggBook = market
+    ? aggregateLiabilities(
+        [
+          {
+            yesLiabilityUsdc: Number(market.yesLiability) / 1000000,
+            noLiabilityUsdc: Number(market.noLiability) / 1000000,
+            status: market.status,
+            closeTs: Number(market.closeTs),
+          },
+          ...siblingMarkets.map((s) => ({
+            yesLiabilityUsdc: Number(s.yesLiability) / 1000000,
+            noLiabilityUsdc: Number(s.noLiability) / 1000000,
+            status: s.status,
+            closeTs: Number(s.closeTs),
+          })),
+        ],
+        nowSecs,
+      )
+    : { yes: 0, no: 0 };
+  const house = livePrice && threshold !== null && timeLeft > 0
+    ? houseOdds({
+        livePriceUsd: livePrice.priceUsd,
+        thresholdUsd: threshold,
+        timeLeftSecs: timeLeft,
+        yesLiabilityUsdc: market ? Number(market.yesLiability) / 1000000 : 0,
+        noLiabilityUsdc: market ? Number(market.noLiability) / 1000000 : 0,
+        aggYesLiabilityUsdc: aggBook.yes,
+        aggNoLiabilityUsdc: aggBook.no,
+        sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset),
+      })
+    : null;
+  const betAmountNum = Number.parseFloat(betAmount) || 0;
+  // Odds on the ticket, from the position the program wrote
+  // at bet time. Null on old positions with no locked odds.
+  const lockedOdds =
+    position !== null && position.lockedOddsMilli > 0
+      ? position.lockedOddsMilli / 1000
+      : null;
+  const positionStakeUsdc = position
+    ? Number(position.amountYes + position.amountNo) / 1000000
+    : 0;
+  // Cash out v2, 5 Dec 2026: current odds for cash out exclude
+  // the bettor's own capped payout from its side liability, and take
+  // no sentiment shift, so the preview matches what the program
+  // pays. The `house` odds above also take no sentiment shift.
+  // With the own liability excluded, locked equals current when
+  // nothing moved, so immediate cash out is 0.95 x stake, never
+  // more than the stake.
+  const ownLiabilityUsdc =
+    lockedOdds !== null
+      ? cappedPayoutFor(positionStakeUsdc, lockedOdds)
+      : 0;
+  const houseCashOut =
+    livePrice && threshold !== null && timeLeft > 0 && market !== null && position !== null
+      ? houseOdds({
+          livePriceUsd: livePrice.priceUsd,
+          thresholdUsd: threshold,
+          timeLeftSecs: timeLeft,
+          yesLiabilityUsdc: Math.max(0, Number(market.yesLiability) / 1000000 - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
+          noLiabilityUsdc: Math.max(0, Number(market.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
+          aggYesLiabilityUsdc: Math.max(0, aggBook.yes - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
+          aggNoLiabilityUsdc: Math.max(0, aggBook.no - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
+          sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset),
+        })
+      : null;
+  const positionCurrentOdds =
+    houseCashOut !== null && position !== null
+      ? position.side === SIDE_YES
+        ? houseCashOut.yesOdds
+        : houseCashOut.noOdds
+      : null;
+  // Cash out v3, 5 Dec 2026: the Pyth price for this market's
+  // asset must be at most 120 seconds old. A fallback display
+  // price has age 0 always, so only the chain read in pythAge
+  // can drive this gate. Unknown age is stale, cash out pauses
+  // and shows no figure at all.
+  const cashOutPriceStale =
+    market === null ||
+    pythAge[marketAsset] === undefined ||
+    pythAge[marketAsset] === null ||
+    (pythAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
+  const cashOutValue =
+    !cashOutPriceStale &&
+    lockedOdds !== null && positionCurrentOdds !== null
+      ? cashOutFor(positionStakeUsdc, lockedOdds, positionCurrentOdds)
+      : null;
+  const canCashOut =
+    market !== null &&
+    market.status === 0 &&
+    timeLeft > 0 &&
+    position !== null &&
+    !position.claimed &&
+    cashOutValue !== null &&
+    cashOutValue > 0;
+  // Cash out is paused, not priced, when the Pyth price is stale.
+  // The figure is hidden on purpose, a stale figure is worse
+  // than no figure: on 5 Dec 2026 a stale ETH price made a
+  // multi preview wrong by 68 percent.
+  const cashOutPaused =
+    market !== null &&
+    market.status === 0 &&
+    timeLeft > 0 &&
+    position !== null &&
+    !position.claimed &&
+    lockedOdds !== null &&
+    cashOutPriceStale;
+  const houseMaxBet =
+    timeLeft < HOUSE_LAST_MIN_SECS
+      ? HOUSE_MAX_BET_LAST_MIN_USDC
+      : HOUSE_MAX_BET_USDC;
+  // Single bet payout cap, 5 Dec 2026, same treatment as the
+  // multi slip: a win pays at most 100 USDC, so the useful
+  // max stake at these odds is 100 divided by the odds, never
+  // above the house max bet. At 36.96x that is 2.71 USDC, at
+  // 1.01x the house max of 5 USDC still binds. Small stakes
+  // keep the 50x clamp: 1 USDC at 36.96x pays 36.96 in full.
+  // The program already caps the payout on chain, this only
+  // stops the app offering a stake whose extra USDC can never
+  // pay. maxStakeForCap lives in lib/multi.ts and is already
+  // imported for the slip, it takes leg odds as a list.
+  const selectedOdds = house !== null
+    ? betSide === SIDE_YES ? house.yesOdds : house.noOdds
+    : null;
+  const singleMaxStake = selectedOdds !== null
+    ? Math.min(houseMaxBet, maxStakeForCap([selectedOdds]))
+    : houseMaxBet;
+  // Compare in whole cents, like the slip: the Max button
+  // sets the max rounded to 2 decimals, so 2.71 must pass
+  // when the true max is 2.7056.
+  const overSingleMaxStake = Math.round(betAmountNum * 100) > Math.round(singleMaxStake * 100);
+  const singlePayout = selectedOdds !== null && betAmountNum > 0
+    ? cappedPayoutFor(betAmountNum, selectedOdds)
+    : null;
+  // Aggregate exposure cap, fix 3, 5 Dec 2026: this bet is
+  // refused when the aggregate liability already owed on its
+  // side of this asset plus this bet's capped payout goes past
+  // 150 USDC. The program enforces it on chain, this only
+  // shows it before the bettor sends anything. The other side
+  // stays open.
+  const aggCapSideUsdc = betSide === SIDE_YES ? aggBook.yes : aggBook.no;
+  const aggCapBlocked =
+    house !== null &&
+    singlePayout !== null &&
+    betAmountNum > 0 &&
+    aggregateCapBlocks(aggCapSideUsdc, singlePayout);
+  const aggCapText = aggCapBlocked
+    ? `Too many bets already on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}. Try the other side, or a smaller stake.`
+    : null;
+  // Claim only pays a winner, or a refund when no one bet on the
+  // winning side. A lost bet claims nothing, so its Claim button
+  // stays disabled and never sends a claim transaction.
+  const wonCurrent =
+    market !== null && market.status === 1 && position !== null &&
+    position.side === market.winningSide;
+  const canClaim =
+    market !== null && market.status === 1 && position !== null &&
+    !position.claimed && wonCurrent;
+  // Bet slip, multi bet. Picks whose markets closed while the
+  // slip was being built are dropped, with a plain note. A leg on
+  // the market shown now uses the live house odds, other legs
+  // keep the odds they were added at, and all odds lock again
+  // on chain when the slip is placed.
+  const prunedSlipCount = slipLegs.filter((l) => l.closeTs <= nowSecs).length;
+  const liveSlipLegs = slipLegs.filter((l) => l.closeTs > nowSecs);
+  const displaySlipLegs = liveSlipLegs.map((l) => {
+    if (market && l.marketAddress === market.address.toBase58() && house) {
+      return { ...l, odds: l.side === SIDE_YES ? house.yesOdds : house.noOdds };
+    }
+    return l;
+  });
+  const slipOdds = displaySlipLegs.map((l) => l.odds);
+  const slipCombined = combinedOdds(slipOdds);
+  const multiStakeNum = Number.parseFloat(multiStake) || 0;
+  const slipPayout = cappedPayoutUsdc(multiStakeNum, slipOdds);
+  const slipMaxStake = maxStakeForCap(slipOdds);
+  // When the combined odds are over 100x, the useful max stake
+  // falls below the 1 USDC minimum stake, so no legal stake
+  // exists. The program would take 1 USDC and pay 100, but the
+  // app must not offer a slip that can never be placed. Cash
+  // out v3, 5 Dec 2026: this preview gate is not the binding
+  // one any more. At confirm time the slip is re-priced with
+  // fresh Pyth prices, and the program rejects a slip whose
+  // locked combined is over 100x, because the preview odds
+  // from when legs were added go stale and a 2961x slip placed
+  // after the cap fix was live.
+  const slipTooBig = slipMaxStake < MULTI_MIN_STAKE_USDC;
+  // Cap the stake in the app at the useful max: 100 divided by
+  // the combined odds, never above the 50 USDC slip limit.
+  // Above this stake a win still only pays 100 USDC, so the
+  // extra stake is wasted. No program change, app only.
+  // The Max button sets the max rounded to 2 decimals, for
+  // example 3.90 when the true max is 3.8986, so the gate
+  // compares in whole cents, otherwise 3.90 would fail it.
+  const slipStakeOk =
+    multiStakeNum >= MULTI_MIN_STAKE_USDC &&
+    Math.round(multiStakeNum * 100) <= Math.round(slipMaxStake * 100);
+  const canPlaceMulti =
+    publicKey !== null &&
+    liveSlipLegs.length >= MULTI_MIN_LEGS &&
+    liveSlipLegs.length <= MULTI_MAX_LEGS &&
+    slipStakeOk &&
+    !busy;
+  // A multi slip with no picks is a broken save, never show
+  // it in My bets, no Claim or Share for a 0-pick slip.
+  const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
+
+  // Status filter for My bets. Active is a saved row still
+  // open, Won is won or claimed, Lost is lost, Cashed out is
+  // cashed out. Refunded and cancelled rows fit none of those,
+  // so they only show under All, never hidden there.
+  const matchesStatusFilter = (status: string) =>
+    statusFilter === 'all' ? true
+    : statusFilter === 'active' ? status === 'open'
+    : statusFilter === 'won' ? status === 'won' || status === 'claimed'
+    : statusFilter === 'lost' ? status === 'lost'
+    : status === 'cashed_out';
+  const filteredBets = myBets.filter(({ row }) => matchesStatusFilter(row.status));
+  const filteredMultis = visibleMultis.filter((m) => matchesStatusFilter(m.row.status));
+  // Empty state text for a filtered section, so a filter with
+  // no matches says what was filtered, not that no bets exist.
+  const emptyBetsText = (kind: 'single' | 'multi') =>
+    statusFilter === 'all'
+      ? kind === 'single' ? 'No single bets yet.' : 'No multi bets yet.'
+      : `No ${statusFilter === 'cashed_out' ? 'cashed out' : statusFilter} ${kind} bets yet.`;
+
+  // Your profile and My bets, kept together. They live only on
+  // /profile, a whole different page, never on the home page.
+  // On /profile they show always, with the connect prompt when
+  // no wallet is there.
+  const profileGroup = (
+    <>
+      {(isProfilePage || publicKey) && (
+      <section className="card" id="profile">
+        <h2>Your profile <button className="info-btn" type="button" aria-label="How your profile works" aria-expanded={infoOpen('profile')} onClick={() => toggleInfo('profile')}>i</button></h2>
+        {infoOpen('profile') && !signedIn && (
+          <div className="info-panel">
+            {!publicKey && (
+              <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
+            )}
+            {publicKey && !signedIn && (
+              <>
+                <p>Sign in to Agora to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
+                <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
+              </>
+            )}
+          </div>
+        )}
+        {!publicKey && (
+          <div>
+            <p>Connect your wallet to see your profile.</p>
+          </div>
+        )}
+        {publicKey && !signedIn && (
+          <div>
+            <label>Referral code (optional)</label>
+            <input
+              value={referralInput}
+              onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
+              placeholder="Code from a friend, if you have one"
+            />
+            <button className="btn green" disabled={!!accountBusy} onClick={signInNow}>
+              {accountBusy ? 'Working' : 'Sign in to Agora'}
+            </button>
+          </div>
+        )}
+        {publicKey && signedIn && (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+              <div className="logo" style={{ flexShrink: 0 }}>AGORA</div>
+              <div style={{ minWidth: 0 }}>
+                <p className="mono" style={{ margin: 0 }}>Wallet</p>
+                <p className="mono" style={{ margin: 0, overflowWrap: 'anywhere', color: '#000', fontWeight: 700 }}>
+                  {signedIn.profile.wallet_address}
+                </p>
+              </div>
+            </div>
+            {profileLoading && (
+              <p>Updating your profile...</p>
+            )}
+            <div className="counters">
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_bets}</div>
+                <div className="lbl">Bets</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_wins}</div>
+                <div className="lbl">Won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_losses}</div>
+                <div className="lbl">Lost</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_cashed_out}</div>
+                <div className="lbl">Cashed out</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_volume_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC staked</div>
+              </div>
+              <div className="counter">
+                <div className="big">{signedIn.profile.total_won_usdc.toFixed(2)}</div>
+                <div className="lbl">USDC won</div>
+              </div>
+              <div className="counter">
+                <div className="big">{walletUsdcKnown ? (walletUsdc !== null ? walletUsdc.toFixed(2) : '-') : 'Loading'}</div>
+                <div className="lbl">Wallet balance (USDC)</div>
+              </div>
+              <div className="counter">
+                <div className="big">
+                  {signedIn.profile.total_wins + signedIn.profile.total_losses > 0
+                    ? `${Math.round((signedIn.profile.total_wins / (signedIn.profile.total_wins + signedIn.profile.total_losses)) * 100)}%`
+                    : '0%'}
+                </div>
+                <div className="lbl">Win rate</div>
+              </div>
+            </div>
+            <p>Your referral code: {signedIn.profile.referral_code ?? 'Not set yet'}{' '}
+              {signedIn.profile.referral_code && (
+                <button className="btn" type="button" onClick={() => copyCode(signedIn.profile.referral_code as string)}>Copy code</button>
+              )}
+            </p>
+            {signedIn.profile.referred_by && (
+              <p>Signed up with a referral code.</p>
+            )}
+            <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
+            <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
+          </div>
+        )}
+      </section>
+      )}
+      {publicKey && (
+        <section className="card" id="mybets">
+          <h2>My bets <button className="info-btn" type="button" aria-label="How My bets works" aria-expanded={infoOpen('myBets')} onClick={() => toggleInfo('myBets')}>i</button></h2>
+          {infoOpen('myBets') && (
+            <div className="info-panel">
+              <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
+            </div>
+          )}
+          {(myBetsLoading || myMultisLoading) && myBets.length === 0 && visibleMultis.length === 0 && (
+            <p>Loading your bets...</p>
+          )}
+          <div className="bets-filters">
+          <div className="bets-filter">
+            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={betsFilterOpen} onClick={() => { setStatusFilterOpen(false); setBetsFilterOpen((o) => !o); }}>
+              Show: {betsFilter === 'all' ? 'All bets' : betsFilter === 'single' ? 'Single bets' : 'Multi bets'} <span aria-hidden="true">▾</span>
+            </button>
+            {betsFilterOpen && (
+              <>
+                <button type="button" className="bets-filter-backdrop" aria-label="Close filter menu" onClick={() => setBetsFilterOpen(false)} />
+                <div className="bets-filter-menu" role="listbox" aria-label="Show bets">
+                  {(['all', 'single', 'multi'] as const).map((f) => (
+                    <button key={f} type="button" role="option" aria-selected={betsFilter === f} className={`bets-filter-option${betsFilter === f ? ' selected' : ''}`} onClick={() => { setBetsFilter(f); setBetsFilterOpen(false); }}>
+                      {f === 'all' ? 'All bets' : f === 'single' ? 'Single bets' : 'Multi bets'}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          <div className="bets-filter">
+            <button type="button" className="bets-filter-btn" aria-haspopup="listbox" aria-expanded={statusFilterOpen} onClick={() => { setBetsFilterOpen(false); setStatusFilterOpen((o) => !o); }}>
+              Status: {statusFilter === 'all' ? 'All' : statusFilter === 'active' ? 'Active' : statusFilter === 'won' ? 'Won' : statusFilter === 'lost' ? 'Lost' : 'Cashed out'} <span aria-hidden="true">▾</span>
+            </button>
+            {statusFilterOpen && (
+              <>
+                <button type="button" className="bets-filter-backdrop" aria-label="Close status filter menu" onClick={() => setStatusFilterOpen(false)} />
+                <div className="bets-filter-menu" role="listbox" aria-label="Filter by status">
+                  {(['all', 'active', 'won', 'lost', 'cashed_out'] as const).map((f) => (
+                    <button key={f} type="button" role="option" aria-selected={statusFilter === f} className={`bets-filter-option${statusFilter === f ? ' selected' : ''}`} onClick={() => { setStatusFilter(f); setStatusFilterOpen(false); }}>
+                      {f === 'all' ? 'All' : f === 'active' ? 'Active' : f === 'won' ? 'Won' : f === 'lost' ? 'Lost' : 'Cashed out'}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          </div>
+          {betsFilter !== 'multi' && (
+            <>
+              {filteredBets.length === 0 && !myBetsLoading && (<p>{emptyBetsText('single')}</p>)}
+          {filteredBets.map(({ row, market: prev, position: prevPos }) => {
+            const prevStake = Number(prevPos.amountYes + prevPos.amountNo) / 1000000;
+            const prevOdds = prevPos.lockedOddsMilli > 0 ? prevPos.lockedOddsMilli / 1000 : null;
+            const prevWon = prev.status === 1 && prev.winningSide === prevPos.side;
+            const prevCashedOut = row.status === 'cashed_out';
+            // House payout is capped at 100 USDC, the only safety.
+            // An old parimutuel row has no locked odds, so its saved
+            // payout is shown as it is, the cap only applies to
+            // house rows, which always have locked odds.
+            const prevPayout = row.payout_usdc !== null
+              ? (row.locked_odds_milli !== null ? Math.min(row.payout_usdc, HOUSE_MAX_PAYOUT_USDC) : row.payout_usdc)
+              : prevWon && prevOdds !== null ? cappedPayoutFor(prevStake, prevOdds) : null;
+            // Claim only pays a winner. A lost bet claims nothing,
+            // so its Claim button stays disabled and never sends a
+            // claim transaction.
+            const prevCanClaim = prev.status === 1 && !prevPos.claimed && prevWon;
+            return (
+              <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
+                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Opening price: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
+                <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
+                {prevCashedOut ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : prev.status === 1 ? (
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                ) : null}
+                {!prevCashedOut && prev.status === 0 && (
+                  <p>Result: waiting to settle.</p>
+                )}
+                {prevCanClaim && (
+                  <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
+                )}{' '}
+              </div>
+            );
+          })}
+            </>
+          )}
+          {betsFilter !== 'single' && (
+            <>
+              <h3>Multi bets</h3>
+              {filteredMultis.length === 0 && !myMultisLoading && (<p>{emptyBetsText('multi')}</p>)}
+          {filteredMultis.map(({ row, legs }) => {
+            const results = legs.map(({ leg, market: legMarket }) =>
+              legMarket
+                ? legResult(legMarket.status, legMarket.winningSide, leg.side)
+                : (leg.result as 'pending' | 'won' | 'lost' | 'void'),
+            );
+            const progress = multiProgress(results);
+            const multiCanClaim =
+              progress.allWon && !row.claimed && row.status !== 'claimed' && row.status !== 'cashed_out';
+            const multiPayout =
+              row.payout_usdc !== null && row.payout_usdc !== undefined
+                ? row.payout_usdc
+                : row.capped_payout_usdc;
+            // Cash out v2, 5 Dec 2026: a slip can be cashed out
+            // after some legs have won, not only while every leg
+            // market is still open. A won leg counts 1.00x in
+            // current odds, its locked odds stay in the locked
+            // product. A void leg drops out of both locked and
+            // current, exactly as on claim. A lost leg ends the
+            // slip, no cash out. Only still open legs are priced
+            // live, with the slip's own stake excluded from that
+            // market's money flow totals, the same flow fix as a
+            // single cash out. No sentiment, because the program
+            // does not take it.
+            const multiLockedCashoutOdds = row.legs
+              .filter((_, i) => results[i] !== 'void')
+              .map((l) => (l.locked_odds_milli ?? 0) / 1000);
+            const multiLockedCashoutCombined = combinedOdds(multiLockedCashoutOdds);
+            const multiCashoutCap = cappedPayoutUsdc(row.stake_usdc, multiLockedCashoutOdds);
+            // Cash out v3, 5 Dec 2026: the won product is the
+            // product of the locked odds of the legs that already
+            // won, 1 when none have won. The cash out is capped
+            // at 0.95 x stake x the won legs, so with no leg won
+            // it pays at most 0.95 x stake.
+            const multiWonCombined = combinedOdds(
+              row.legs
+                .filter((_, i) => results[i] === 'won')
+                .map((l) => (l.locked_odds_milli ?? 0) / 1000),
+            ) || 1;
+            // Cash out v3, 5 Dec 2026: every still open leg needs
+            // a Pyth price at most 120 seconds old, per leg asset.
+            // Won and void legs need no price. A stale or unknown
+            // price pauses the cash out, it never shows a stale
+            // figure: on 5 Dec 2026 a stale ETH price made a
+            // multi preview wrong by 68 percent.
+            const multiPriceStale = legs.some(({ leg }, i) => {
+              if (results[i] !== 'pending') return false;
+              const age = pythAge[leg.asset ?? 'SOL'];
+              return age === undefined || age === null || age > CASHOUT_MAX_PRICE_AGE_SECS;
+            });
+            const multiCurrentOdds = legs.map(({ leg, market: legMarket }, i) => {
+              if (results[i] === 'won' || results[i] === 'void') return 1;
+              if (results[i] === 'lost') return null;
+              if (!legMarket) return null;
+              // Each leg is priced with its own asset price and
+              // its own sigma, so a mixed SOL and ETH slip prices
+              // each leg right. The leg asset comes from the saved
+              // row, old rows without it are SOL.
+              const legAsset = leg.asset ?? 'SOL';
+              const legPrice = legAsset === 'BTC' ? liveBtcPrice : legAsset === 'ETH' ? liveEthPrice : liveSolPrice;
+              if (!legPrice) return null;
+              const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
+              if (timeLeftLeg <= 0) return null;
+              // Aggregate book for this leg asset, fix 3, 5 Dec
+              // 2026: the sibling markets of the open legs plus
+              // every leg market of this slip on the same asset,
+              // exactly as the program sums them. The slip's own
+              // capped payout is excluded once per leg on this
+              // asset and side, because the slip added it to
+              // every one of those leg markets.
+              const legAssetAgg = multiSibAggByAsset[legAsset] ?? { yes: 0, no: 0 };
+              const legsOnAssetSide = legs.filter(({ leg: otherLeg }) => (otherLeg.asset ?? 'SOL') === legAsset && otherLeg.side === leg.side).length;
+              const ownInAgg = (row.capped_payout_usdc ?? 0) * legsOnAssetSide;
+              const aggYesLeg = legAssetAgg.yes + legs.reduce((sum, { leg: otherLeg, market: otherMarket }) => sum + ((otherLeg.asset ?? 'SOL') === legAsset && otherMarket ? Number(otherMarket.yesLiability) / 1000000 : 0), 0);
+              const aggNoLeg = legAssetAgg.no + legs.reduce((sum, { leg: otherLeg, market: otherMarket }) => sum + ((otherLeg.asset ?? 'SOL') === legAsset && otherMarket ? Number(otherMarket.noLiability) / 1000000 : 0), 0);
+              const o = houseOdds({
+                livePriceUsd: legPrice.priceUsd,
+                thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
+                timeLeftSecs: timeLeftLeg,
+                yesLiabilityUsdc: Math.max(0, Number(legMarket.yesLiability) / 1000000 - (leg.side === SIDE_YES ? (row.capped_payout_usdc ?? 0) : 0)),
+                noLiabilityUsdc: Math.max(0, Number(legMarket.noLiability) / 1000000 - (leg.side === SIDE_NO ? (row.capped_payout_usdc ?? 0) : 0)),
+                aggYesLiabilityUsdc: Math.max(0, aggYesLeg - (leg.side === SIDE_YES ? ownInAgg : 0)),
+                aggNoLiabilityUsdc: Math.max(0, aggNoLeg - (leg.side === SIDE_NO ? ownInAgg : 0)),
+                sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
+              });
+              return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
+            });
+            const multiCurrentCombined = multiPriceStale || multiCurrentOdds.some((o) => o === null)
+              ? null
+              : combinedOdds(multiCurrentOdds as number[]);
+            const multiCashOutValue =
+              multiCurrentCombined !== null && multiLockedCashoutCombined > 0
+                ? multiCashOutFor(row.stake_usdc, multiLockedCashoutCombined, multiCurrentCombined, multiCashoutCap, multiWonCombined)
+                : null;
+            const multiCanCashOut =
+              row.status === 'open' &&
+              !results.includes('lost') &&
+              multiLockedCashoutCombined > 0 &&
+              multiCashOutValue !== null && multiCashOutValue > 0;
+            return (
+              <div key={row.multi_address} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
+                <h3 style={{ marginBottom: 4 }}>Multi bet, {row.legs.length} picks</h3>
+                <p>Stake {row.stake_usdc.toFixed(2)} USDC{row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? ` · Total odds ${formatOdds(row.combined_odds_milli / 1000)}` : ''}{row.capped_payout_usdc !== null && row.capped_payout_usdc !== undefined ? ` · You could win ${row.capped_payout_usdc.toFixed(2)} USDC` : ''}</p>
+                {legs.map(({ leg }, i) => {
+                  return (
+                    <div key={leg.market_address}>
+                      <p>Will {leg.asset ?? 'SOL'} close above {formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                    </div>
+                  );
+                })}
+                {row.status === 'claimed' ? (
+                  <p>Result: claimed{multiPayout !== null && multiPayout !== undefined ? ` ${multiPayout.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'cashed_out' ? (
+                  <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
+                ) : row.status === 'refunded' ? (
+                  <p>Result: all picks were void, so you got your stake back.</p>
+                ) : row.status === 'lost' ? (
+                  <p>Result: {progressText(progress)}</p>
+                ) : (
+                  <p>Result: {progressText(progress)}</p>
+                )}
+                {row.status === 'open' && !results.includes('lost') && multiPriceStale && multiCashOutValue === null && (
+                  <p>Cash out is paused while the price updates, try again in a moment.</p>
+                )}
+                {multiCanCashOut && multiCashOutValue !== null && (
+                  <div>
+                    {!multiCashOutConfirm || multiCashOutConfirm !== row.multi_address ? (
+                      <button className="btn" disabled={!publicKey || !!busy} onClick={() => setMultiCashOutConfirm(row.multi_address)}>
+                        Cash out for {multiCashOutValue.toFixed(2)} USDC
+                      </button>
+                    ) : (
+                      <div>
+                        <p>Confirm cash out for {multiCashOutValue.toFixed(2)} USDC? Cash out now and that is it, you cannot claim later.</p>
+                        <button
+                          className="btn amber"
+                          disabled={!publicKey || !!busy}
+                          onClick={() => {
+                            run(
+                              'Cash out multi',
+                              async () => {
+                                const siblings = siblingMarketPdasForLegs(
+                                  legs
+                                    .filter(({ market: legMarket }) => legMarket !== null)
+                                    .map(({ leg, market: legMarket }) => ({ marketId: leg.market_id, creator: (legMarket as ReturnType<typeof decodeMarket>).creator })),
+                                  Math.floor(Date.now() / 1000),
+                                );
+                                const tx = new Transaction().add(
+                                  await cashOutMultiIx(
+                                    publicKey!,
+                                    new PublicKey(row.multi_address),
+                                    row.legs.map((l) => new PublicKey(l.market_address)),
+                                    row.legs.map((l) => pushFeedAccountForAsset(l.asset ?? 'SOL')),
+                                    siblings,
+                                  ),
+                                );
+                                return tx;
+                              },
+                              undefined,
+                              row.multi_address,
+                              multiCashOutValue,
+                            );
+                          }}
+                        >
+                          {busy === 'Cash out multi' ? 'Working' : 'Yes, cash out now'}
+                        </button>{' '}
+                        <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiCashOutConfirm(null)}>Keep my slip</button>
+                      </div>
+                    )}
+                  </div>
+                )}{' '}
+                {multiCanClaim && (
+                <button
+                  className="btn green"
+                  disabled={!publicKey || !!busy}
+                  onClick={() => {
+                    if (!multiCanClaim) return;
+                    run(
+                      'Claim multi',
+                      async () => {
+                        const tx = new Transaction().add(
+                          await claimMultiIx(
+                            publicKey!,
+                            new PublicKey(row.multi_address),
+                            row.legs.map((l) => new PublicKey(l.market_address)),
+                          ),
+                        );
+                        return tx;
+                      },
+                      undefined,
+                      row.multi_address,
+                    );
+                  }}
+                >
+                  Claim winnings
+                </button>
+                )}{' '}
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
+                {multiShareByAddress[row.multi_address] && (
+                  <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
+                )}
+              </div>
+            );
+          })}
+            </>
+          )}
+        </section>
+      )}
+    </>
+  );
+
+  // /profile is a profile-only page: header with the wallet connect
+  // button, a Go home button, then Your profile and My bets.
+  // Nothing else from the betting page is shown.
+  if (isProfilePage) {
+    return (
+      <div className="page">
+        <header className="topbar">
+          <div className="logo">AGORA<small>SOLANA PREDICTION MARKET</small></div>
+          <div className="walletbtn"><WalletMultiButton /></div>
+        </header>
+        {busy && <p className="notice" role="status">Working: {busy}</p>}
+        {notice && <div className="notice" role="status">{notice}</div>}
+        <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
+        {profileGroup}
+      </div>
+    );
+  }
+
+  return (
+    <div className="page">
+      <header className="topbar">
+        <div className="logo">AGORA<small>SOLANA PREDICTION MARKET</small></div>
+        <div className="walletbtn">{publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}</div>
+      </header>
+
+      {busy && <p className="notice" role="status">Working: {busy}</p>}
+      {notice && <div className="notice" role="status">{notice}</div>}
+
+      <div className="evidence">
+        <span className="dot" />LIVE{' '}
+        {livePrice ? (
+          <>{asset} <b>${livePrice.priceUsd.toFixed(2)}</b>{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</>
+        ) : (
+          <>{priceError || 'loading live price'}</>
+        )}
+      </div>
+
+      <h1 className="hero">{displayQuestion}</h1>
+
+      {sharedBetMissing && (
+        <section className="card" id="shared">
+          <h2>Shared bet</h2>
+          <p>That code was not found, check it and try again.</p>
+          <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
+        </section>
+      )}
+
+      {sharedBet && (() => {
+        // Single bet sharing is removed, so the only shared bet
+        // shown here is a multi slip. Its legs carry everything
+        // the copy needs, no market or odds read is needed here.
+        if (sharedBet.is_multi && sharedBet.legs) {
+          const lastClose = Math.max(...sharedBet.legs.map((l) => l.close_ts));
+          const sharedMultiExpired = sharedBet.expired ?? nowSecs >= lastClose;
+          return (
+            <section className="card" id="shared">
+              <h2>Shared multi bet</h2>
+              <p>{sharedBet.legs.length} picks · Total odds {sharedBet.combined_odds_milli ? formatOdds(sharedBet.combined_odds_milli / 1000) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined ? ` · You could win ${sharedBet.capped_payout_usdc.toFixed(2)} USDC` : ''} if all picks win.</p>
+              {sharedBet.legs.map((l) => (
+                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above {formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
+              ))}
+              <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
+              {!sharedMultiExpired && (
+                <div>
+                  <button className="btn green" disabled={!!busy} onClick={copySharedMulti}>
+                    Copy this slip
+                  </button>{' '}<button className="info-btn" type="button" aria-label="How copying a slip works" aria-expanded={infoOpen('copySlip')} onClick={() => toggleInfo('copySlip')}>i</button>
+                  {infoOpen('copySlip') && (
+                    <div className="info-panel">
+                      <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds. All picks must win.</p>
+                    </div>
+                  )}
+                  {copiedShared && (
+                    <p>Copied. Your bet slip is filled in with the same picks and stake, at the current odds.</p>
+                  )}
+                  {!publicKey && (
+                    <p>Connect a wallet to place this slip.</p>
+                  )}
+                </div>
+              )}
+              {sharedMultiExpired && (
+                <p>This slip has closed.</p>
+              )}
+            </section>
+          );
+        }
+        return (
+          <section className="card" id="shared">
+            <h2>Shared bet <button className="info-btn" type="button" aria-label="How sharing works" aria-expanded={infoOpen('sharedBet')} onClick={() => toggleInfo('sharedBet')}>i</button></h2>
+            {infoOpen('sharedBet') && (
+              <div className="info-panel">
+                <p>Single bet sharing is removed. Share codes now only work for multi bet slips.</p>
+              </div>
+            )}
+            <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
+          </section>
+        );
+      })()}
+
+      <section className="card" id="paste-code">
+        <h2>Paste a code <button className="info-btn" type="button" aria-label="How pasting a code works" aria-expanded={infoOpen('pasteCode')} onClick={() => toggleInfo('pasteCode')}>i</button></h2>
+        {infoOpen('pasteCode') && (
+          <div className="info-panel">
+            <p>Got a shared multi bet slip? Paste the code, or the whole link, and the slip loads here.</p>
+          </div>
+        )}
+        <input
+          value={pasteInput}
+          onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
+          onKeyDown={(e) => { if (e.key === 'Enter') loadPastedCode(); }}
+          placeholder="VKXBRS or agora.vercel.app/bet/VKXBRS"
+          aria-label="Paste a shared bet code or link"
+        />
+        <button className="btn" type="button" onClick={loadPastedCode}>
+          Load this bet
+        </button>
+        {pasteError && (
+          <p>That code was not found, check it and try again.</p>
+        )}
+      </section>
+
+      <section className="pricecard">
+        <div className="lbl">LIVE {asset} PRICE</div>
+        {livePrice ? (
+          <div className="price" key={livePrice.priceUsd.toFixed(2)}>${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
+        ) : (
+          <div className="price price-loading">Loading price</div>
+        )}
+        <p className="meta">{livePrice ? (livePrice.source === 'Pyth' ? `Source: Pyth, updated ${livePrice.ageSeconds}s ago` : `Source: ${livePrice.source}, preview priced from ${livePrice.source}, not Pyth`) : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
+        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Opening price ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={infoOpen('strictlyAbove')} onClick={() => toggleInfo('strictlyAbove')}>i</button></p>
+        {infoOpen('strictlyAbove') && (
+          <div className="info-panel">
+            <p>Strictly above means Yes wins.</p>
+          </div>
+        )}
+      </section>
+
+      <div className="desktop-grid">
+      <div className="col-main">
+      <section className="card" id="pick">
+        <h2>Pick a market</h2>
+        <div className="sidegrid three">
+          {(['SOL', 'ETH', 'BTC'] as const).map((a) => (
+            <button
+              key={a}
+              type="button"
+              className={`side ${a === asset ? 'yes' : 'off'}`}
+              onClick={() => setAsset(a)}
+            >
+              {a}
+            </button>
+          ))}
+        </div>
+        <h2 style={{ marginTop: 16 }}>Pick a time</h2>
+        <div className="sidegrid">
+          {assetSeries.map((s, i) => (
+            <button
+              key={s.label}
+              type="button"
+              className={`side ${i === duration ? 'yes' : 'off'}`}
+              onClick={() => setDuration(i)}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+        <p>Next {series.label} market closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
+      </section>
+
+      <div className="counters">
+        <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Opening price</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds · {house ? formatImpliedPct(house.yesProb) : '...'}</div></div>
+        <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds · {house ? formatImpliedPct(house.noProb) : '...'}</div></div>
+        <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
+      </div>
+
+      </div>
+      <div className="col-side">
+      <section className="card" id="market">
+        <h2>Market, {series.label}</h2>
+        {!market && (
+          <div>
+            <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
+            <p>Opening price: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
+            {infoOpen('odds') && (
+              <div className="info-panel">
+                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Your odds are locked when you bet.</p>
+              </div>
+            )}
+            <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
+            {marketError && (
+              <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
+            )}
+          </div>
+        )}
+        {!publicKey && market && <p>Connect a wallet to bet on this market.</p>}
+        {market && (
+          <div>
+            <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
+            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Opening price: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
+            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
+            {infoOpen('odds') && (
+              <div className="info-panel">
+                <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Your odds are locked when you bet.</p>
+              </div>
+            )}
+            {market.status === 1 && (
+              <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
+            )}
+            {position && (
+              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{lockedOdds !== null ? ` at ${formatOdds(lockedOdds)} (${formatImpliedPct(impliedProbForOdds(lockedOdds))}), pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
+            )}
+          </div>
+        )}
+      </section>
+
+      {market !== null && market.status === 0 && (
+        <section className="card" id="bet">
+          <h2>Place a bet <button className="info-btn" type="button" aria-label="Bet limits and multi bet slip" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
+          {infoOpen('placeBet') && (
+            <div className="info-panel">
+              {house && (
+                <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
+              )}
+              <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
+              {house && selectedOdds !== null && (
+                <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 100 USDC.</p>
+              )}
+            </div>
+          )}
+          <div className="sidegrid">
+            <div className="side-wrap">
+              <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
+              <div className="side-pct">{house ? formatImpliedPct(house.yesProb) : '...'}</div>
+            </div>
+            <div className="side-wrap">
+              <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
+              <div className="side-pct">{house ? formatImpliedPct(house.noProb) : '...'}</div>
+            </div>
+          </div>
+          {house && (
+            <div>
+              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_YES)}>
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes from slip' : 'Add Yes to slip'}
+              </button>{' '}
+              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_NO)}>
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
+              </button>
+            </div>
+          )}
+          <label>Amount (USDC)</label>
+          <div className="stake-row">
+            <input value={betAmount} onChange={(e) => { setBetAmount(e.target.value); setConfirmedSingle(null); }} />
+            {(
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(singleMaxStake.toFixed(2))}>Max</button>
+            )}
+          </div>
+          {overSingleMaxStake && (
+            <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 100 USDC.</p>
+          )}
+          {aggCapText !== null && (
+            <p>{aggCapText}</p>
+          )}
+          <button
+            className={`btn ${betSide === SIDE_YES ? 'green' : 'amber'}`}
+            disabled={!publicKey || !!busy || overSingleMaxStake || aggCapBlocked}
+            onClick={() =>
+              run('Place bet', async () => {
+                const tx = new Transaction().add(
+                  await placeBetIx(
+                    publicKey!,
+                    market.address,
+                    betSide,
+                    usdcToBaseUnits(betAmount),
+                    pushFeedAccountForAsset(marketAsset),
+                    siblingMarketPdas(market.creator, Number(marketId), nowSecs),
+                  ),
+                );
+                return tx;
+              }, undefined, undefined, undefined, (sig) => {
+                setConfirmedSingle({
+                  sig,
+                  side: betSide,
+                  amount: betAmountNum,
+                  odds: selectedOdds ?? 0,
+                  payout: singlePayout ?? 0,
+                });
+                setConfirmedMulti(null);
+              })
+            }
+          >
+            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${selectedOdds !== null ? ` at ${formatOdds(selectedOdds)}` : ''}${singlePayout !== null ? `, pays ${singlePayout.toFixed(2)} USDC if ${betSide === SIDE_YES ? 'Yes' : 'No'} wins` : ''}`}
+          </button>
+          {confirmedSingle && (
+            <div className="info-panel" role="status" style={{ marginTop: 12 }}>
+              <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+              <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="card" id="slip">
+        <h2>Bet slip, multi bet <button className="info-btn" type="button" aria-label="How the multi bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
+        {confirmedMulti && (
+          <div className="info-panel" role="status" style={{ marginTop: 12 }}>
+            <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            <button className="btn" type="button" onClick={() => setConfirmedMulti(null)}>Start a new slip</button>
+          </div>
+        )}
+        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, {AGGREGATE_MAX_LIABILITY_USDC} USDC per asset per side.</p>
+        {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
+          <div className="info-panel">
+            {displaySlipLegs.length === 0 && (
+              <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
+            )}
+            {displaySlipLegs.length === 1 && (
+              <p>Add at least one more pick to make a multi bet, or place this as a single bet.</p>
+            )}
+            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && (
+              <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
+            )}
+            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && !slipStakeOk && (
+              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
+            )}
+          </div>
+        )}
+        {prunedSlipCount > 0 && (
+          <p>A pick closed while you were building this slip, so it was removed.</p>
+        )}
+        {slipFull && (
+          <p className="notice">You can only add 6 picks to one slip. Place this slip first, or remove a pick to add another.</p>
+        )}
+        {displaySlipLegs.map((l) => (
+          <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
+            <h3 style={{ marginBottom: 4 }}>{l.question}</h3>
+            <p>Your pick: {l.side === SIDE_YES ? 'Yes' : 'No'} · {formatOdds(l.odds)} · Closes {formatCloseTime(l.closeTs)}</p>
+            <button className="btn" type="button" onClick={() => removeSlipLeg(l.marketAddress)}>Remove</button>
+          </div>
+        ))}
+        {displaySlipLegs.length >= MULTI_MIN_LEGS && (
+          <div>
+            <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}</p>
+            {slipTooBig ? (
+              <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
+            ) : (
+              <>
+            <label>Stake (USDC)</label>
+            <p>Stake {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
+            <div className="stake-row">
+              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }} />
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }}>Max</button>
+            </div>
+            {stakeAdjustedNote && (
+              <p>{stakeAdjustedNote}</p>
+            )}
+            <p>You could win {slipPayout.toFixed(2)} USDC if all picks win (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
+            {slipReprice?.stale && (
+              <p>Price is updating, try again in a moment.</p>
+            )}
+            {slipReprice?.tooBig && (
+              <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
+            )}
+            {slipReprice?.aggBlocked && (
+              <p>{slipReprice.aggBlockedText}</p>
+            )}
+            {!multiConfirm ? (
+              <button className="btn green" disabled={!canPlaceMulti || slipRepriceBusy} onClick={() => void repriceSlipAndConfirm()}>
+                {slipRepriceBusy ? 'Checking live odds...' : 'Place multi bet'}
+              </button>
+            ) : (
+              <div>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. <button className="info-btn" type="button" aria-label="How a multi bet slip wins" aria-expanded={infoOpen('slipConfirm')} onClick={() => toggleInfo('slipConfirm')}>i</button></p>
+                {infoOpen('slipConfirm') && (
+                  <div className="info-panel">
+                    <p>All picks must win, one loss ends the slip.</p>
+                  </div>
+                )}
+                <button
+                  className="btn green"
+                  disabled={!canPlaceMulti || slipReprice?.tooBig || slipReprice?.aggBlocked || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
+                  onClick={() => {
+                    const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+                    placedMultiId.current = id;
+                    const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, feedAccount: pushFeedAccountForAsset(l.asset ?? 'SOL') }));
+                    const siblings = (slipReprice?.siblings ?? []).map((s) => new PublicKey(s));
+                    const confirmOdds = slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined;
+                    const confirmLegs = liveSlipLegs.length;
+                    const confirmStake = multiStakeNum;
+                    run('Place multi bet', async () => {
+                      const tx = new Transaction().add(
+                        await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs, siblings),
+                      );
+                      return tx;
+                    }, undefined, undefined, undefined, (sig) => {
+                      setConfirmedMulti({
+                        sig,
+                        legs: confirmLegs,
+                        stake: confirmStake,
+                        odds: confirmOdds,
+                        payout: Math.min(confirmStake * confirmOdds, MULTI_MAX_PAYOUT_USDC),
+                      });
+                      setConfirmedSingle(null);
+                    });
+                  }}
+                >
+                  {busy === 'Place multi bet' ? 'Working' : 'Yes, place this slip'}
+                </button>{' '}
+                <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiConfirm(false)}>Keep building</button>
+              </div>
+            )}
+              </>
+            )}
+            {!publicKey && !slipTooBig && (
+              <p>Connect a wallet to place this slip.</p>
+            )}
+          </div>
+        )}
+      </section>
+
+      {cashOutPaused && (
+        <section className="card" id="cashout">
+          <h2>Cash out</h2>
+          <p>Cash out is paused while the price updates, try again in a moment.</p>
+        </section>
+      )}
+
+      {canCashOut && (
+        <section className="card" id="cashout">
+          <h2>Cash out</h2>
+          <p>Your {position!.side === SIDE_YES ? 'Yes' : 'No'} bet of {positionStakeUsdc.toFixed(2)} USDC at {lockedOdds !== null ? formatOdds(lockedOdds) : ''} is worth {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''} now. Cash out now to take {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}, and that is it, you cannot claim later.</p>
+          {!cashOutConfirm ? (
+            <button className="btn" disabled={!publicKey || !!busy} onClick={() => setCashOutConfirm(true)}>
+              Cash out for {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}
+            </button>
+          ) : (
+            <div>
+              <p>Confirm cash out for {cashOutValue !== null ? `${cashOutValue.toFixed(2)} USDC` : ''}? Cash out now and that is it, you cannot claim later.</p>
+              <button
+                className="btn amber"
+                disabled={!publicKey || !!busy}
+                onClick={() =>
+                  run('Cash out', async () => {
+                    const tx = new Transaction().add(
+                      await cashOutIx(publicKey!, market.address, pushFeedAccountForAsset(marketAsset), siblingMarketPdas(market.creator, Number(marketId), nowSecs)),
+                    );
+                    return tx;
+                  })
+                }
+              >
+                {busy === 'Cash out' ? 'Working' : 'Yes, cash out now'}
+              </button>{' '}
+              <button className="btn" type="button" disabled={!!busy} onClick={() => setCashOutConfirm(false)}>Keep my bet</button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {market !== null && canClaim && (
+        <section className="card">
+          <h2>Claim winnings</h2>
+          <p>Settlement uses the first Pyth price at or after close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
+          {infoOpen('settleClaim') && (
+            <div className="info-panel">
+              <p>When the market closes, Agora settles it, then winners can claim their winnings.</p>
+              <p>Settlement: the first Pyth price at or after close settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+              <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+            </div>
+          )}
+          {canClaim && (
+            <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
+          )}
+        </section>
+      )}
+
+      </div>
+      </div>
+
+      <section className="card" id="settled">
+        <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={infoOpen('lastTen')} onClick={() => toggleInfo('lastTen')}>i</button></h2>
+        {infoOpen('lastTen') && (
+          <div className="info-panel">
+            <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+          </div>
+        )}
+        {settledError && <p>{settledError}</p>}
+        {settledMarkets.length === 0 ? (
+          <p>No settled markets found yet, check back after the next close.</p>
+        ) : (
+          <div>
+            {settledMarkets.map((m) => {
+              const o = settledOdds[m.marketId];
+              return (
+                <p key={m.address}>
+                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {o && (o.yes !== null || o.no !== null)
+                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
+                    : ' · no bets recorded, no odds offered'}
+                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
+                </p>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <footer>
+        <div className="footer-inner">
+          <div className="footer-top">
+            <div className="footer-signature">
+              {AGORA_LOGO_DATA_URI ? <img src={AGORA_LOGO_DATA_URI} alt="Agora logo" width="28" height="28" /> : null}
+              <a className="footer-brand" href="#pick">AGORA</a>
+              <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
+            </div>
+            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
+          </div>
+        </div>
+        <div className="footer-giant" aria-hidden="true">AGORA</div>
+        <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://pyth.network" target="_blank" rel="noopener">Pyth</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
+      </footer>
+    </div>
+  );
+}

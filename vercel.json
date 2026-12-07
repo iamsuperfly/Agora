@@ -1,0 +1,20 @@
+{
+  "buildCommand": "cd frontend && npm install && npm run build",
+  "framework": null,
+  "functions": {
+    "api/keeper.ts": {
+      "maxDuration": 30
+    }
+  },
+  "outputDirectory": "frontend/dist",
+  "rewrites": [
+    {
+      "destination": "/index.html",
+      "source": "/bet/:code"
+    },
+    {
+      "destination": "/index.html",
+      "source": "/profile"
+    }
+  ]
+}

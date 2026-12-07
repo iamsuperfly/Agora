@@ -1,0 +1,40 @@
+# Agora recurring market keeper
+
+Devnet only, no real money. Creates the next market in each duration
+series and settles the previous one, so a user only picks a duration
+and the market is already there.
+
+## How it works
+
+No program change was needed. The deployed program, 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2, already takes id, question, threshold and close time in CreateMarket. The keeper does the recurring part off chain.
+
+Series, one per duration:
+- 30m, 1800 seconds, base id 1000000
+- 1h, 3600 seconds, base id 2000000
+- 4h, 14400 seconds, base id 3000000
+- 1d, 86400 seconds, base id 4000000
+
+Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UTC epoch boundaries. Question = Will SOL close above $X in 30m / 1h / 4h / 1d? Threshold X = live SOL price from Pyth at creation, rounded to the nearest dollar.
+
+The id is deterministic, so a second run can never create a duplicate: the keeper checks if the market account already exists and skips it. It also tries to resolve the previous epoch market if it is open, past close, and still inside the 10 minute settle window. Resolve failures are logged and ignored, the next pass tries again while the window is open. A market is only created if at least 10 minutes are left before its close, so a late first run skips that epoch instead of creating a market with only a few minutes to bet.
+
+Creator is the deploy wallet, H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9. The keeper signs with hidden_files/agora-deploy-wallet.json, which is gitignored and never pushed. Never log that file, never share it.
+
+## Cost
+
+Each market costs rent for the market account plus the vault token account, about 0.005 SOL per market, paid from the deploy wallet. At full speed that is 48 markets a day for 30m, 24 for 1h, 6 for 4h, 1 for 1d, 79 a day, about 0.4 SOL a day in locked rent. For a demo, run it for a few hours only, or run only the 30m and 1h series. The deploy wallet had 0.4986 SOL after deployment, so about 90 markets before it runs out.
+
+## Run
+
+```
+cd keeper
+npm install
+npm run dry
+npm start
+```
+
+npm start runs one pass and exits. Schedule it every 5 minutes, for example with a cron that runs `cd ~/workspace/solana-prediction-market/keeper && npm start`. A 5 minute cadence means a new 30m market is created at most 5 minutes into its epoch, leaving at least 25 minutes to bet.
+
+## Test
+
+Dry run first, it prints what it would create and resolve, with no transactions. Then run once for real and check the market accounts on the devnet explorer. Betting needs devnet USDC in a bettor wallet, the deploy wallet has none, get it from the Circle devnet faucet.
