@@ -171,7 +171,7 @@ pub const STATUS_CANCELLED: u8 = 2;
 pub const MODE_HOUSE: u8 = 1;
 
 /// House odds limits, revised 4 Dec 2026, 23:13 WAT, at Superfly's
-/// say so: the ONLY safety is a 100 USDC payout cap per bet and
+/// say so: the ONLY safety is a 1000 USDC payout cap per bet and
 /// per slip, no matter the stake and the odds, like Sporty. There
 /// is no per market net liability cap and no per market total
 /// stakes cap any more: a 20 USDC bet at 50.00x pays 1000 USDC gross,
@@ -211,14 +211,14 @@ pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 /// same pile on across four durations would owe 357.84 USDC
 /// and lose 117.84 USDC per asset: the cap binds well before
 /// that pile on completes. The live SOL book already owes 84
-/// USDC on Yes, so a 100 USDC cap would block normal betting
+/// USDC on Yes, so a 1000 USDC cap would block normal betting
 /// at once, and a 200 USDC cap would let the worst case reach
 /// 600 USDC, 44 percent of the pool. 150 sits between them.
 /// When the cap binds, the bet is refused, the market stays
 /// open for bets on the other side. The cap is a fixed USDC
 /// number, not a fraction of the pool balance, so the program
 /// and the frontend agree on it exactly with no pool read race.
-/// The per bet 100 USDC payout cap still applies on top.
+/// The per bet 1000 USDC payout cap still applies on top.
 pub const AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000; // 150 USDC
 
 /// The four duration series for one asset, as (base market id,
@@ -304,7 +304,7 @@ pub const HOUSE_SEED: &[u8] = b"house";
 
 /// Multi bet (accumulator) limits, decided 4 Dec 2026.
 /// One slip, one stake, combined odds multiply, max payout
-/// 100 USDC per slip. The 100 USDC cap is per slip, it is not
+/// 1000 USDC per slip. The 1000 USDC cap is per slip, it is not
 /// the pool target: the payout pool has no target, keep claiming
 /// devnet USDC from the Circle faucet and sending it to the
 /// pool until Superfly says stop.
@@ -429,7 +429,7 @@ impl Market {
     }
 
     /// Gross payout owed if Yes wins, reserved[9..17].
-    /// This is the capped payout owed, at most 100 USDC per bet, so
+    /// This is the capped payout owed, at most 1000 USDC per bet, so
     /// the sum on a side is what the pool must cover if that side wins.
     pub fn yes_liability(&self) -> u64 {
         u64::from_le_bytes(self.reserved[9..17].try_into().unwrap())

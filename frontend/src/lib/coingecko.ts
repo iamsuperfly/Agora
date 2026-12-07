@@ -189,3 +189,85 @@ export async function fetchPostedPriceAge(
   const price = await fetchPostedPrice(asset, connection);
   return price ? price.ageSeconds : null;
 }
+
+// Tier 1 list, from CoinGecko through /api/coingecko on the same
+// site, so the key stays server side. The browser falls back to
+// the keyless public CoinGecko API on localhost. A row is only
+// ever shown with the price CoinGecko actually returned for it,
+// never a made up price. The list is the top 20 after filtering,
+// it locks at market creation, it does not move during the day.
+export interface TierRow {
+  id: string;
+  symbol: string;
+  name: string;
+  priceUsd: number | null;
+  change24h: number | null;
+  marketCapUsd: number | null;
+}
+
+// Stablecoins, wrapped and staked versions, and gold backed
+// tokens, filtered out of the top 20 crypto list client side.
+// CoinGecko has no exclude parameter, so this list is the filter.
+const TIER1_EXCLUDE_IDS = new Set([
+  'tether', 'usd-coin', 'dai', 'binance-usd', 'true-usd',
+  'first-digital-usd', 'paypal-usd', 'usdd', 'frax', 'ethena-usde',
+  'wrapped-bitcoin', 'staked-ether', 'wrapped-steth',
+  'lido-staked-ether', 'wrapped-eeth', 'pax-gold', 'tether-gold',
+  'coinbase-wrapped-btc', 'rocket-pool-eth', 'mantle-staked-ether',
+]);
+const TIER1_EXCLUDE_SYMBOLS = new Set([
+  'USDT', 'USDC', 'DAI', 'BUSD', 'TUSD', 'FDUSD', 'PYUSD', 'USDD',
+  'FRAX', 'USDE', 'WBTC', 'STETH', 'WSTETH', 'WEETH', 'RETH',
+  'PAXG', 'XAUT', 'CBETH',
+]);
+
+async function fetchTierJson(path: string): Promise<unknown> {
+  const viaProxy = await fetchJson(`/api/coingecko${path}`);
+  if (viaProxy !== null) return viaProxy;
+  return fetchJson(`https://api.coingecko.com/api/v3${path}`);
+}
+
+export async function fetchTopCrypto(): Promise<TierRow[]> {
+  const data = await fetchTierJson(
+    '/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=30&page=1&price_change_percentage=24h',
+  );
+  if (!Array.isArray(data)) return [];
+  const rows: TierRow[] = [];
+  for (const item of data as Array<Record<string, unknown>>) {
+    const id = typeof item.id === 'string' ? item.id : '';
+    const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';
+    if (!id || !symbol) continue;
+    if (TIER1_EXCLUDE_IDS.has(id) || TIER1_EXCLUDE_SYMBOLS.has(symbol)) continue;
+    rows.push({
+      id,
+      symbol,
+      name: typeof item.name === 'string' ? item.name : symbol,
+      priceUsd: typeof item.current_price === 'number' ? item.current_price : null,
+      change24h: typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h : null,
+      marketCapUsd: typeof item.market_cap === 'number' ? item.market_cap : null,
+    });
+    if (rows.length >= 20) break;
+  }
+  return rows;
+}
+
+export async function fetchTopStocks(): Promise<TierRow[]> {
+  const data = await fetchTierJson('/rwas/markets?asset_type=stock&per_page=20');
+  if (!Array.isArray(data)) return [];
+  return (data as Array<Record<string, unknown>>).slice(0, 20).map((item) => {
+    const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase()
+      : typeof item.ticker === 'string' ? String(item.ticker).toUpperCase() : '';
+    const price = typeof item.current_price === 'number' ? item.current_price
+      : typeof item.price === 'number' ? item.price : null;
+    const change = typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h
+      : typeof item.price_change_24h === 'number' ? item.price_change_24h : null;
+    return {
+      id: typeof item.id === 'string' ? item.id : symbol,
+      symbol,
+      name: typeof item.name === 'string' ? item.name : symbol,
+      priceUsd: price,
+      change24h: change,
+      marketCapUsd: typeof item.market_cap === 'number' ? item.market_cap : null,
+    };
+  }).filter((r) => r.symbol !== '');
+}

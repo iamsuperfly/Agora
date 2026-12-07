@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Agora logo">
+  <rect width="512" height="512" fill="#050505"/>
+  <path fill="#ffd400" d="M80 448 V190 L256 64 L432 190 V448 H352 V220 L256 150 L160 220 V448 Z"/>
+  <path fill="#ffd400" d="M236 448 V230 L256 210 L276 230 V448 Z"/>
+</svg>

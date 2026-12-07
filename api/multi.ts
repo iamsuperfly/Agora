@@ -489,12 +489,12 @@ function assetForMarketId(marketId: number): string {
 }
 
 // Payout for a multi bet, from the leg odds on chain: stake x
-// combined odds of the legs that won, capped at 100 USDC. A void
+// combined odds of the legs that won, capped at 1000 USDC. A void
 // leg is removed from the maths. All legs void means a refund.
 function multiPayoutUsdc(stakeUsdc: number, wonOddsMilli: number[]): number {
   if (wonOddsMilli.length === 0) return stakeUsdc;
   const combined = wonOddsMilli.reduce((acc, o) => acc * (o / 1000), 1);
-  return Math.min(stakeUsdc * combined, 100);
+  return Math.min(stakeUsdc * combined, 1000);
 }
 
 async function listMultis(wallet: string): Promise<any[]> {

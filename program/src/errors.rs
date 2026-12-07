@@ -55,7 +55,7 @@ pub enum PredictionMarketError {
     InvalidMint = 20,
     /// Retained for compatibility with older clients, the program
     /// no longer returns it. The 20 USDC per market net liability
-    /// cap was removed 4 Dec 2026: the only safety is the 100 USDC
+    /// cap was removed 4 Dec 2026: the only safety is the 1000 USDC
     /// payout cap per bet and per slip.
     HouseLiabilityExceeded = 21,
     /// The payout pool cannot cover a payout.

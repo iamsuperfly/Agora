@@ -205,7 +205,7 @@ pub fn house_odds_milli(
 /// ```
 ///
 /// Why liability, not stakes: a 5 USDC bet at 50x owes the house
-/// 100 USDC capped if it wins, a 5 USDC bet at 1.01x owes 5.05.
+/// 1000 USDC capped if it wins, a 5 USDC bet at 1.01x owes 5.05.
 /// Stakes count them equal, liability counts the real risk, so
 /// the side the house owes most on shortens. Why the scale: a
 /// 1 USDC liability must not swing the odds, so the shift grows
@@ -295,7 +295,7 @@ pub fn house_odds_milli_with_sigma(
 }
 
 /// House claim payout: resolved, winner gets stake x locked odds from
-/// the pool, capped at 100 USDC, the only safety, no matter the stake
+/// the pool, capped at 1000 USDC, the only safety, no matter the stake
 /// and the odds. 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250
 /// so it pays 100 capped, 10 USDC at 20x would pay 200 so it pays
 /// 100 capped. Loser gets 0. Cancelled: full stake refund from the
@@ -346,7 +346,7 @@ pub fn house_claim_payout(
 /// 5 Dec 2026 with no leg won, and a stress test multi paid
 /// 1.593953 USDC on 1 USDC with no leg won. Under v3 both pay
 /// at most 0.95 USDC. The cap also sits under the full locked
-/// payout and the 100 USDC payout cap.
+/// payout and the 1000 USDC payout cap.
 pub fn cashout_payout(
     stake: u64,
     locked_odds_milli: u32,
@@ -401,7 +401,7 @@ pub fn combined_odds_raw_milli(leg_odds_milli: &[u32]) -> u128 {
 }
 
 /// Payout for a multi bet: stake x combined odds, capped at
-/// 100 USDC per slip. The cap is per slip, it is not the pool
+/// 1000 USDC per slip. The cap is per slip, it is not the pool
 /// target. Effective odds are the final payout divided by stake.
 pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
     if leg_odds_milli.is_empty() || stake == 0 {
@@ -422,7 +422,7 @@ pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
 /// 3 market cancelled, leg void. All legs must win. One loss
 /// ends the slip. A void leg is removed from the maths and the
 /// payout is worked out on the legs that are left, still under
-/// the 100 USDC cap. All legs void means a full stake refund.
+/// the 1000 USDC cap. All legs void means a full stake refund.
 pub enum MultiClaimOutcome {
     NotReady,
     Lost,
@@ -468,7 +468,7 @@ pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome 
 /// 0.95 x stake, and with won legs it pays at most 0.95 x stake
 /// x the won legs, the open legs cannot lift it past that until
 /// they win too. The cap sits under the capped payout and the
-/// 100 USDC payout cap.
+/// 1000 USDC payout cap.
 pub fn multi_cashout_payout(
     stake: u64,
     locked_combined_milli: u128,

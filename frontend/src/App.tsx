@@ -44,8 +44,8 @@ import {
   roundThresholdUsd,
   seriesForAsset,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, type LivePrice } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaUsdForMarket } from './lib/houseOdds';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -287,6 +287,15 @@ export default function App() {
   // Multi slips can still mix all three assets, a leg keeps its
   // own asset, the picker only chooses what the main market shows.
   const [asset, setAsset] = useState<'SOL' | 'ETH' | 'BTC'>('SOL');
+  // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
+  // across the top, a market list in the centre, and a sticky
+  // bet slip on the right with Bet Slip, Cash Out and My Bets tabs.
+  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks'>('crypto');
+  const [slipTab, setSlipTab] = useState<'slip' | 'cashout' | 'mybets'>('slip');
+  const [tierCrypto, setTierCrypto] = useState<TierRow[]>([]);
+  const [tierStocks, setTierStocks] = useState<TierRow[]>([]);
+  const [tierLoading, setTierLoading] = useState(false);
+  const [tierError, setTierError] = useState('');
   const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
   const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
   const [liveBtcPrice, setLiveBtcPrice] = useState<LivePrice | null>(null);
@@ -630,6 +639,48 @@ export default function App() {
       clearInterval(t);
     };
   }, [connection]);
+  // Tier 1 list, 8 Dec 2026: top 20 crypto and top 20 stocks
+  // from CoinGecko, through /api/coingecko, so the key stays
+  // server side. Only SOL, ETH and BTC are on chain so far, the
+  // rest of the list shows its CoinGecko price with a plain
+  // "coming soon on chain" state, never a faked market.
+  useEffect(() => {
+    let stop = false;
+    const load = async () => {
+      setTierLoading(true);
+      try {
+        if (assetClass === 'crypto') {
+          if (tierCrypto.length === 0) {
+            const rows = await fetchTopCrypto();
+            if (!stop) {
+              setTierCrypto(rows);
+              if (rows.length === 0) setTierError('Top crypto list is unavailable right now, retrying.');
+              else setTierError('');
+            }
+          }
+        } else {
+          if (tierStocks.length === 0) {
+            const rows = await fetchTopStocks();
+            if (!stop) {
+              setTierStocks(rows);
+              if (rows.length === 0) setTierError('Top stocks list is unavailable right now, retrying.');
+              else setTierError('');
+            }
+          }
+        }
+      } catch {
+        if (!stop) setTierError('Top list is unavailable right now, retrying.');
+      } finally {
+        if (!stop) setTierLoading(false);
+      }
+    };
+    void load();
+    const timer = setInterval(load, 60_000);
+    return () => {
+      stop = true;
+      clearInterval(timer);
+    };
+  }, [assetClass]);
 
   // Cash out v3, 5 Dec 2026: poll the keeper posted price age
   // for the assets that have an open cash out, every 10 seconds,
@@ -2731,7 +2782,7 @@ export default function App() {
     return (
       <div className="page">
         <header className="topbar">
-          <div className="logo">AGORA<small>SOLANA PREDICTION MARKET</small></div>
+          <a className="brand" href="/"><img src={AGORA_LOGO_URL} alt="Agora logo" width="32" height="32" /><span><strong>AGORA</strong><small>Solana prediction market</small></span></a>
           <div className="walletbtn"><WalletMultiButton /></div>
         </header>
         {busy && <p className="notice" role="status">Working: {busy}</p>}
@@ -2742,26 +2793,61 @@ export default function App() {
     );
   }
 
+  // Tier 1 rows for the market list, and preview odds for the
+  // three assets that are on chain. The preview uses an empty
+  // book, so it is the odds before any money on this market,
+  // and the bet card below shows the live odds with the real
+  // book. Stocks and the rest of the top 20 have no odds yet,
+  // they show "coming soon on chain", never a faked market.
+  const tierRows = assetClass === 'crypto' ? tierCrypto : tierStocks;
+  const liveByAsset: Record<string, LivePrice | null> = { SOL: liveSolPrice, ETH: liveEthPrice, BTC: liveBtcPrice };
+  const rowOdds = (symbol: string): { yes: number; no: number } | null => {
+    const lp = liveByAsset[symbol];
+    if (!lp) return null;
+    if (symbol === asset && house) return { yes: house.yesOdds, no: house.noOdds };
+    const timeLeftRow = seriesClose - nowSecs;
+    if (timeLeftRow <= 0) return null;
+    const o = houseOdds({
+      livePriceUsd: lp.priceUsd,
+      thresholdUsd: roundThresholdUsd(lp.priceUsd, symbol),
+      timeLeftSecs: timeLeftRow,
+      sigmaUsd: sigmaForAsset(symbol),
+    });
+    return { yes: o.yesOdds, no: o.noOdds };
+  };
+  const selectMarketRow = (symbol: 'SOL' | 'ETH' | 'BTC', side: number): void => {
+    setAsset(symbol);
+    setBetSide(side);
+    const el = document.getElementById('bet');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   return (
     <div className="page">
       <header className="topbar">
-        <div className="logo">AGORA<small>SOLANA PREDICTION MARKET</small></div>
-        <div className="walletbtn">{publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}</div>
+        <a className="brand" href="/"><img src={AGORA_LOGO_URL} alt="Agora logo" width="32" height="32" /><span><strong>AGORA</strong><small>Solana prediction market</small></span></a>
+        <div className="walletbtn">
+          {publicKey && walletUsdcKnown && walletUsdc !== null && (
+            <span className="balance">Balance <b>{walletUsdc.toFixed(2)} USDC</b></span>
+          )}
+          {publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}
+        </div>
       </header>
+
+      <nav className="assetbar" aria-label="Asset class and market time">
+        <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => setAssetClass('crypto')}>Crypto</button>
+        <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => setAssetClass('stocks')}>Stocks</button>
+        <span className="spacer" />
+        {assetSeries.map((s, i) => (
+          <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>
+        ))}
+        <span className="live-line">
+          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</> : (priceError || 'Loading live price')}
+        </span>
+      </nav>
 
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
-
-      <div className="evidence">
-        <span className="dot" />LIVE{' '}
-        {livePrice ? (
-          <>{asset} <b>${livePrice.priceUsd.toFixed(2)}</b>{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</>
-        ) : (
-          <>{priceError || 'loading live price'}</>
-        )}
-      </div>
-
-      <h1 className="hero">{displayQuestion}</h1>
 
       {sharedBetMissing && (
         <section className="card" id="shared">
@@ -2834,7 +2920,7 @@ export default function App() {
           value={pasteInput}
           onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
           onKeyDown={(e) => { if (e.key === 'Enter') loadPastedCode(); }}
-          placeholder="VKXBRS or agora.vercel.app/bet/VKXBRS"
+          placeholder="VKXBRS or agora-alpha-nine.vercel.app/bet/VKXBRS"
           aria-label="Paste a shared bet code or link"
         />
         <button className="btn" type="button" onClick={loadPastedCode}>
@@ -2845,63 +2931,43 @@ export default function App() {
         )}
       </section>
 
-      <section className="pricecard">
-        <div className="lbl">LIVE {asset} PRICE</div>
-        {livePrice ? (
-          <div className="price" key={livePrice.priceUsd.toFixed(2)}>${livePrice.priceUsd.toFixed(2)}{pctText ? <span className={pctClass}> {pctText}</span> : null}</div>
-        ) : (
-          <div className="price price-loading">Loading price</div>
+
+      <main className="layout">
+        <div className="markets">
+      <section className="market-list" aria-label="Markets">
+        <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
+        <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
+        {tierLoading && tierRows.length === 0 && (
+          <p className="market-note">Loading top list from CoinGecko...</p>
         )}
-        <p className="meta">{livePrice ? `Source: ${livePrice.source}, updated ${livePrice.ageSeconds}s ago` : (priceError || 'Loading live price, retrying every 10 seconds.')}</p>
-        <p style={{ fontFamily: 'Georgia, serif', margin: '10px 0 0' }}>{displayQuestion}{threshold !== null ? ` Opening price ${formatThresholdUsd(asset, threshold)}.` : ''} <button className="info-btn" type="button" aria-label="What strictly above means" aria-expanded={infoOpen('strictlyAbove')} onClick={() => toggleInfo('strictlyAbove')}>i</button></p>
-        {infoOpen('strictlyAbove') && (
-          <div className="info-panel">
-            <p>Strictly above means Yes wins.</p>
-          </div>
+        {tierError && tierRows.length === 0 && (
+          <p className="market-note">{tierError}</p>
         )}
+        {tierRows.map((row) => {
+          const onChain = row.symbol === 'SOL' || row.symbol === 'ETH' || row.symbol === 'BTC';
+          const odds = onChain ? rowOdds(row.symbol) : null;
+          const change = row.change24h;
+          return (
+            <div key={row.id} className={`market-row${row.symbol === asset ? ' selected' : ''}`}>
+              <div className="market-name">
+                <strong>{row.symbol}</strong>
+                <span>{row.name}</span>
+              </div>
+              <div className="market-price">{row.priceUsd !== null ? `$${row.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Price unavailable'}</div>
+              <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
+              {onChain && odds ? (
+                <>
+                  <button type="button" className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_YES)}>Yes {formatOdds(odds.yes)}</button>
+                  <button type="button" className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_NO)}>No {formatOdds(odds.no)}</button>
+                </>
+              ) : (
+                <span className="coming-soon">Coming soon on chain</span>
+              )}
+            </div>
+          );
+        })}
+        <p className="market-note">Data by CoinGecko API. {assetClass === 'crypto' ? 'SOL, ETH and BTC are live on chain now. The rest of the top 20 shows its CoinGecko price and is coming soon on chain.' : 'Stocks are not on chain yet. Prices are from CoinGecko, markets are coming soon.'}</p>
       </section>
-
-      <div className="desktop-grid">
-      <div className="col-main">
-      <section className="card" id="pick">
-        <h2>Pick a market</h2>
-        <div className="sidegrid three">
-          {(['SOL', 'ETH', 'BTC'] as const).map((a) => (
-            <button
-              key={a}
-              type="button"
-              className={`side ${a === asset ? 'yes' : 'off'}`}
-              onClick={() => setAsset(a)}
-            >
-              {a}
-            </button>
-          ))}
-        </div>
-        <h2 style={{ marginTop: 16 }}>Pick a time</h2>
-        <div className="sidegrid">
-          {assetSeries.map((s, i) => (
-            <button
-              key={s.label}
-              type="button"
-              className={`side ${i === duration ? 'yes' : 'off'}`}
-              onClick={() => setDuration(i)}
-            >
-              {s.label}
-            </button>
-          ))}
-        </div>
-        <p>Next {series.label} market closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
-      </section>
-
-      <div className="counters">
-        <div className="counter"><div className="big">{threshold !== null ? formatThresholdUsd(asset, threshold) : '...'}</div><div className="lbl">Opening price</div></div>
-        <div className="counter"><div className="big">{house ? formatOdds(house.yesOdds) : '...'}</div><div className="lbl">Yes odds · {house ? formatImpliedPct(house.yesProb) : '...'}</div></div>
-        <div className="counter"><div className="big">{house ? formatOdds(house.noOdds) : '...'}</div><div className="lbl">No odds · {house ? formatImpliedPct(house.noProb) : '...'}</div></div>
-        <div className="counter"><div className="big">{formatTimeLeft(timeLeft)}</div><div className="lbl">Time left</div></div>
-      </div>
-
-      </div>
-      <div className="col-side">
       <section className="card" id="market">
         <h2>Market, {series.label}</h2>
         {!market && (
@@ -2912,7 +2978,7 @@ export default function App() {
             {infoOpen('odds') && (
               <div className="info-panel">
                 <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
-                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
             )}
@@ -2931,7 +2997,7 @@ export default function App() {
             {infoOpen('odds') && (
               <div className="info-panel">
                 <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
-                <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+                <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
             )}
@@ -2955,7 +3021,7 @@ export default function App() {
               )}
               <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
               {house && selectedOdds !== null && (
-                <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 100 USDC.</p>
+                <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 1000 USDC.</p>
               )}
             </div>
           )}
@@ -3031,6 +3097,47 @@ export default function App() {
         </section>
       )}
 
+
+
+      <section className="card" id="settled">
+        <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={infoOpen('lastTen')} onClick={() => toggleInfo('lastTen')}>i</button></h2>
+        {infoOpen('lastTen') && (
+          <div className="info-panel">
+            <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+          </div>
+        )}
+        {settledError && <p>{settledError}</p>}
+        {settledMarkets.length === 0 ? (
+          <p>No settled markets found yet, check back after the next close.</p>
+        ) : (
+          <div>
+            {settledMarkets.map((m) => {
+              const o = settledOdds[m.marketId];
+              return (
+                <p key={m.address}>
+                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {o && (o.yes !== null || o.no !== null)
+                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
+                    : ' · no bets recorded, no odds offered'}
+                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
+                </p>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+
+        </div>
+        <aside className="slip-col">
+          <div className="tabs" role="tablist" aria-label="Bet slip tabs">
+            <button type="button" role="tab" aria-selected={slipTab === 'slip'} className={`tab${slipTab === 'slip' ? ' active' : ''}`} onClick={() => setSlipTab('slip')}>Bet Slip</button>
+            <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => setSlipTab('cashout')}>Cash Out</button>
+            <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => setSlipTab('mybets')}>My Bets</button>
+          </div>
+          <div className="slip-panel">
+            {slipTab === 'slip' && (
+              <>
       <section className="card" id="slip">
         <h2>Bet slip, multi bet <button className="info-btn" type="button" aria-label="How the multi bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
         {confirmedMulti && (
@@ -3060,7 +3167,7 @@ export default function App() {
           <p>A pick closed while you were building this slip, so it was removed.</p>
         )}
         {slipFull && (
-          <p className="notice">You can only add 6 picks to one slip. Place this slip first, or remove a pick to add another.</p>
+          <p className="notice">You can only add 12 picks to one slip. Place this slip first, or remove a pick to add another.</p>
         )}
         {displaySlipLegs.map((l) => (
           <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
@@ -3149,6 +3256,10 @@ export default function App() {
         )}
       </section>
 
+              </>
+            )}
+            {slipTab === 'cashout' && (
+              <>
       {cashOutPaused && (
         <section className="card" id="cashout">
           <h2>Cash out</h2>
@@ -3195,59 +3306,34 @@ export default function App() {
             <div className="info-panel">
               <p>When the market closes, Agora settles it, then winners can claim their winnings.</p>
               <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
-              <p>Payout: a win pays at most 100 USDC per bet or slip.</p>
+              <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
             </div>
           )}
           {canClaim && (
             <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
           )}
         </section>
-      )}
-
-      </div>
-      </div>
-
-      <section className="card" id="settled">
-        <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={infoOpen('lastTen')} onClick={() => toggleInfo('lastTen')}>i</button></h2>
-        {infoOpen('lastTen') && (
-          <div className="info-panel">
-            <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+      )}              </>
+            )}
+            {slipTab === 'mybets' && (
+              <>
+                {publicKey ? profileGroup : (<p>Connect a wallet to see your bets.</p>)}
+              </>
+            )}
           </div>
-        )}
-        {settledError && <p>{settledError}</p>}
-        {settledMarkets.length === 0 ? (
-          <p>No settled markets found yet, check back after the next close.</p>
-        ) : (
-          <div>
-            {settledMarkets.map((m) => {
-              const o = settledOdds[m.marketId];
-              return (
-                <p key={m.address}>
-                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
-                  {o && (o.yes !== null || o.no !== null)
-                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
-                    : ' · no bets recorded, no odds offered'}
-                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
-                </p>
-              );
-            })}
-          </div>
-        )}
-      </section>
+        </aside>
+      </main>
 
       <footer>
         <div className="footer-inner">
-          <div className="footer-top">
-            <div className="footer-signature">
-              <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
-              <a className="footer-brand" href="#pick">AGORA</a>
-              <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
-            </div>
-            <nav aria-label="Footer navigation"><a href="#pick">Pick a time</a><a href="#market">Market</a><a href="#bet">Bet</a></nav>
+          <div className="footer-signature">
+            <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
+            <a className="footer-brand" href="/">AGORA</a>
+            <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
           </div>
+          <nav aria-label="Footer navigation"><a href="#bet">Bet</a><a href="#slip">Bet Slip</a><a href="/profile">Profile</a></nav>
         </div>
-        <div className="footer-giant" aria-hidden="true">AGORA</div>
-        <p className="footer-powered">Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
+        <p className="footer-powered">Data by CoinGecko API. Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
       </footer>
     </div>
   );

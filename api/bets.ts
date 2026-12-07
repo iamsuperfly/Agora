@@ -357,7 +357,7 @@ function num(v: unknown): number {
 }
 
 // Payout for one bet, from the locked odds on the row.
-// House only: stake times locked odds, capped at 100 USDC.
+// House only: stake times locked odds, capped at 1000 USDC.
 // A row with no locked odds is an old parimutuel row, which
 // keeps its saved payout, it is never recomputed from pot
 // maths, which no longer exists. A loser gets 0 even if nobody
@@ -368,9 +368,9 @@ function payoutForBet(bet: any, market: any): { status: string; payoutUsdc: numb
   const won = bet.side === market.winningSide;
   if (!won) return { status: 'lost', payoutUsdc: 0 };
   if (bet.locked_odds_milli) {
-    // House payout is capped at 100 USDC, the only safety,
+    // House payout is capped at 1000 USDC, the only safety,
     // no matter the stake and the odds, like the program.
-    return { status: 'won', payoutUsdc: Math.min((stake * bet.locked_odds_milli) / 1000, 100) };
+    return { status: 'won', payoutUsdc: Math.min((stake * bet.locked_odds_milli) / 1000, 1000) };
   }
   return { status: 'won', payoutUsdc: num(bet.payout_usdc) };
 }
