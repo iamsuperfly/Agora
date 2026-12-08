@@ -711,21 +711,9 @@ async function fetchLivePricesForSeries(allSeries) {
   return prices;
 }
 
-async function fetchClosePrice(coingeckoId, closeTs) {
-  // Wide range: from 30 minutes before close, not 2 minutes.
-  // A 12 minute span (close minus 2m to close plus 10m) returns
-  // no points at all for some coins right after close (SOL
-  // returned 0 points for 20:28 to 20:40 on 8 Dec 2026), while
-  // the same close queried over 20:00 to 20:40 returns the
-  // 20:30 point. The first point at or after close is still the
-  // price taken, so widening the start changes nothing about
-  // which price settles the market, it only makes the query
-  // return the 5 minute points at all.
-  const from = closeTs - 1800;
-  const to = closeTs + 600;
-  const data = await coingeckoFetch(
-    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${from}&to=${to}`,
-  );
+// Pick the first point at or after close out of one chart
+// response, or null when it has none in [close, close+300].
+function firstClosePoint(data, closeTs) {
   const prices = Array.isArray(data?.prices) ? data.prices : [];
   for (const point of prices) {
     const tsMs = Number(point?.[0]);
@@ -737,6 +725,37 @@ async function fetchClosePrice(coingeckoId, closeTs) {
   return null;
 }
 
+async function fetchClosePrice(coingeckoId, closeTs) {
+  // Two ranges, narrow first, then wide. The wide range alone
+  // used to be the fix: a 12 minute span (close minus 2m to
+  // close plus 10m) returns no points at all for some coins
+  // right after close (SOL returned 0 points for 20:28 to
+  // 20:40 on 8 Dec 2026), while the same close queried over
+  // 20:00 to 20:40 returns the 20:30 point. But at the 21:30
+  // UTC close on 8 Dec 2026 the wide range failed the other
+  // way: queried at 21:32 it returned points only up to 21:25,
+  // while the same close queried from 21:25 or from 21:30
+  // returned the 21:30 point, so all five shards skipped all
+  // 40 markets as "close price not ready" even though the
+  // price existed. CoinGecko's range answer depends on the
+  // range start, so one range is never trusted alone: the
+  // narrow range (from close) is tried first, the wide range
+  // (from 30 minutes before close) second. The first point at
+  // or after close is still the price taken either way, so
+  // trying both changes nothing about which price settles the
+  // market, it only makes the query return the point at all.
+  const to = closeTs + 600;
+  const narrow = await coingeckoFetch(
+    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${closeTs}&to=${to}`,
+  );
+  const narrowPoint = firstClosePoint(narrow, closeTs);
+  if (narrowPoint) return narrowPoint;
+  const wide = await coingeckoFetch(
+    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${closeTs - 1800}&to=${to}`,
+  );
+  return firstClosePoint(wide, closeTs);
+}
+
 // Close price for a tokenized stock. /coins/{id}/market_chart
 // does not exist for RWA ids, so the close price is the live
 // RWA price read at or just after close, with price_ts set to
@@ -744,10 +763,16 @@ async function fetchClosePrice(coingeckoId, closeTs) {
 // at close and no more than 300 seconds after it, so a read in
 // the first seconds after close settles the market, same as
 // the chart route does for crypto.
-async function fetchClosePriceStock(symbol, closeTs) {
+async function fetchClosePriceStock(symbol, closeTs, shared) {
   const now = Math.floor(Date.now() / 1000);
   if (now < closeTs || now > closeTs + 300) return null;
-  const prices = await fetchLivePricesStocks();
+  let prices = null;
+  if (shared && shared.rwa && Date.now() - shared.rwa.atMs < 30000) {
+    prices = shared.rwa.map;
+  } else {
+    prices = await fetchLivePricesStocks();
+    if (shared) shared.rwa = { atMs: Date.now(), map: prices };
+  }
   const priceUsd = prices.get(symbol);
   if (priceUsd === undefined) return null;
   return { priceUsd, priceTs: now };
@@ -801,11 +826,22 @@ async function ensureConfig(connection, keeper, dryRun) {
 // close together, so one chart fetch serves three markets.
 // Only a found price is cached; a miss is fetched again on
 // the next poll, while CoinGecko indexes the close.
-async function fetchClosePriceCached(cache, series, closeTs) {
+// Shared RWA price cache for one pass: all stock assets read
+// the same /rwas/markets list, so one fetch per poll round
+// serves every stock asset instead of one fetch per asset per
+// poll. Without it, 10 stock assets polling 10 times each fire
+// 100 identical fetches at the public CoinGecko API, which
+// rate limits, and the close price reads as missing even though
+// it exists. That is what missed 18 of 20 stock markets at the
+// 21:30 UTC close on 8 Dec 2026: only STRC and NVDA settled,
+// the other 18 polled a missing price 10 times each. The cache
+// lives 30 seconds, so a poll round reuses the last fetch and
+// the next round refetches.
+async function fetchClosePriceCached(cache, series, closeTs, shared) {
   const key = `${series.asset}:${closeTs}`;
   if (cache.has(key)) return cache.get(key);
   const close = series.assetClass === 'stocks'
-    ? await fetchClosePriceStock(series.asset, closeTs)
+    ? await fetchClosePriceStock(series.asset, closeTs, shared)
     : await fetchClosePrice(series.coingeckoId, closeTs);
   if (close) cache.set(key, close);
   return close;
@@ -817,7 +853,7 @@ async function fetchClosePriceCached(cache, series, closeTs) {
 // price account and write different market accounts, so they
 // do not conflict. A resolve is only counted as settled after
 // an on-chain re-read shows status 1.
-async function settleAsset(connection, keeper, group, dryRun, closeCache) {
+async function settleAsset(connection, keeper, group, dryRun, closeCache, shared) {
   const { asset, closeTs, list } = group;
   const series = list[0].series;
   const settled = [];
@@ -825,7 +861,7 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache) {
   const skipped = [];
   let close = null;
   for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
-    close = await fetchClosePriceCached(closeCache, series, closeTs);
+    close = await fetchClosePriceCached(closeCache, series, closeTs, shared);
     if (close) break;
     await sleep(SETTLE_WAIT_MS);
   }
@@ -964,6 +1000,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
     return 0;
   });
   const closeCache = new Map();
+  const shared = { rwa: null };
   const shardNames = ['house', 'tier crypto', 'stocks'];
   const orderedInShard = shardFilter
     ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
@@ -973,7 +1010,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
     if (shardGroups.length === 0) continue;
     const shardName = shardFilter || shardNames[shard];
     log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length, markets: shardGroups.reduce((n, g) => n + g.list.length, 0) });
-    const shardResults = await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache));
+    const shardResults = await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache, shared));
     for (const r of shardResults) {
       result.settled.push(...r.settled);
       result.failed.push(...r.failed);

@@ -706,20 +706,42 @@ async function fetchClosePrice(
   coingeckoId: string,
   closeTs: number,
 ): Promise<{ priceUsd: number; priceTs: number } | null> {
-  const from = closeTs - 1800;
+  // Two ranges, narrow first, then wide. The wide range alone
+  // used to be the fix: a 12 minute span (close minus 2m to
+  // close plus 10m) returns no points at all for some coins
+  // right after close (SOL returned 0 points for 20:28 to
+  // 20:40 on 8 Dec 2026), while the same close queried over
+  // 20:00 to 20:40 returns the 20:30 point. But at the 21:30
+  // UTC close on 8 Dec 2026 the wide range failed the other
+  // way: queried at 21:32 it returned points only up to 21:25,
+  // while the same close queried from 21:25 or from 21:30
+  // returned the 21:30 point, so all five shards skipped all
+  // 40 markets as "close price not ready" even though the
+  // price existed. CoinGecko's range answer depends on the
+  // range start, so one range is never trusted alone: the
+  // narrow range (from close) is tried first, the wide range
+  // (from 30 minutes before close) second. The first point at
+  // or after close is still the price taken either way, so
+  // trying both changes nothing about which price settles the
+  // market, it only makes the query return the point at all.
   const to = closeTs + 600;
-  // Wide range: from 30 minutes before close, not 2 minutes.
-  // A 12 minute span (close minus 2m to close plus 10m) returns
-  // no points at all for some coins right after close (SOL
-  // returned 0 points for 20:28 to 20:40 on 8 Dec 2026), while
-  // the same close queried over 20:00 to 20:40 returns the
-  // 20:30 point. The first point at or after close is still the
-  // price taken, so widening the start changes nothing about
-  // which price settles the market, it only makes the query
-  // return the 5 minute points at all.
-  const data = await coingeckoFetch(
-    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${from}&to=${to}`,
+  const narrow = await coingeckoFetch(
+    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${closeTs}&to=${to}`,
   );
+  const narrowPoint = firstClosePoint(narrow, closeTs);
+  if (narrowPoint) return narrowPoint;
+  const wide = await coingeckoFetch(
+    `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${closeTs - 1800}&to=${to}`,
+  );
+  return firstClosePoint(wide, closeTs);
+}
+
+// Pick the first point at or after close out of one chart
+// response, or null when it has none in [close, close+300].
+function firstClosePoint(
+  data: any,
+  closeTs: number,
+): { priceUsd: number; priceTs: number } | null {
   const prices = Array.isArray(data?.prices) ? data.prices : [];
   for (const point of prices) {
     const tsMs = Number(point?.[0]);
@@ -736,13 +758,30 @@ async function fetchClosePrice(
 // RWA price read at or just after close, with price_ts set to
 // the read time. The program accepts a price whose price_ts is
 // at close and no more than 300 seconds after it.
+// Shared RWA price cache for one pass: all stock assets read
+// the same /rwas/markets list, so one fetch per poll round
+// serves every stock asset instead of one fetch per asset per
+// poll. Without it, 10 stock assets polling 10 times each fire
+// 100 identical fetches at the public CoinGecko API, which
+// rate limits, and the close price reads as missing even though
+// it exists. That is what missed 18 of 20 stock markets at the
+// 21:30 UTC close on 8 Dec 2026. The cache lives 30 seconds,
+// so a poll round reuses the last fetch and the next round
+// refetches.
 async function fetchClosePriceStock(
   symbol: string,
   closeTs: number,
+  shared: { rwa: { atMs: number; map: Map<string, number> } | null },
 ): Promise<{ priceUsd: number; priceTs: number } | null> {
   const now = Math.floor(Date.now() / 1000);
   if (now < closeTs || now > closeTs + 300) return null;
-  const prices = await fetchLivePricesStocks();
+  let prices: Map<string, number> | null = null;
+  if (shared.rwa && Date.now() - shared.rwa.atMs < 30000) {
+    prices = shared.rwa.map;
+  } else {
+    prices = await fetchLivePricesStocks();
+    shared.rwa = { atMs: Date.now(), map: prices };
+  }
   const priceUsd = prices.get(symbol);
   if (priceUsd === undefined) return null;
   return { priceUsd, priceTs: now };
@@ -894,12 +933,13 @@ export default async function handler(req: any, res: any): Promise<void> {
     cache: Map<string, { priceUsd: number; priceTs: number }>,
     series: (typeof SERIES)[number],
     closeTs: number,
+    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
   ): Promise<{ priceUsd: number; priceTs: number } | null> {
     const key = `${series.asset}:${closeTs}`;
     const hit = cache.get(key);
     if (hit) return hit;
     const close = series.assetClass === 'stocks'
-      ? await fetchClosePriceStock(series.asset, closeTs)
+      ? await fetchClosePriceStock(series.asset, closeTs, shared)
       : await fetchClosePrice(series.coingeckoId, closeTs);
     if (close) cache.set(key, close);
     return close;
@@ -922,13 +962,14 @@ export default async function handler(req: any, res: any): Promise<void> {
     keeper: Keypair,
     group: SettleGroup,
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
+    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
   ): Promise<void> {
     const { asset, closeTs, list } = group;
     const series = list[0].series;
     let close: { priceUsd: number; priceTs: number } | null = null;
     for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
       if (timeLeft() < 5000) break;
-      close = await fetchClosePriceCached(closeCache, series, closeTs);
+      close = await fetchClosePriceCached(closeCache, series, closeTs, shared);
       if (close) break;
       await sleep(SETTLE_WAIT_MS);
     }
@@ -1047,6 +1088,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       return 0;
     });
     const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
+    const shared: { rwa: { atMs: number; map: Map<string, number> } | null } = { rwa: null };
     const shardNames = ['house', 'tier crypto', 'stocks'];
     const orderedInShard = shardFilter
       ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
@@ -1057,7 +1099,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       if (timeLeft() < 5000) break;
       const shardName = shardFilter || shardNames[shard];
       log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length });
-      await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, closeCache));
+      await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, closeCache, shared));
       log({ action: 'settle shard done', shard: shardName });
     }
   }
