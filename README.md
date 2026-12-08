@@ -77,6 +77,11 @@ The program is NOT officially verified yet. What is proven so far is a dump matc
 - The verification PDA was uploaded on chain 8 Dec 2026 by the Agora deploy wallet (the program upgrade authority, `H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9`), using `solana-verify verify-from-repo --skip-build` with the same commit, library, mount path and base image as the Action, so no local Docker rebuild was needed: the hash match was already proven by the Action run. Upload transaction `4sUwbCHq4rZNxo4xShNB8rLWTe6wvi3Kq9NKjwEh8erbGXn8yYDKgxPHh2xxNzMVaReHrshgEg92k41yynUdk4RN`, verification PDA `AHQyf8d8KF1HW5apnZWMaLPNjY4ctCEguta69UXBV88a`, cost 0.00112225 SOL. The PDA records git URL `https://github.com/iamsuperfly/Agora`, commit `34ae5ffa85a326e3d7035e2c7fd790d039872976`, deployed slot 530712718.
 - The program is still NOT Explorer verified: the OtterSec remote job (1ccabb85-c40e-43de-80ba-61ed3cbf1680) failed after its build finished, with no hash in its log, and the OtterSec status API reports `is_verified: false` with an empty executable hash. Until a remote job reports a match, this README does not claim the Explorer Verified badge.
 
+## Ready to deploy (bundled, NOT live yet)
+
+- Dedicated `InvalidSourceId` error, code 37, 8 Dec 2026: a bad source id in `CreateMarket` now returns `InvalidSourceId` (37) instead of reusing `PostedPriceInvalid` (9). Change is in `program/src/errors.rs` (one-line enum addition) and `program/src/instructions.rs` (one-line handler change). `cargo test` passes, 19 passed, 0 failed.
+- Do NOT redeploy alone for this. Bundle it with the next program redeploy. The live program still returns `PostedPriceInvalid` (9) for a bad source id until that redeploy lands.
+
 ## Setup
 
 1. Copy `.env.example` to `.env` and fill in your own values. Never commit `.env`, never commit a real key.

@@ -817,7 +817,7 @@ fn create_market(
             || !source_id[..end].iter().all(|b| (0x20..=0x7e).contains(b))
             || source_id[end..].iter().any(|b| *b != 0)
         {
-            return Err(PredictionMarketError::PostedPriceInvalid.into());
+            return Err(PredictionMarketError::InvalidSourceId.into());
         }
         source_id
     };

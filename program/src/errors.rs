@@ -109,6 +109,12 @@ pub enum PredictionMarketError {
     /// The config account is missing, not initialised, or not the
     /// PDA derived from the config seed.
     BadConfig = 36,
+    /// CreateMarket, 8 Dec 2026: the caller-supplied source id is
+    /// not a non-empty, printable ASCII id, zero padded, with no
+    /// non-zero byte after the first zero. Ready to deploy, NOT
+    /// live yet: bundle with the next program redeploy, do not
+    /// redeploy alone for this. Previously PostedPriceInvalid (9).
+    InvalidSourceId = 37,
 }
 
 impl From<PredictionMarketError> for ProgramError {
