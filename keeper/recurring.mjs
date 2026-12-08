@@ -36,8 +36,15 @@ import { ed25519 } from '@noble/curves/ed25519';
 //
 // Run: npm run dry (no transactions) or npm start (one pass, then exit).
 // Schedule it every 5 minutes. Each market costs rent for the market
-// account plus the vault token account, about 0.005 SOL per market,
-// paid from the deploy wallet. That is the recurring cost to watch.
+// account plus the vault token account, measured 0.00197 SOL per
+// market on 8 Dec 2026 (market 1212825 plus vault 754475 lamports),
+// not the 0.005 SOL the old comment claimed. At 160 series that is
+// 3160 new markets a day, about 6.2 SOL a day of rent, and the
+// program has no close instruction, so rent is never reclaimed:
+// the keeper wallet needs a devnet faucet top-up about every day
+// and a half at the 9.28 SOL balance, or the program needs a close
+// instruction first. That is an operations cost, not a reason to
+// create fewer markets: the pass itself is what must keep up.
 //
 // Settle-only mode: node keeper/recurring.mjs --settle-only [--dry-run].
 // A dedicated pass that runs in the first seconds after a close.
@@ -109,30 +116,56 @@ function thresholdForAsset(asset, priceUsd) {
   return Math.max(0.01, Math.round(priceUsd * 100) / 100);
 }
 
-// Tier 1d series, 8 Dec 2026: one 1d market per Top 20 member
+// Tier series, 8 Dec 2026: all four durations per Top 20 member
 // that is not already on chain as SOL, ETH or BTC. The list
 // comes from /api/top20 at run time, crypto 0 to 19 then stocks
 // 20 to 39, never a fixed list of names. A symbol that drops out
 // of the top 20 gets no market, a new one gets one, no code
-// change, no redeploy. Base id is 100000000 plus the combined
-// lock index times 1000000, market id is base plus the day
-// epoch, close is the next 00:00 UTC. Sigma at creation is
-// 150 bps for crypto, 60 bps for stocks, both inside the
-// program clamp of 50 to 200.
+// change, no redeploy. The 1d base is 100000000 plus the combined
+// lock index times 1000000, unchanged since 8 Dec, so the 1d
+// markets already live keep the same market id. The short
+// durations live in a fresh region, 200000000 and up, three
+// million blocks per lock index, one million block per duration:
+// slot 0 is 30m, slot 1 is 1h, slot 2 is 4h. A fresh region,
+// not the 100000000 region, because the 1d bases already occupy
+// 100000000 to 139000000 and reusing them would collide with a
+// live 1d market. Same rule as frontend/src/lib/recurring.ts,
+// keep the three in sync. Sigma at creation is 150 bps for
+// crypto, 60 bps for stocks, both inside the program clamp of
+// 50 to 200. The daily list decides WHICH 40 assets are tradable
+// that day, the four durations decide HOW LONG each market runs.
 const TIER_BASE = 100_000_000;
+const TIER_SHORT_BASE = 200_000_000;
 
 function tierSeriesForMember(member, combinedIndex) {
   const isStock = combinedIndex >= 20;
-  return {
-    label: '1d',
-    seconds: 86400,
-    baseId: TIER_BASE + combinedIndex * 1_000_000,
+  const sigmaBps = isStock ? 60 : 150;
+  const assetClass = isStock ? 'stocks' : 'crypto';
+  const short = (label, seconds, slot) => ({
+    label,
+    seconds,
+    baseId: TIER_SHORT_BASE + combinedIndex * 3_000_000 + slot * 1_000_000,
     mode: 1,
     asset: member.symbol,
     coingeckoId: member.id,
-    assetClass: isStock ? 'stocks' : 'crypto',
-    sigmaBps: isStock ? 60 : 150,
-  };
+    assetClass,
+    sigmaBps,
+  });
+  return [
+    short('30m', 1800, 0),
+    short('1h', 3600, 1),
+    short('4h', 14400, 2),
+    {
+      label: '1d',
+      seconds: 86400,
+      baseId: TIER_BASE + combinedIndex * 1_000_000,
+      mode: 1,
+      asset: member.symbol,
+      coingeckoId: member.id,
+      assetClass,
+      sigmaBps,
+    },
+  ];
 }
 
 function buildTierSeries(lockCrypto, lockStocks) {
@@ -141,12 +174,12 @@ function buildTierSeries(lockCrypto, lockStocks) {
   lockCrypto.forEach((m, i) => {
     if (!m?.symbol || seen.has(m.symbol)) return;
     seen.add(m.symbol);
-    out.push(tierSeriesForMember(m, i));
+    out.push(...tierSeriesForMember(m, i));
   });
   lockStocks.forEach((m, i) => {
     if (!m?.symbol || seen.has(m.symbol)) return;
     seen.add(m.symbol);
-    out.push(tierSeriesForMember(m, 20 + i));
+    out.push(...tierSeriesForMember(m, 20 + i));
   });
   return out;
 }
@@ -678,9 +711,9 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries) {
   }
 }
 
-// The full series for this pass: the old 12 plus one 1d series
-// per Top 20 member that is not SOL, ETH or BTC. The lock is
-// read from /api/top20, with a direct CoinGecko build as
+// The full series for this pass: the old 12 plus four series
+// per Top 20 member that is not SOL, ETH or BTC, 30m, 1h, 4h
+// and 1d, 160 series in all. The lock is read from /api/top20, with a direct CoinGecko build as
 // fallback. When both fail, the pass still runs the old 12, so
 // SOL, ETH and BTC markets never stop on a lock outage.
 async function loadAllSeries() {
@@ -697,6 +730,52 @@ async function loadAllSeries() {
   const tier = buildTierSeries(lock.crypto, lock.stocks);
   log({ action: 'top20 lock loaded', source: lockSource, crypto: lock.crypto.length, stocks: lock.stocks.length, tierSeries: tier.length });
   return { allSeries: [...SERIES, ...tier], lockSource, tierCount: tier.length };
+}
+
+// Settle catch-up, 8 Dec 2026: the full pass above only settles
+// the previous epoch of each series, inside a 600 second window.
+// At 160 series about 11 markets close per 5 minute pass, and a
+// slow pass can miss one. A missed crypto market is NOT lost:
+// the program accepts any CoinGecko price whose price_ts is in
+// [close, close+300], and the chart range still has it hours
+// later, so this walk settles open crypto markets a few epochs
+// back. Stocks cannot be caught up this way: their close price
+// is the live RWA price read within 300 seconds of close, after
+// that no valid price exists, so stocks keep the strict window
+// and must settle on the pass right after close. Capped at 10
+// settles per pass so the catch-up never starves the next
+// pass's creates.
+const CATCH_UP_EXTRA_EPOCHS = { 1800: 6, 3600: 4, 14400: 2, 86400: 1 };
+const CATCH_UP_MAX_SETTLES = 10;
+
+async function settleCatchUp(connection, keeper, dryRun, allSeries) {
+  let settled = 0;
+  const now = Math.floor(Date.now() / 1000);
+  for (const series of allSeries) {
+    if (settled >= CATCH_UP_MAX_SETTLES) break;
+    if (series.assetClass === 'stocks') continue;
+    const extra = CATCH_UP_EXTRA_EPOCHS[series.seconds] ?? 0;
+    if (extra === 0) continue;
+    const epoch = Math.floor(now / series.seconds);
+    for (let back = 2; back <= 1 + extra; back += 1) {
+      if (settled >= CATCH_UP_MAX_SETTLES) break;
+      const prevId = series.baseId + epoch - back;
+      const [prevMarket] = marketPda(keeper.publicKey, prevId);
+      const prevInfo = await connection.getAccountInfo(prevMarket);
+      if (!prevInfo) continue;
+      const prev = decodeMarket(prevInfo.data);
+      if (prev.status !== 0) continue;
+      if (now < Number(prev.closeTs)) continue;
+      if (dryRun) {
+        log({ series: series.label, id: prevId, action: 'would resolve (catch-up)' });
+        settled += 1;
+        continue;
+      }
+      await settleOne(connection, keeper, series, prevId, Number(prev.closeTs), dryRun);
+      settled += 1;
+    }
+  }
+  if (settled > 0) log({ action: 'catch-up settles', settled });
 }
 
 async function main() {
@@ -805,6 +884,10 @@ async function main() {
     }
     await settleOne(connection, keeper, series, prevId, prevClose, dryRun);
   }
+
+  // Crypto catch-up for markets the per-series settle above
+  // missed. Stocks are not caught up, see settleCatchUp.
+  await settleCatchUp(connection, keeper, dryRun, allSeries);
 }
 
 main().catch((e) => {

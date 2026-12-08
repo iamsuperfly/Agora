@@ -53,27 +53,36 @@ const SERIES: { label: string; seconds: number; baseId: number; asset: string }[
   { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
 ];
 
-// Tier 1d series, 8 Dec 2026: one 1d market per daily Top 20
+// Tier series, 8 Dec 2026: all four durations per daily Top 20
 // member that is not already on chain as SOL, ETH or BTC. The
 // series come from the same source as the live list, the daily
 // Top 20 lock in Supabase table top20_locks, read by
 // /api/top20 and locked per Africa/Lagos day, never a fixed
-// list of names. Base id is 100000000 plus the combined lock
-// index times 1000000, crypto 0 to 19 then stocks 20 to 39,
-// same rule as the keeper in api/keeper.ts buildTierSeries.
-// The scan reads the locks for today and the three previous
-// Lagos days, because a settled market from a previous epoch
-// was created under that day's lock, and an asset that dropped
-// out of today's lock still has a settled market to show. The
-// union of base ids across those four days is what gets
-// scanned, so lock churn never hides a settled result. The
-// asset shown for a Tier market comes from the source id
-// stored on the market account itself, never from the lock,
-// so a base id that meant one symbol yesterday and another
-// today still labels each market right.
+// list of names. The 1d base id is 100000000 plus the combined
+// lock index times 1000000, crypto 0 to 19 then stocks 20 to 39,
+// same rule as the keeper in api/keeper.ts buildTierSeries. The
+// short durations live in a fresh region, 200000000 and up,
+// three million blocks per lock index, one million block per
+// duration: slot 0 is 30m, slot 1 is 1h, slot 2 is 4h. The scan
+// reads the locks for today and the three previous Lagos days,
+// because a settled market from a previous epoch was created
+// under that day's lock, and an asset that dropped out of
+// today's lock still has a settled market to show. The union of
+// base ids across those four days is what gets scanned, so lock
+// churn never hides a settled result. The asset shown for a
+// Tier market comes from the source id stored on the market
+// account itself, never from the lock, so a base id that meant
+// one symbol yesterday and another today still labels each
+// market right.
 const TIER_BASE = 100_000_000;
+const TIER_SHORT_BASE = 200_000_000;
 const TIER_SECONDS = 86400;
 const TIER_SLOTS = 40;
+const TIER_SHORT_DURATIONS: { label: string; seconds: number; slot: number }[] = [
+  { label: '30m', seconds: 1800, slot: 0 },
+  { label: '1h', seconds: 3600, slot: 1 },
+  { label: '4h', seconds: 14400, slot: 2 },
+];
 const OLD_ASSETS = new Set(['SOL', 'ETH', 'BTC']);
 
 // Both keeper creators, new first. Markets created before the
@@ -169,14 +178,14 @@ function lagosDate(offsetDays: number): string {
   return when.toISOString().slice(0, 10);
 }
 
-// Tier 1d base ids from the daily Top 20 locks, today and the
+// Tier series defs from the daily Top 20 locks, today and the
 // three previous Lagos days, both asset classes. Returns the
-// union of base ids plus, per base id, the symbol from the
+// union of series defs plus, per base id, the symbol from the
 // newest lock day that lists it, as a fallback label when a
 // market account carries no source id. Null when Supabase
 // cannot be read: the caller then scans all forty Tier slots
 // instead, so a Supabase outage never hides settled results.
-async function readTierSeries(): Promise<{ baseIds: number[]; symbolByBaseId: Map<number, string> } | null> {
+async function readTierSeries(): Promise<{ defs: { baseId: number; seconds: number; label: string }[]; symbolByBaseId: Map<number, string> } | null> {
   const dates = [0, -1, -2, -3].map((o) => lagosDate(o));
   let rows: any;
   try {
@@ -187,7 +196,7 @@ async function readTierSeries(): Promise<{ baseIds: number[]; symbolByBaseId: Ma
     return null;
   }
   if (!Array.isArray(rows) || rows.length === 0) return null;
-  const baseIds = new Set<number>();
+  const defsByBaseId = new Map<number, { baseId: number; seconds: number; label: string }>();
   const symbolByBaseId = new Map<number, string>();
   // Newest lock day first, so the fallback symbol for a base
   // id is the newest one that lists it.
@@ -203,13 +212,19 @@ async function readTierSeries(): Promise<{ baseIds: number[]; symbolByBaseId: Ma
         ? String((m as Record<string, unknown>).symbol).toUpperCase()
         : '';
       if (!symbol || OLD_ASSETS.has(symbol)) return;
-      const baseId = TIER_BASE + (offset + i) * 1_000_000;
-      baseIds.add(baseId);
-      if (!symbolByBaseId.has(baseId)) symbolByBaseId.set(baseId, symbol);
+      const index = offset + i;
+      const defs: { baseId: number; seconds: number; label: string }[] = [
+        ...TIER_SHORT_DURATIONS.map((d) => ({ baseId: TIER_SHORT_BASE + index * 3_000_000 + d.slot * 1_000_000, seconds: d.seconds, label: d.label })),
+        { baseId: TIER_BASE + index * 1_000_000, seconds: TIER_SECONDS, label: '1d' },
+      ];
+      for (const def of defs) {
+        if (!defsByBaseId.has(def.baseId)) defsByBaseId.set(def.baseId, def);
+        if (!symbolByBaseId.has(def.baseId)) symbolByBaseId.set(def.baseId, symbol);
+      }
     });
   }
-  if (baseIds.size === 0) return null;
-  return { baseIds: [...baseIds], symbolByBaseId };
+  if (defsByBaseId.size === 0) return null;
+  return { defs: [...defsByBaseId.values()], symbolByBaseId };
 }
 
 async function sb(path: string): Promise<any> {
@@ -241,11 +256,14 @@ export default async function handler(req: any, res: any): Promise<void> {
     return;
   }
   // Previous three epochs of all twelve house series, plus
-  // the previous three 1d epochs of every Tier 1d series from
-  // the daily Top 20 lock. At most 36 house accounts and 120
-  // Tier accounts, 156 in all. getMultipleAccounts takes at
-  // most 100 addresses per call, so the scan runs in two
-  // batched calls, not one read per market.
+  // the previous three epochs of every Tier series, all four
+  // durations, from the daily Top 20 lock. At most 36 house
+  // accounts and 480 Tier accounts, 516 in all. getMultipleAccounts
+  // takes at most 100 addresses per call, so the scan runs in
+  // batched calls, not one read per market. Three epochs back
+  // is 90 minutes on 30m, 3 hours on 1h, 12 hours on 4h and
+  // 3 days on 1d, and the list only shows the ten newest
+  // closes, so the depth is plenty.
   const nowSecs = Math.floor(Date.now() / 1000);
   const wanted: { id: number; asset: string | null; label: string; address: string; tierBaseId?: number }[] = [];
   for (const def of SERIES) {
@@ -258,14 +276,17 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
   }
   const tier = await readTierSeries();
-  const tierBaseIds = tier ? tier.baseIds
-    : Array.from({ length: TIER_SLOTS }, (_, i) => TIER_BASE + i * 1_000_000);
-  const tierEpoch = Math.floor(nowSecs / TIER_SECONDS);
-  for (const baseId of tierBaseIds) {
+  const tierDefs = tier ? tier.defs
+    : Array.from({ length: TIER_SLOTS }, (_, i) => [
+        ...TIER_SHORT_DURATIONS.map((d) => ({ baseId: TIER_SHORT_BASE + i * 3_000_000 + d.slot * 1_000_000, seconds: d.seconds, label: d.label })),
+        { baseId: TIER_BASE + i * 1_000_000, seconds: TIER_SECONDS, label: '1d' },
+      ]).flat();
+  for (const def of tierDefs) {
+    const epoch = Math.floor(nowSecs / def.seconds);
     for (const creator of CREATORS) {
       for (let offset = 1; offset <= 3; offset += 1) {
-        const id = baseId + tierEpoch - offset;
-        wanted.push({ id, asset: null, label: '1d', address: marketPda(creator, id).toBase58(), tierBaseId: baseId });
+        const id = def.baseId + epoch - offset;
+        wanted.push({ id, asset: null, label: def.label, address: marketPda(creator, id).toBase58(), tierBaseId: def.baseId });
       }
     }
   }

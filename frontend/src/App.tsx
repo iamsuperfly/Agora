@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
@@ -45,7 +45,8 @@ import {
   questionFor,
   roundThresholdUsd,
   seriesForAsset,
-  tierBaseIdForIndex,
+  tierSeriesForIndex,
+  tierSiblingIds,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
@@ -240,8 +241,14 @@ async function scanSeriesBets(
 
 function labelForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
-  // Tier 1d bases, 100000000 and up, are all 1d.
-  if (base >= 100_000_000) return '1d';
+  // Tier bases, 8 Dec 2026: 1d bases 100000000 to 139000000
+  // are all 1d, short bases 200000000 and up are one million
+  // block per duration, slot 0 is 30m, slot 1 is 1h, slot 2
+  // is 4h, three million blocks per lock index.
+  if (base >= 100_000_000 && base < 140_000_000) return '1d';
+  if (base >= 200_000_000 && base < 320_000_000) {
+    return ['30m', '1h', '4h'][Math.floor(((base - 200_000_000) % 3_000_000) / 1_000_000)] ?? '30m';
+  }
   const labels: Record<number, string> = {
     1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
@@ -336,6 +343,18 @@ export default function App() {
     ? { priceUsd: tierRowForAsset.priceUsd, confUsd: 0, publishTime: new Date(), ageSeconds: 0, source: 'CoinGecko' }
     : null;
   const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : asset === 'SOL' ? liveSolPrice : tierLivePrice;
+  // Live price per asset, for multi leg pricing and row odds:
+  // the old three from the price tick, a Tier asset from its
+  // Top 20 row, refreshed every 10 seconds. Defined up here,
+  // before the My multis block that prices legs, so no leg is
+  // ever priced with another asset's price. Before this a Tier
+  // leg fell through to the SOL price.
+  const liveByAsset: Record<string, LivePrice | null> = { SOL: liveSolPrice, ETH: liveEthPrice, BTC: liveBtcPrice };
+  for (const row of [...tierCrypto, ...tierStocks]) {
+    if (row.priceUsd !== null) {
+      liveByAsset[row.symbol] = { priceUsd: row.priceUsd, confUsd: 0, publishTime: new Date(), ageSeconds: 0, source: 'CoinGecko' };
+    }
+  }
   const [priceError, setPriceError] = useState('');
   const [, setSentiment] = useState<Sentiment | null>(null);
   const [, setSentimentSamples] = useState<SentimentSample[]>(() =>
@@ -567,7 +586,7 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [slipFull, setSlipFull] = useState(false);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
-  const loadInFlight = useRef(false);
+  const loadInFlightAddr = useRef<string | null>(null);
 
   // Lock index of the picked asset in the day's combined Top
   // 20, crypto 0 to 19 then stocks 20 to 39, read from the lock
@@ -603,16 +622,38 @@ export default function App() {
     }
   }, [marketId]);
 
+  // Selection changed, 8 Dec 2026: drop the loaded market
+  // before paint, so the page never shows the previous asset's
+  // market under the new asset, not even for one frame. Before
+  // this, tapping BTC while the NVDA market was loaded kept the
+  // NVDA threshold on screen with the BTC live price, and the
+  // LIVE line showed +35879% (47665 vs 132.48). The new market
+  // loads right after, the preview covers the gap.
+  useLayoutEffect(() => {
+    setMarket(null);
+    setSiblingMarkets([]);
+    setPosition(null);
+    setMarketError('');
+  }, [marketAddress]);
+
   const loadMarket = useCallback(async () => {
     if (!marketAddress) return;
-    if (loadInFlight.current) return;
-    loadInFlight.current = true;
+    const addr = marketAddress;
+    // Same market already loading: skip the duplicate. A load
+    // for a different market is allowed to run alongside, its
+    // completion is checked below, so switching assets never
+    // leaves the new load dropped while the old one installs
+    // a stale market, which the old boolean guard did.
+    if (loadInFlightAddr.current === addr.toBase58()) return;
+    loadInFlightAddr.current = addr.toBase58();
+    const stillCurrent = () => loadInFlightAddr.current === addr.toBase58();
     const conn = makeConnection();
     try {
       let info: { data: Uint8Array } | null;
       try {
         info = await fetchAccountInfoWithRetry(conn, marketAddress);
       } catch (e) {
+        if (!stillCurrent()) return;
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market load failed', marketAddress.toBase58(), reason);
         setMarket(null);
@@ -620,6 +661,7 @@ export default function App() {
         return;
       }
       if (!info) {
+        if (!stillCurrent()) return;
         setMarket(null);
         setSiblingMarkets([]);
         setMarketError('This market opens soon, pick another time or wait a moment.');
@@ -629,12 +671,14 @@ export default function App() {
       try {
         decoded = decodeMarket(marketAddress, info.data);
       } catch (e) {
+        if (!stillCurrent()) return;
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market decode failed', marketAddress.toBase58(), reason);
         setMarket(null);
         setMarketError(`Could not read this market from the chain (${reason}), retrying.`);
         return;
       }
+      if (!stillCurrent()) return;
       setMarketError('');
       setMarket(decoded);
       // Live limits from the config account, best effort:
@@ -652,9 +696,21 @@ export default function App() {
       // yet is skipped here and counts as zero, the program
       // still takes its PDA. Best effort, a failed read leaves
       // the last siblings in place rather than blocking the
-      // market, and the next load retries.
+      // market, and the next load retries. UI only: this state
+      // feeds the aggregate book the odds and the cap check
+      // show, never a transaction. The transactions call
+      // siblingMarketPdas directly, which is program exact:
+      // the program has no Tier siblings, so a Tier bet passes
+      // no sibling accounts on chain, while this UI book still
+      // sums all four durations of a Tier asset. The on chain
+      // aggregate cap for Tier assets is single market only
+      // until the program learns Tier series, see the report.
       try {
-        const sibAddrs = siblingMarketPdas(decoded.creator, Number(marketId), Math.floor(Date.now() / 1000));
+        const nowMs = Math.floor(Date.now() / 1000);
+        const tierSibs = tierSiblingIds(Number(marketId), nowMs);
+        const sibAddrs = tierSibs.length > 0
+          ? tierSibs.map((id) => marketPda(decoded.creator, BigInt(id))[0])
+          : siblingMarketPdas(decoded.creator, Number(marketId), nowMs);
         const sibs: ReturnType<typeof decodeMarket>[] = [];
         for (const addr of sibAddrs) {
           try {
@@ -664,6 +720,7 @@ export default function App() {
             // Missing or unreadable sibling counts as zero.
           }
         }
+        if (!stillCurrent()) return;
         setSiblingMarkets(sibs);
       } catch {
         // Keep the last siblings, the next load retries.
@@ -673,13 +730,14 @@ export default function App() {
         try {
           const [pos] = positionPda(marketAddress, publicKey);
           const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
+          if (!stillCurrent()) return;
           setPosition(posInfo ? decodePosition(posInfo.data) : null);
         } catch {
-          setPosition(null);
+          if (stillCurrent()) setPosition(null);
         }
       }
     } finally {
-      loadInFlight.current = false;
+      if (loadInFlightAddr.current === addr.toBase58()) loadInFlightAddr.current = null;
     }
   }, [marketAddress, publicKey]);
 
@@ -761,6 +819,21 @@ export default function App() {
       clearInterval(timer);
     };
   }, [assetClass]);
+
+  // A stock picked on the Stocks tab must not stay selected
+  // under Top 20 crypto, and a crypto asset must not stay
+  // selected under Top 20 stocks, 8 Dec 2026. Before this, a
+  // stock market (NVDA) could sit under the crypto heading
+  // with its question in the line below it. Switching tabs
+  // moves the pick to the first asset of the new class, SOL
+  // for crypto, the top stock once its list has loaded.
+  useEffect(() => {
+    if (assetClass === 'crypto') {
+      if (tierStocks.some((r) => r.symbol === asset)) setAsset('SOL');
+    } else if (tierStocks.length > 0) {
+      if (tierCrypto.some((r) => r.symbol === asset)) setAsset(tierStocks[0].symbol);
+    }
+  }, [assetClass, asset, tierCrypto, tierStocks]);
 
   // Cash out v3, 5 Dec 2026: poll the keeper posted price age
   // for the assets that have an open cash out, every 10 seconds,
@@ -1193,19 +1266,24 @@ export default function App() {
             const found = await scanSeriesBets(conn, publicKey, def, 50);
             scanned.push(...found);
           }
-          // Tier 1d series, 8 Dec 2026: one per Top 20 member
-          // that is not SOL, ETH or BTC, from the lock lists at
-          // run time, never a fixed list. 1d markets only go
-          // back a few days, so 3 epochs back is enough, and
-          // the per load diff below covers the selected series
-          // on every load after this.
+          // Tier series, 8 Dec 2026: all four durations per Top
+          // 20 member that is not SOL, ETH or BTC, from the lock
+          // lists at run time, never a fixed list. Depth is by
+          // duration, not by epoch count alone: 30m and 1h go 2
+          // epochs back, 4h goes 1, 1d goes 3, so the scan covers
+          // roughly the last day without reading hundreds of
+          // dead 30m epochs. The per load diff below covers the
+          // selected series on every load after this.
           const tierDefs = [
-            ...tierCrypto.map((r, i) => ({ label: '1d', seconds: 86400, baseId: tierBaseIdForIndex(i), asset: r.symbol })),
-            ...tierStocks.map((r, i) => ({ label: '1d', seconds: 86400, baseId: tierBaseIdForIndex(20 + i), asset: r.symbol })),
+            ...tierCrypto.map((r, i) => ({ series: tierSeriesForIndex(i, r.symbol), asset: r.symbol })),
+            ...tierStocks.map((r, i) => ({ series: tierSeriesForIndex(20 + i, r.symbol), asset: r.symbol })),
           ].filter((d) => d.asset !== 'SOL' && d.asset !== 'ETH' && d.asset !== 'BTC');
-          for (const def of tierDefs) {
-            const found = await scanSeriesBets(conn, publicKey, def, 3);
-            scanned.push(...found);
+          const tierDepth: Record<string, number> = { '30m': 2, '1h': 2, '4h': 1, '1d': 3 };
+          for (const { series: defs } of tierDefs) {
+            for (const def of defs) {
+              const found = await scanSeriesBets(conn, publicKey, def, tierDepth[def.label] ?? 1);
+              scanned.push(...found);
+            }
           }
         } else {
           scanned = await scanSeriesBets(conn, publicKey, { label: series.label, seconds: series.seconds, baseId: series.baseId }, 10);
@@ -2369,16 +2447,37 @@ export default function App() {
   // about a minute of close, and this page only claims winnings
   // after that.
 
-  const threshold = market ? Number(market.thresholdMicroUsd) / 1000000 : previewThreshold;
-  const pctVsThreshold = livePrice && threshold !== null
-    ? ((livePrice.priceUsd - threshold) / threshold) * 100
-    : null;
-  const pctText = pctVsThreshold === null
+  // The loaded market only counts when it is the market for
+  // the asset and close now selected, 8 Dec 2026. A market
+  // from another asset, or another duration, is ignored here
+  // even if it is still in state: the preview covers the gap
+  // until the right market loads. Before this, the threshold
+  // of a stale NVDA market was compared with the BTC live
+  // price and the LIVE line showed +35879%.
+  const marketAsset = market ? assetForSourceId(market.sourceId) : asset;
+  const marketMatchesSelection =
+    market !== null && marketAsset === asset && Number(market.closeTs) === seriesClose;
+  const liveMarket = marketMatchesSelection ? market : null;
+  const threshold = liveMarket ? Number(liveMarket.thresholdMicroUsd) / 1000000 : previewThreshold;
+  // LIVE % is the selected asset's own 24h change from its
+  // Top 20 row, never a price versus a threshold, and never a
+  // threshold from another asset. The row is the same number
+  // the market list shows, so the two can never disagree. No
+  // row yet, or no 24h change on it, means no % at all, not a
+  // guessed one.
+  const liveChange24h = tierRowForAsset?.change24h ?? null;
+  const pctText = liveChange24h === null
     ? null
-    : `${pctVsThreshold >= 0 ? '+' : '-'}${Math.abs(pctVsThreshold).toFixed(2)}%`;
-  const pctClass = pctVsThreshold === null ? '' : pctVsThreshold >= 0 ? 'pct-up' : 'pct-down';
-  const displayQuestion = market ? market.question : previewQuestion;
-  const timeLeft = market ? Number(market.closeTs) - nowSecs : seriesClose - nowSecs;
+    : `${liveChange24h >= 0 ? '+' : '-'}${Math.abs(liveChange24h).toFixed(2)}%`;
+  const pctClass = liveChange24h === null ? '' : liveChange24h >= 0 ? 'pct-up' : 'pct-down';
+  const displayQuestion = liveMarket ? liveMarket.question : previewQuestion;
+  const timeLeft = liveMarket ? Number(liveMarket.closeTs) - nowSecs : seriesClose - nowSecs;
+  // One close for the line under the list, 8 Dec 2026: the
+  // clock and the countdown come from the same timestamp.
+  // Before this the clock came from the selected series and
+  // the countdown from the loaded market, so the page said
+  // "Closes 20:30, in 4h 42m" for a market closing at 01:00.
+  const displayCloseTs = liveMarket ? Number(liveMarket.closeTs) : seriesClose;
   // Odds, v2, live. Winners are paid their stake times the
   // locked odds from the payout pool. The odds for a new bet move
   // with the live price, with time left, and with the inventory
@@ -2387,21 +2486,20 @@ export default function App() {
   // odds: the program takes no sentiment input, so a preview that
   // shifted with it showed odds the program would never lock.
   // The odds on a bet already placed are locked and do not move.
-  const marketAsset = market ? assetForSourceId(market.sourceId) : asset;
   const marketIsStock = tierStocks.some((r) => r.symbol === marketAsset);
   // Aggregate book for this asset, fix 3, 5 Dec 2026: the
   // capped payouts owed on each side, summed across this
   // market and its three sibling durations. Only open markets
   // before close count. The odds skew and the cap check below
   // both read this book, same as the program.
-  const aggBook = market
+  const aggBook = liveMarket
     ? aggregateLiabilities(
         [
           {
-            yesLiabilityUsdc: Number(market.yesLiability) / 1000000,
-            noLiabilityUsdc: Number(market.noLiability) / 1000000,
-            status: market.status,
-            closeTs: Number(market.closeTs),
+            yesLiabilityUsdc: Number(liveMarket.yesLiability) / 1000000,
+            noLiabilityUsdc: Number(liveMarket.noLiability) / 1000000,
+            status: liveMarket.status,
+            closeTs: Number(liveMarket.closeTs),
           },
           ...siblingMarkets.map((s) => ({
             yesLiabilityUsdc: Number(s.yesLiability) / 1000000,
@@ -2418,11 +2516,11 @@ export default function App() {
         livePriceUsd: livePrice.priceUsd,
         thresholdUsd: threshold,
         timeLeftSecs: timeLeft,
-        yesLiabilityUsdc: market ? Number(market.yesLiability) / 1000000 : 0,
-        noLiabilityUsdc: market ? Number(market.noLiability) / 1000000 : 0,
+        yesLiabilityUsdc: liveMarket ? Number(liveMarket.yesLiability) / 1000000 : 0,
+        noLiabilityUsdc: liveMarket ? Number(liveMarket.noLiability) / 1000000 : 0,
         aggYesLiabilityUsdc: aggBook.yes,
         aggNoLiabilityUsdc: aggBook.no,
-        sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset, marketIsStock),
+        sigmaUsd: sigmaUsdForMarket(liveMarket?.sigmaBps, marketAsset, marketIsStock),
       })
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
@@ -2447,16 +2545,16 @@ export default function App() {
       ? cappedPayoutFor(positionStakeUsdc, lockedOdds)
       : 0;
   const houseCashOut =
-    livePrice && threshold !== null && timeLeft > 0 && market !== null && position !== null
+    livePrice && threshold !== null && timeLeft > 0 && liveMarket !== null && position !== null
       ? houseOdds({
           livePriceUsd: livePrice.priceUsd,
           thresholdUsd: threshold,
           timeLeftSecs: timeLeft,
-          yesLiabilityUsdc: Math.max(0, Number(market.yesLiability) / 1000000 - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
-          noLiabilityUsdc: Math.max(0, Number(market.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
+          yesLiabilityUsdc: Math.max(0, Number(liveMarket.yesLiability) / 1000000 - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
+          noLiabilityUsdc: Math.max(0, Number(liveMarket.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
           aggYesLiabilityUsdc: Math.max(0, aggBook.yes - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
           aggNoLiabilityUsdc: Math.max(0, aggBook.no - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
-          sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset, marketIsStock),
+          sigmaUsd: sigmaUsdForMarket(liveMarket.sigmaBps, marketAsset, marketIsStock),
         })
       : null;
   const positionCurrentOdds =
@@ -2471,7 +2569,7 @@ export default function App() {
   // read in priceAge can drive this gate. Unknown age is stale,
   // cash out pauses and shows no figure at all.
   const cashOutPriceStale =
-    market === null ||
+    liveMarket === null ||
     priceAge[marketAsset] === undefined ||
     priceAge[marketAsset] === null ||
     (priceAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
@@ -2481,8 +2579,8 @@ export default function App() {
       ? cashOutFor(positionStakeUsdc, lockedOdds, positionCurrentOdds)
       : null;
   const canCashOut =
-    market !== null &&
-    market.status === 0 &&
+    liveMarket !== null &&
+    liveMarket.status === 0 &&
     timeLeft > 0 &&
     position !== null &&
     !position.claimed &&
@@ -2493,8 +2591,8 @@ export default function App() {
   // than no figure: on 5 Dec 2026 a stale ETH price made a
   // multi preview wrong by 68 percent.
   const cashOutPaused =
-    market !== null &&
-    market.status === 0 &&
+    liveMarket !== null &&
+    liveMarket.status === 0 &&
     timeLeft > 0 &&
     position !== null &&
     !position.claimed &&
@@ -2554,7 +2652,7 @@ export default function App() {
   // cap is still 100 percent, this is UI only. No markets loaded
   // yet means no aggregate is known, so nothing is disabled.
   // No owed or left USDC numbers are shown, only the plain text.
-  const sideStale = market
+  const sideStale = liveMarket
     ? {
         yes: aggregateSideStale(aggBook.yes, aggCapUsdc),
         no: aggregateSideStale(aggBook.no, aggCapUsdc),
@@ -2572,10 +2670,10 @@ export default function App() {
   // winning side. A lost bet claims nothing, so its Claim button
   // stays disabled and never sends a claim transaction.
   const wonCurrent =
-    market !== null && market.status === 1 && position !== null &&
-    position.side === market.winningSide;
+    liveMarket !== null && liveMarket.status === 1 && position !== null &&
+    position.side === liveMarket.winningSide;
   const canClaim =
-    market !== null && market.status === 1 && position !== null &&
+    liveMarket !== null && liveMarket.status === 1 && position !== null &&
     !position.claimed && wonCurrent;
   // Bet slip, multi bet. Picks whose markets closed while the
   // slip was being built are dropped, with a plain note. A leg on
@@ -2585,7 +2683,7 @@ export default function App() {
   const prunedSlipCount = slipLegs.filter((l) => l.closeTs <= nowSecs).length;
   const liveSlipLegs = slipLegs.filter((l) => l.closeTs > nowSecs);
   const displaySlipLegs = liveSlipLegs.map((l) => {
-    if (market && l.marketAddress === market.address.toBase58() && house) {
+    if (liveMarket && l.marketAddress === liveMarket.address.toBase58() && house) {
       return { ...l, odds: l.side === SIDE_YES ? house.yesOdds : house.noOdds };
     }
     return l;
@@ -2923,7 +3021,7 @@ export default function App() {
               // each leg right. The leg asset comes from the saved
               // row, old rows without it are SOL.
               const legAsset = leg.asset ?? 'SOL';
-              const legPrice = legAsset === 'BTC' ? liveBtcPrice : legAsset === 'ETH' ? liveEthPrice : liveSolPrice;
+              const legPrice = liveByAsset[legAsset] ?? null;
               if (!legPrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
@@ -3103,21 +3201,15 @@ export default function App() {
   // Top 20 row, refreshed every 10 seconds, so every row has a
   // live price and live odds, never a faked market.
   const tierRows = assetClass === 'crypto' ? tierCrypto : tierStocks;
-  const liveByAsset: Record<string, LivePrice | null> = { SOL: liveSolPrice, ETH: liveEthPrice, BTC: liveBtcPrice };
-  for (const row of [...tierCrypto, ...tierStocks]) {
-    if (row.priceUsd !== null) {
-      liveByAsset[row.symbol] = { priceUsd: row.priceUsd, confUsd: 0, publishTime: new Date(), ageSeconds: 0, source: 'CoinGecko' };
-    }
-  }
   const rowOdds = (symbol: string): { yes: number; no: number } | null => {
     const lp = liveByAsset[symbol];
     if (!lp) return null;
     if (symbol === asset && house) return { yes: house.yesOdds, no: house.noOdds };
-    // A Tier row is always a 1d market, closing at the next
-    // 00:00 UTC, so its preview odds use that close, not the
-    // selected duration of the old three.
-    const isTierRow = symbol !== 'SOL' && symbol !== 'ETH' && symbol !== 'BTC';
-    const rowClose = isTierRow ? (Math.floor(nowSecs / 86400) + 1) * 86400 : seriesClose;
+    // Every row has all four durations now, 8 Dec 2026, so the
+    // preview odds use the selected duration's close for every
+    // asset. seriesClose is that close: the duration is the
+    // same for all assets, only the asset differs per row.
+    const rowClose = seriesClose;
     const timeLeftRow = rowClose - nowSecs;
     if (timeLeftRow <= 0) return null;
     const isStock = tierStocks.some((r) => r.symbol === symbol);
@@ -3131,9 +3223,10 @@ export default function App() {
   };
   const selectMarketRow = (symbol: string, side: number): void => {
     setAsset(symbol);
-    // A Tier asset has one duration only, 1d, so a duration
-    // picked for SOL, ETH or BTC would point past its series.
-    setDuration(0);
+    // Every asset has all four durations now, 8 Dec 2026, so
+    // the picked duration stays when the asset changes. Before
+    // this a Tier asset had 1d only and the duration was reset
+    // to 0 on every row tap.
     setBetSide(side);
     const el = document.getElementById('bet');
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -3159,7 +3252,7 @@ export default function App() {
           <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>
         ))}
         <span className="live-line">
-          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass}>{pctText}</span></> : null} via {livePrice.source}</> : (priceError || 'Loading live price')}
+          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}</> : (priceError || 'Loading live price')}
         </span>
       </nav>
 
@@ -3253,7 +3346,7 @@ export default function App() {
         <div className="markets">
       <section className="market-list" aria-label="Markets">
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
-        <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
+        <p className="market-note">{displayQuestion} Closes {formatCloseTime(displayCloseTs)}, in {formatTimeLeft(timeLeft)}.</p>
         {tierLoading && tierRows.length === 0 && (
           <p className="market-note">Loading top list from CoinGecko...</p>
         )}
@@ -3290,7 +3383,7 @@ export default function App() {
             </div>
           );
         })}
-        <p className="market-note">Data by CoinGecko API. All 40 top assets are live on chain now, as 1d markets closing at 00:00 UTC, plus 30m, 1h and 4h markets for SOL, ETH and BTC.</p>
+        <p className="market-note">Data by CoinGecko API. All 40 top assets are live on chain now, each with 30m, 1h, 4h and 1d markets. The list itself refreshes once a day, the durations are the market lengths, not the list refresh.</p>
         {tierRows.length > 0 && tierLockDate && (
           <p className="market-note">Top 20 locked for {formatLockDate(tierLockDate)}, updates tomorrow.</p>
         )}
@@ -3655,7 +3748,7 @@ export default function App() {
                 onClick={() =>
                   run('Cash out', async () => {
                     const tx = new Transaction().add(
-                      await cashOutIx(publicKey!, market.address, marketAsset, siblingMarketPdas(market.creator, Number(marketId), nowSecs)),
+                      await cashOutIx(publicKey!, liveMarket!.address, marketAsset, siblingMarketPdas(liveMarket!.creator, Number(marketId), nowSecs)),
                     );
                     return tx;
                   })

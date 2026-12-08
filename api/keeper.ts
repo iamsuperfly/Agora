@@ -25,7 +25,13 @@
 //      10 minute settle window. The keeper is idempotent,
 //      deterministic market ids, an existence check before
 //      create, and a status check before resolve, so a skipped
-//      or cut run is safe to retry.
+//      or cut run is safe to retry. At 160 series the pass
+//      also rotates: price posts start at a different asset
+//      each pass, and the settle loop starts at a different
+//      series, so the tail of the list is not starved every
+//      pass by the same head. The local keeper, with no time
+//      budget, is the settler of last resort, including a
+//      catch-up walk for crypto markets a pass missed.
 //   2. The close price fetch retries every 2 seconds, up to 10
 //      tries, about 20 seconds, so a close price CoinGecko has
 //      not indexed yet is still caught.
@@ -122,27 +128,52 @@ const SERIES = [
   { label: '1d', seconds: 86400, baseId: 28000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin', assetClass: 'crypto', sigmaBps: 0 },
 ];
 
-// Tier 1d series, 8 Dec 2026: one 1d market per Top 20 member
+// Tier series, 8 Dec 2026: all four durations per Top 20 member
 // that is not already on chain as SOL, ETH or BTC. The list
 // comes from /api/top20 at run time, crypto 0 to 19 then stocks
-// 20 to 39, never a fixed list of names. Base id is 100000000
-// plus the combined lock index times 1000000. Sigma at creation
-// is 150 bps for crypto, 60 bps for stocks, both inside the
-// program clamp of 50 to 200.
+// 20 to 39, never a fixed list of names. The 1d base is 100000000
+// plus the combined lock index times 1000000, unchanged since
+// 8 Dec, so the 1d markets already live keep the same market id.
+// The short durations live in a fresh region, 200000000 and up,
+// three million blocks per lock index, one million block per
+// duration: slot 0 is 30m, slot 1 is 1h, slot 2 is 4h. Same rule
+// as frontend/src/lib/recurring.ts and keeper/recurring.mjs,
+// keep the three in sync. Sigma at creation is 150 bps for
+// crypto, 60 bps for stocks, both inside the program clamp of
+// 50 to 200. The daily list decides WHICH 40 assets are tradable
+// that day, the four durations decide HOW LONG each market runs.
 const TIER_BASE = 100_000_000;
+const TIER_SHORT_BASE = 200_000_000;
 
-function tierSeriesForMember(member: { symbol: string; id: string }, combinedIndex: number): (typeof SERIES)[number] {
+function tierSeriesForMember(member: { symbol: string; id: string }, combinedIndex: number): (typeof SERIES)[number][] {
   const isStock = combinedIndex >= 20;
-  return {
-    label: '1d',
-    seconds: 86400,
-    baseId: TIER_BASE + combinedIndex * 1_000_000,
+  const sigmaBps = isStock ? 60 : 150;
+  const assetClass = isStock ? 'stocks' : 'crypto';
+  const short = (label: string, seconds: number, slot: number): (typeof SERIES)[number] => ({
+    label,
+    seconds,
+    baseId: TIER_SHORT_BASE + combinedIndex * 3_000_000 + slot * 1_000_000,
     mode: 1,
     asset: member.symbol,
     coingeckoId: member.id,
-    assetClass: isStock ? 'stocks' : 'crypto',
-    sigmaBps: isStock ? 60 : 150,
-  };
+    assetClass,
+    sigmaBps,
+  });
+  return [
+    short('30m', 1800, 0),
+    short('1h', 3600, 1),
+    short('4h', 14400, 2),
+    {
+      label: '1d',
+      seconds: 86400,
+      baseId: TIER_BASE + combinedIndex * 1_000_000,
+      mode: 1,
+      asset: member.symbol,
+      coingeckoId: member.id,
+      assetClass,
+      sigmaBps,
+    },
+  ];
 }
 
 function buildTierSeries(
@@ -154,12 +185,12 @@ function buildTierSeries(
   lockCrypto.forEach((m, i) => {
     if (!m?.symbol || seen.has(m.symbol)) return;
     seen.add(m.symbol);
-    out.push(tierSeriesForMember(m, i));
+    out.push(...tierSeriesForMember(m, i));
   });
   lockStocks.forEach((m, i) => {
     if (!m?.symbol || seen.has(m.symbol)) return;
     seen.add(m.symbol);
-    out.push(tierSeriesForMember(m, 20 + i));
+    out.push(...tierSeriesForMember(m, 20 + i));
   });
   return out;
 }
@@ -805,6 +836,15 @@ export default async function handler(req: any, res: any): Promise<void> {
 
   try {
     const now = Math.floor(Date.now() / 1000);
+    // Pass number, one per 5 minutes: the rotation offset for
+    // price posts and settle order below, so a different slice
+    // of the 160 series goes first on each pass.
+    const passIndex = Math.floor(now / 300);
+    const rotate = <T,>(list: T[]): T[] => {
+      if (list.length === 0) return list;
+      const off = passIndex % list.length;
+      return [...list.slice(off), ...list.slice(0, off)];
+    };
     const connection = new Connection(RPC_URL, 'confirmed');
     const secretBytes = base58Decode(walletSecret.trim());
     if (secretBytes.length !== 64) throw new Error('Keeper wallet secret is not a 64 byte key');
@@ -812,14 +852,17 @@ export default async function handler(req: any, res: any): Promise<void> {
     const balance = await connection.getBalance(keeper.publicKey);
     log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, now });
 
-    // The full series for this pass: the old 12 plus one 1d
-    // series per Top 20 member that is not SOL, ETH or BTC.
-    // When the lock cannot be built at all, the pass still runs
-    // the old 12, so SOL, ETH and BTC markets never stop on a
-    // lock outage. A 25 second pass cannot post 40 prices and
-    // create 37 markets at once, so each pass does what fits
-    // in budget and the next pass continues: market ids are
-    // deterministic and creation checks existence first.
+    // The full series for this pass: the old 12 plus four
+    // series per Top 20 member that is not SOL, ETH or BTC,
+    // 30m, 1h, 4h and 1d, 160 series in all. When the lock
+    // cannot be built at all, the pass still runs the old 12,
+    // so SOL, ETH and BTC markets never stop on a lock outage.
+    // A 25 second pass cannot post 40 prices and create 160
+    // markets at once, so each pass does what fits in budget
+    // and the next pass continues: market ids are deterministic
+    // and creation checks existence first. With 160 series the
+    // order rotates per pass, see below, so the tail of the
+    // list is not starved every pass by the same head.
     let allSeries: (typeof SERIES)[number][] = SERIES;
     {
       let lock = await fetchTop20Lock();
@@ -859,7 +902,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         }
       }
       await ensureConfig(connection, keeper);
-      for (const s of allSeries) {
+      for (const s of rotate(allSeries)) {
         if (timeLeft() < 5000) break;
         const epoch = Math.floor(settleNow / s.seconds);
         const closeTs = epoch * s.seconds;
@@ -874,28 +917,44 @@ export default async function handler(req: any, res: any): Promise<void> {
       await ensureConfig(connection, keeper);
       const livePrices = await fetchLivePricesForSeries(allSeries);
       // One posted price per asset, not one per series: SOL, ETH
-      // and BTC each have four series sharing one price account.
-      const postedAssets = new Set<string>();
-      for (const s of allSeries) {
+      // and BTC each have four series sharing one price account,
+      // and so does every Tier asset now. Rotated per pass, 8 Dec
+      // 2026: with 40 assets and a 25 second budget a pass posts
+      // about 10 prices, so a fixed order would re-post the same
+      // first assets every pass and starve the rest. The start
+      // asset rotates with the pass number, so every asset gets
+      // a fresh posted price within a few passes.
+      const uniqueAssets = [...new Set(allSeries.map((s) => s.asset))];
+      for (const asset of rotate(uniqueAssets)) {
         if (timeLeft() < 8000) break;
-        const priceUsd = livePrices.get(s.asset);
+        const priceUsd = livePrices.get(asset);
         if (priceUsd === undefined) {
-          skipped.push({ series: s.label, asset: s.asset, action: 'no live price, price not posted' });
+          skipped.push({ asset, action: 'no live price, price not posted' });
           continue;
         }
-        if (postedAssets.has(s.asset)) continue;
-        postedAssets.add(s.asset);
-        const price = await postLivePrice(connection, keeper, s.asset, priceUsd);
-        if (price === null) livePrices.delete(s.asset);
+        const price = await postLivePrice(connection, keeper, asset, priceUsd);
+        if (price === null) livePrices.delete(asset);
       }
-      for (const s of allSeries) {
-        if (timeLeft() < 8000) break;
+      // Existence check for every current market in batched
+      // reads, 8 Dec 2026: 160 sequential getAccountInfo calls
+      // do not fit the 25 second budget and would starve the
+      // tail series every pass. getMultipleAccounts takes 100
+      // per call, so the whole check is two calls.
+      const currentMarkets = allSeries.map((s) => {
         const epoch = Math.floor(now / s.seconds);
-        const marketId = s.baseId + epoch;
-        const closeTs = (epoch + 1) * s.seconds;
-        const [market] = marketPda(keeper.publicKey, marketId);
-        const info = await connection.getAccountInfo(market);
-        if (info) continue;
+        return { series: s, marketId: s.baseId + epoch, closeTs: (epoch + 1) * s.seconds, address: marketPda(keeper.publicKey, s.baseId + epoch)[0] };
+      });
+      const existing = new Set<string>();
+      for (let start = 0; start < currentMarkets.length; start += 100) {
+        const batch = currentMarkets.slice(start, start + 100);
+        const infos = await connection.getMultipleAccounts(batch.map((m) => m.address));
+        infos.forEach((info, i) => {
+          if (info) existing.add(batch[i].address.toBase58());
+        });
+      }
+      for (const { series: s, marketId, closeTs, address } of currentMarkets) {
+        if (timeLeft() < 8000) break;
+        if (existing.has(address.toBase58())) continue;
         const priceUsd = livePrices.get(s.asset);
         if (priceUsd === undefined) {
           skipped.push({ series: s.label, asset: s.asset, id: marketId, action: 'no live price, market not created' });
@@ -915,7 +974,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           errors.push(`create failed for ${s.asset} ${s.label}: ${String(e && e.message ? e.message : e)}`);
         }
       }
-      for (const s of allSeries) {
+      for (const s of rotate(allSeries)) {
         if (timeLeft() < 5000) break;
         const epoch = Math.floor(now / s.seconds);
         const closeTs = epoch * s.seconds;
