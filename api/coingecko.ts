@@ -23,6 +23,7 @@ const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 
 const ALLOWED_PATHS = new Set([
+  '/ping',
   '/simple/price',
   '/coins/markets',
   '/onchain/simple/networks/solana/token_price',
@@ -68,9 +69,19 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   const rawUrl = typeof req.url === 'string' ? req.url : '';
   const qIndex = rawUrl.indexOf('?');
-  const query = qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '';
+  const queryString = qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '';
   const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
-  const path = pathname.replace(/^\/api\/coingecko/, '') || '/simple/price';
+  const params = new URLSearchParams(queryString);
+  const endpointParam = params.get('endpoint');
+  let path = '';
+  let query = queryString;
+  if (endpointParam) {
+    path = endpointParam;
+    params.delete('endpoint');
+    query = params.toString();
+  } else {
+    path = pathname.replace(/^\/api\/coingecko/, '') || '/simple/price';
+  }
   if (!isAllowed(path)) {
     json(res, 400, { error: 'Endpoint not allowed' });
     return;
@@ -92,7 +103,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     const upstream = await fetch(`${base}${path}${query ? `?${query}` : ''}`, { headers });
     const text = await upstream.text();
     if (!upstream.ok) {
-      json(res, upstream.status, { error: 'CoinGecko request failed', status: upstream.status });
+      json(res, upstream.status, { error: 'CoinGecko request failed', status: upstream.status, upstream: text.slice(0, 500) });
       return;
     }
     let body: unknown;

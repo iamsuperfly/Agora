@@ -363,7 +363,8 @@ const TIER1_EXCLUDE_SYMBOLS = new Set([
 ]);
 
 async function fetchTierJson(path: string): Promise<unknown> {
-  const viaProxy = await fetchJson(`/api/coingecko${path}`);
+  const [endpoint, qs] = path.split('?');
+  const viaProxy = await fetchJson(`/api/coingecko?endpoint=${encodeURIComponent(endpoint)}${qs ? `&${qs}` : ''}`);
   if (viaProxy !== null) return viaProxy;
   return fetchJson(`https://api.coingecko.com/api/v3${path}`);
 }

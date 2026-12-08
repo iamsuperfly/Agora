@@ -117,9 +117,9 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
   .market-row { grid-template-columns: minmax(0, 1.6fr) auto auto auto auto; }
 }
 @media (max-width: 560px) {
-  .market-row { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .market-price, .market-change { display: none; }
-  .odds-btn { min-width: 64px; padding: 8px 6px; }
-  .coming-soon { grid-column: 2 / 4; }
+  .market-row { grid-template-columns: minmax(0, 1fr) auto auto; row-gap: 4px; }
+  .market-price, .market-change { display: block; }
+  .odds-btn { min-width: 64px; padding: 8px 6px; grid-row: 2; }
+  .coming-soon { grid-column: 1 / -1; grid-row: 2; text-align: left; }
 }
 .logo { background: #050505; color: #ffd400; padding: 10px 14px; font-size: 18px; font-weight: 800; letter-spacing: 0.02em; }
