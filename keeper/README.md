@@ -22,7 +22,7 @@ Creator is the deploy wallet, H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9. The 
 
 ## Cost
 
-Each market costs rent for the market account plus the vault token account, about 0.005 SOL per market, paid from the deploy wallet. At full speed that is 48 markets a day for 30m, 24 for 1h, 6 for 4h, 1 for 1d, 79 a day, about 0.4 SOL a day in locked rent. For a demo, run it for a few hours only, or run only the 30m and 1h series. The deploy wallet had 0.4986 SOL after deployment, so about 90 markets before it runs out.
+Each market costs rent for the market account plus the vault token account, about 0.005 SOL per market, paid from the deploy wallet. At full speed that is 48 markets a day for 30m, 24 for 1h, 6 for 4h, 1 for 1d, 79 a day, about 0.4 SOL a day in locked rent. For a demo, run it for a few hours only, or run only the 30m and 1h series. The Agora deploy wallet held about 9.46 SOL after the first program deploy on 8 Dec 2026, so about 1,800 markets of rent before it runs out at 0.005 SOL per market. Check the live balance before relying on it.
 
 ## Run
 

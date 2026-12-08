@@ -24,7 +24,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | Devnet USDC mint | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` (6 decimals) | Read live on devnet: mint exists, owner is the SPL Token program, decimals 6. Circle docs agree. |
 | Mainnet USDC mint | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | Listed only as a guard: the program refuses any mint that is not the devnet mint. |
 | Keeper wallet (posts prices, creates config) | `H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9` | Agora wallet, keypair local only, never in the repo. |
-| Config account | PDA seeds `["config"]`, 121 bytes | Holds the limits: max payout 1000 USDC, max single stake 20 USDC, max multi legs 12, max multi stake 50 USDC, aggregate max liability 150 USDC. Created once by the keeper, updated with UpdateConfig. |
+| Config account | PDA seeds `["config"]`, 121 bytes | Holds the limits: max payout 1000 USDC, max single stake 20 USDC, max multi legs 12, max multi stake 50 USDC, aggregate max liability 1500 USDC. Created once by the keeper, updated with UpdateConfig. Every bet, cash out and multi path reads these limits from the config account, not from constants in the program code. |
 | Posted price account | PDA seeds `["price", source_id]`, 64 bytes | One per asset, written only by the keeper with PostPrice. Fields: discriminator, source id (32 bytes), price in micro USD, price timestamp, posted at. |
 | Price source | CoinGecko | Live prices from the CoinGecko API, close price from the market chart range. The CoinGecko key is server side only, env var COINGECKO_API_KEY, never in the browser or the repo. |
 
@@ -59,13 +59,13 @@ on 4 Dec 2026. Anything not verified is marked as such.
 | # | Name | Who | What it does |
 |---|---|---|---|
 | 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time. Close must be in the future, threshold > 0. |
-| 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. Odds are priced from the aggregate book of the asset, and the bet is refused when it would push the aggregate past 150 USDC on its side (fix 3). |
+| 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. Odds are priced from the aggregate book of the asset, and the bet is refused when it would push the aggregate past 1500 USDC on its side (fix 3, raised 8 Dec 2026). |
 | 2 | Resolve | keeper (signer) | Reads the keeper posted price account for the market asset, checks the source id, that the price_ts is at close and no more than 300 seconds after it, and freshness, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |
-| 4 | Claim | bettor (signer) | Resolved: winners are paid stake times locked odds from the HousePool, capped at 1000 USDC; losers get 0. If nobody bet on the winning side, the house pays nobody and keeps every stake. Cancelled: full stake refund from the HousePool. Marks the position claimed first, then pays. |
-| 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Current odds are priced from the aggregate book of the asset with the bettor's own capped payout excluded. Marks the position claimed, pays from the HousePool. |
+| 4 | Claim | bettor (signer) | Resolved: winners are paid stake times locked odds from the HousePool, capped at the max payout in the config account (1000 USDC default); losers get 0. If nobody bet on the winning side, the house pays nobody and keeps every stake. Cancelled: full stake refund from the HousePool. Marks the position claimed first, then pays. |
+| 5 | CashOut | bettor (signer) | House mode only. Sells a position back to the house before close, at the current odds, minus a 5 percent cut. Takes the config account after the price account, so the payout cap is read from the config. Current odds are priced from the aggregate book of the asset with the bettor's own capped payout excluded. Marks the position claimed, pays from the HousePool. |
 | 6 | FundPool | funder (signer) | Creates the HousePool token account, owned by the house PDA. |
-| 7 | PlaceMultiBet | bettor (signer) | Places a multi bet (accumulator). Args: slip id (u64), stake, legs as a list of (market, side). One slip, one stake, combined odds multiply, max payout 1000 USDC, max 12 legs. Each leg is priced from the aggregate book of its asset, and the slip is refused when it would push any leg asset past 150 USDC owed on one side (fix 3). |
+| 7 | PlaceMultiBet | bettor (signer) | Places a multi bet (accumulator). Args: slip id (u64), stake, legs as a list of (market, side). One slip, one stake, combined odds multiply, max payout 1000 USDC, max 12 legs. Each leg is priced from the aggregate book of its asset, and the slip is refused when it would push any leg asset past 1500 USDC owed on one side (fix 3, raised 8 Dec 2026). |
 | 8 | ClaimMulti | bettor (signer) | Claims a multi bet. Pays the capped payout from the pool only if every leg won. A lost leg marks the slip lost and pays nothing. All legs void refunds the stake. |
 | 9 | CashOutMulti | bettor (signer) | Cashes out a multi bet early, while every leg market is still open. The house buys the whole slip back at the current combined odds, minus a 5 percent cut. Each open leg is priced from the aggregate book of its asset with the slip's own capped payout excluded. |
 | 10 | WithdrawPool | upgrade authority (signer) | Emergency evacuation only. Withdraws USDC from the HousePool to a destination token account. Args: amount (u64), 0 means the whole pool balance. Only the program upgrade authority can call it, verified against the ProgramData account. Never a payout path, never touches market totals. |
@@ -89,12 +89,13 @@ on 4 Dec 2026. Anything not verified is marked as such.
   posted price account (readonly).
 - CancelStale: caller (signer), market (writable).
 - Claim: bettor (signer, writable), market (writable), position (writable),
-  vault (writable), bettor token account (writable), token program.
+  vault (writable), bettor token account (writable), token program,
+  HousePool (writable), config account (readonly, trailing).
   - CashOut: bettor (signer, writable), market (writable), position
   (writable), HousePool (writable), bettor token account (writable),
-  token program, keeper posted price account (readonly), then the
-  three sibling market accounts (readonly) for the aggregate book,
-  fix 3, in sibling id order.
+  token program, keeper posted price account (readonly), config
+  account (readonly), then the three sibling market accounts
+  (readonly) for the aggregate book, fix 3, in sibling id order.
 - PlaceMultiBet: bettor (signer, writable), multi PDA (writable), bettor
   token account (writable), HousePool (writable), token program, system
   program, rent sysvar, config account (readonly), then one keeper
@@ -206,7 +207,7 @@ capped payout, that is the only other check.
 
 Aggregate exposure cap, fix 3, 5 Dec 2026: total capped payout
 owed on one side of one asset, summed across all four open markets
-of that asset (30m, 1h, 4h, 1d), at most 150 USDC. The four markets
+of that asset (30m, 1h, 4h, 1d), at most 1500 USDC. The four markets
 of one asset are one directional bet, so the cap is per asset, not
 per market. The inventory skew also reads the aggregate book, same
 formula, same weight 0.35, same scale 50 USDC, so a pile on across
@@ -219,10 +220,12 @@ PlaceBet, CashOut, PlaceMultiBet and CashOutMulti take the sibling
 market accounts as trailing accounts, derived from the market
 creator and the sibling ids, id = base + floor(now / duration), so
 a loaded sibling cannot be omitted. No market size change, no new
-instruction, no keeper or Supabase change. 150 USDC is about 11
-percent of the payout pool, 1357.84 USDC at 22:05 WAT 5 Dec 2026,
-so the worst case across all three assets is 450 USDC, a third of
-the pool.
+instruction, no keeper or Supabase change. 1500 USDC is about 25
+percent of the payout pool, 6006 USDC at 8 Dec 2026, so the worst
+case across all three assets is 4500 USDC. The old 150 USDC cap
+was about 11 percent of the 1357.84 USDC Gerda pool at 22:05 WAT
+5 Dec 2026. The frontend also makes a side unpickable once it
+is 95 percent full, so a bettor rarely reaches the on chain refusal.
 
 House odds: winner's payout = `stake * locked_odds`, capped at
 1000 USDC, paid from the HousePool. Losers claim 0 (their position is
@@ -254,7 +257,7 @@ open house markets.
   cap per bet and per slip, no matter the stake and the odds, like
   Sporty. A failed check refuses the slip before any funds move. The
   aggregate exposure cap, fix 3, 5 Dec 2026, also applies: the slip
-  is refused when it would push any leg asset past 150 USDC owed on
+  is refused when it would push any leg asset past 1500 USDC owed on
   one side, the slip adds its capped payout to every leg market it
   touches, so the aggregate grows by the capped payout times the
   number of legs on that asset and side. The stake goes to the HousePool once, not once
@@ -318,7 +321,7 @@ open house markets.
 | 31 | MultiCombinedOddsTooHigh | A multi slip whose locked combined odds are over 1000x has no legal stake. |
 | 32 | InvalidSigma | Realised vol sigma at market creation is outside 50 to 200 basis points per hour and is not 0. |
 | 33 | SettlementPriceNotFirst | A Resolve price whose price_ts is more than 300 seconds after close, meaning it is not the CoinGecko price at close, is rejected with this error. |
-| 34 | AggregateExposureCapExceeded | A bet or multi slip would push the aggregate liability owed on one side of one asset, summed across all four open markets of that asset, past 150 USDC. Fix 3, 5 Dec 2026. |
+| 34 | AggregateExposureCapExceeded | A bet or multi slip would push the aggregate liability owed on one side of one asset, summed across all four open markets of that asset, past 1500 USDC. Fix 3, 5 Dec 2026, raised 8 Dec 2026. |
 | 35 | BadKeeper | The signer is not the keeper in the config account. |
 | 36 | BadConfig | The config account is missing, not initialised, or not the PDA derived from the config seed. |
 
@@ -356,7 +359,7 @@ after it.
 Total: 121. Seeds `["config"]`, created once by the keeper with
 CreateConfig, updated with UpdateConfig. Defaults: max payout
 1000 USDC, max single stake 20 USDC, max multi legs 12, max
-multi stake 50 USDC, aggregate max liability 150 USDC.
+multi stake 50 USDC, aggregate max liability 1500 USDC.
 
 ## Not verified / open items
 

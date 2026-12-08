@@ -22,6 +22,7 @@ import {
   decodeMultiBet,
   decodePosition,
   fetchAccountInfoWithRetry,
+  fetchConfig,
   fetchWalletUsdcBalance,
   marketPda,
   microUsdToUsd,
@@ -32,6 +33,7 @@ import {
   siblingMarketPdas,
   siblingMarketPdasForLegs,
   usdcToBaseUnits,
+  type ConfigState,
 } from './lib/solana';
 import {
   KEEPER_CREATOR,
@@ -45,7 +47,7 @@ import {
   seriesForAsset,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -325,6 +327,12 @@ export default function App() {
   const [duration, setDuration] = useState(0);
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
   const [marketError, setMarketError] = useState('');
+  // Live limits from the config account on chain, read in
+  // loadMarket alongside the market. Null until the first
+  // read succeeds, or when the config does not exist yet:
+  // every cap below falls back to the defaults then, and
+  // no side is ever disabled on a missing config.
+  const [configLimits, setConfigLimits] = useState<ConfigState | null>(null);
   // Sibling markets for the aggregate exposure cap, fix 3, 5 Dec
   // 2026: the other three durations of this asset, same creator,
   // read in loadMarket alongside the market itself. Missing
@@ -598,6 +606,15 @@ export default function App() {
       }
       setMarketError('');
       setMarket(decoded);
+      // Live limits from the config account, best effort:
+      // a failed read keeps the last config, or null, and
+      // the caps below fall back to the defaults.
+      try {
+        const cfg = await fetchConfig(conn);
+        if (cfg) setConfigLimits(cfg);
+      } catch {
+        // Keep the last config, the next load retries.
+      }
       // Sibling markets for the aggregate book, fix 3, 5 Dec
       // 2026: the other three durations of this asset, same
       // creator as this market. A sibling that does not exist
@@ -1726,7 +1743,7 @@ export default function App() {
       // Aggregate books per leg asset, fix 3, 5 Dec 2026, read
       // once per asset and shared by its legs. Each leg is
       // priced from the aggregate book of its asset, and the
-      // slip is checked against the 150 USDC aggregate cap
+      // slip is checked against the aggregate cap in the config account
       // before it confirms, same as the program.
       const aggByAsset = new Map<string, { yes: number; no: number }>();
       const legMarketsForAgg: { marketId: number; creator: import('@solana/web3.js').PublicKey; side: number; asset: string }[] = [];
@@ -1831,15 +1848,20 @@ export default function App() {
       // payout to every leg market it touches, so the aggregate
       // for an asset grows by the capped payout times the
       // number of legs on that asset and side. If that goes
-      // past 150 USDC on any leg, the slip does not confirm.
+      // past the cap in the config account on any leg, the slip
+      // does not confirm. The cap is the live config value
+      // when it has been read, otherwise the 1500 USDC default.
       const slipCapped = cappedPayoutUsdc(placedStakeNum, odds);
+      const repriceAggCapUsdc = configLimits
+        ? Number(configLimits.aggregateMaxLiabilityBase) / 1000000
+        : AGGREGATE_MAX_LIABILITY_USDC;
       let aggBlockedText = '';
       for (const [assetKey, agg] of aggByAsset) {
         for (const side of [SIDE_YES, SIDE_NO]) {
           const count = legMarketsForAgg.filter((l) => l.asset === assetKey && l.side === side).length;
           if (count === 0) continue;
           const aggSide = side === SIDE_YES ? agg.yes : agg.no;
-          if (aggregateCapBlocks(aggSide, slipCapped * count)) {
+          if (aggregateCapBlocks(aggSide, slipCapped * count, repriceAggCapUsdc)) {
             aggBlockedText = `Too many bets already on ${side === SIDE_YES ? 'Yes' : 'No'} for ${assetKey}. Remove a ${assetKey} pick on that side, or lower the stake.`;
             break;
           }
@@ -2457,21 +2479,47 @@ export default function App() {
   const singlePayout = selectedOdds !== null && betAmountNum > 0
     ? cappedPayoutFor(betAmountNum, selectedOdds)
     : null;
-  // Aggregate exposure cap, fix 3, 5 Dec 2026: this bet is
-  // refused when the aggregate liability already owed on its
-  // side of this asset plus this bet's capped payout goes past
-  // 150 USDC. The program enforces it on chain, this only
-  // shows it before the bettor sends anything. The other side
-  // stays open.
+  // Aggregate exposure cap, fix 3, 5 Dec 2026, raised to
+  // 1500 USDC on 8 Dec 2026: this bet is refused when the
+  // aggregate liability already owed on its side of this
+  // asset plus this bet's capped payout goes past the cap in
+  // the config account. The program enforces it on chain,
+  // this only shows it before the bettor sends anything. The
+  // other side stays open. The cap here is the live config
+  // value when it has been read, otherwise the 1500 USDC
+  // default, never a hardcoded number in this file.
+  const aggCapUsdc = configLimits
+    ? Number(configLimits.aggregateMaxLiabilityBase) / 1000000
+    : AGGREGATE_MAX_LIABILITY_USDC;
   const aggCapSideUsdc = betSide === SIDE_YES ? aggBook.yes : aggBook.no;
   const aggCapBlocked =
     house !== null &&
     singlePayout !== null &&
     betAmountNum > 0 &&
-    aggregateCapBlocks(aggCapSideUsdc, singlePayout);
+    aggregateCapBlocks(aggCapSideUsdc, singlePayout, aggCapUsdc);
   const aggCapText = aggCapBlocked
     ? `Too many bets already on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}. Try the other side, or a smaller stake.`
     : null;
+  // Stale sides, 8 Dec 2026: a side is 95 percent full or more
+  // of the aggregate cap, so its Yes or No button goes grey
+  // and unpickable, with the plain text above. The program hard
+  // cap is still 100 percent, this is UI only. No markets loaded
+  // yet means no aggregate is known, so nothing is disabled.
+  // No owed or left USDC numbers are shown, only the plain text.
+  const sideStale = market
+    ? {
+        yes: aggregateSideStale(aggBook.yes, aggCapUsdc),
+        no: aggregateSideStale(aggBook.no, aggCapUsdc),
+      }
+    : { yes: false, no: false };
+  const staleSideText =
+    sideStale.yes && sideStale.no
+      ? `Too many bets already on Yes and No for ${marketAsset}.`
+      : sideStale.yes
+        ? `Too many bets already on Yes for ${marketAsset}.`
+        : sideStale.no
+          ? `Too many bets already on No for ${marketAsset}.`
+          : null;
   // Claim only pays a winner, or a refund when no one bet on the
   // winning side. A lost bet claims nothing, so its Claim button
   // stays disabled and never sends a claim transaction.
@@ -3157,6 +3205,14 @@ export default function App() {
           const onChain = row.symbol === 'SOL' || row.symbol === 'ETH' || row.symbol === 'BTC';
           const odds = onChain ? rowOdds(row.symbol) : null;
           const change = row.change24h;
+          // Stale sides, 8 Dec 2026: only the featured asset
+          // has a loaded aggregate book, so only its row can
+          // go stale here. A row for another asset has no
+          // aggregate known, so it stays pickable. When this
+          // row's side is 95 percent full, its button is grey
+          // and unpickable, with plain text, no numbers.
+          const rowStaleYes = row.symbol === marketAsset && sideStale.yes;
+          const rowStaleNo = row.symbol === marketAsset && sideStale.no;
           return (
             <div key={row.id} className={`market-row${row.symbol === asset ? ' selected' : ''}`}>
               <div className="market-name">
@@ -3167,8 +3223,8 @@ export default function App() {
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
               {onChain && odds ? (
                 <>
-                  <button type="button" className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_YES)}>Yes {formatOdds(odds.yes)}</button>
-                  <button type="button" className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_NO)}>No {formatOdds(odds.no)}</button>
+                  <button type="button" disabled={rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_YES)}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" disabled={rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_NO)}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
@@ -3251,20 +3307,23 @@ export default function App() {
           )}
           <div className="sidegrid">
             <div className="side-wrap">
-              <button type="button" className={`side yes ${betSide === SIDE_YES ? '' : 'off'}`} onClick={() => setBetSide(SIDE_YES)}>YES · {house ? formatOdds(house.yesOdds) : '...'}</button>
+              <button type="button" disabled={sideStale.yes} title={sideStale.yes ? `Too many bets already on Yes for ${marketAsset}` : undefined} className={`side yes ${betSide === SIDE_YES ? '' : 'off'}${sideStale.yes ? ' stale' : ''}`} onClick={() => setBetSide(SIDE_YES)}>{sideStale.yes ? 'YES full' : `YES · ${house ? formatOdds(house.yesOdds) : '...'}`}</button>
               <div className="side-pct">{house ? formatImpliedPct(house.yesProb) : '...'}</div>
             </div>
             <div className="side-wrap">
-              <button type="button" className={`side no ${betSide === SIDE_NO ? '' : 'off'}`} onClick={() => setBetSide(SIDE_NO)}>NO · {house ? formatOdds(house.noOdds) : '...'}</button>
+              <button type="button" disabled={sideStale.no} title={sideStale.no ? `Too many bets already on No for ${marketAsset}` : undefined} className={`side no ${betSide === SIDE_NO ? '' : 'off'}${sideStale.no ? ' stale' : ''}`} onClick={() => setBetSide(SIDE_NO)}>{sideStale.no ? 'NO full' : `NO · ${house ? formatOdds(house.noOdds) : '...'}`}</button>
               <div className="side-pct">{house ? formatImpliedPct(house.noProb) : '...'}</div>
             </div>
           </div>
+          {staleSideText !== null && (
+            <p>{staleSideText}</p>
+          )}
           {house && (
             <div>
-              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_YES)}>
+              <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.yes} onClick={() => addToSlip(SIDE_YES)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes from slip' : 'Add Yes to slip'}
               </button>{' '}
-              <button type="button" className="btn" disabled={!publicKey || !!busy} onClick={() => addToSlip(SIDE_NO)}>
+              <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.no} onClick={() => addToSlip(SIDE_NO)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
               </button>
             </div>
@@ -3284,7 +3343,7 @@ export default function App() {
           )}
           <button
             className={`btn ${betSide === SIDE_YES ? 'green' : 'amber'}`}
-            disabled={!publicKey || !!busy || overSingleMaxStake || aggCapBlocked}
+            disabled={!publicKey || !!busy || overSingleMaxStake || aggCapBlocked || (betSide === SIDE_YES ? sideStale.yes : sideStale.no)}
             onClick={() =>
               run('Place bet', async () => {
                 const tx = new Transaction().add(

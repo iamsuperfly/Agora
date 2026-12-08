@@ -514,6 +514,54 @@ export function decodePosition(data: Uint8Array): PositionState {
   };
 }
 
+/** Config account state, 121 bytes, Borsh, fixed layout, see
+ * program/src/state.rs Config: discriminator 8, admin 32,
+ * keeper 32, max payout 8, max single stake 8, max multi legs
+ * 1, max multi stake 8, aggregate max liability 8, reserved 16.
+ * The limits in here are the live limits: the program reads
+ * them on chain for every bet, cash out and multi path. */
+export interface ConfigState {
+  admin: PublicKey;
+  keeper: PublicKey;
+  maxPayoutBase: bigint;
+  maxSingleStakeBase: bigint;
+  maxMultiLegs: number;
+  maxMultiStakeBase: bigint;
+  aggregateMaxLiabilityBase: bigint;
+}
+
+export function decodeConfig(data: Uint8Array): ConfigState | null {
+  if (data.length < 121) return null;
+  if (new TextDecoder().decode(data.slice(0, 8)) !== 'AGORACFG') return null;
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    admin: readPubkey(data, 8),
+    keeper: readPubkey(data, 40),
+    maxPayoutBase: readU64(d, 72),
+    maxSingleStakeBase: readU64(d, 80),
+    maxMultiLegs: data[88],
+    maxMultiStakeBase: readU64(d, 89),
+    aggregateMaxLiabilityBase: readU64(d, 97),
+  };
+}
+
+/** Read the config account from the chain. Returns null when
+ * the config does not exist yet, or the read fails, so the
+ * caller falls back to the defaults and leaves every side
+ * pickable. Never throws. */
+export async function fetchConfig(
+  conn: Connection,
+): Promise<ConfigState | null> {
+  try {
+    const [config] = configPda();
+    const info = await conn.getAccountInfo(config);
+    if (!info) return null;
+    return decodeConfig(new Uint8Array(info.data));
+  } catch {
+    return null;
+  }
+}
+
 function borshString(s: string): Uint8Array {
   const bytes = new TextEncoder().encode(s);
   const out = new Uint8Array(4 + bytes.length);
@@ -598,7 +646,7 @@ export async function placeBetIx(
   // 5 Dec 2026, in the order siblingMarketIds returns them.
   // The program derives their PDAs and refuses the bet when
   // the aggregate liability on the bet side plus this bet's
-  // capped payout would pass 150 USDC for the asset.
+  // capped payout would pass 1500 USDC for the asset.
   siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [position] = positionPda(market, bettor);
@@ -758,8 +806,14 @@ export async function claimIx(
   ];
   // Winners are paid from the pool, not the market vault,
   // so the pool is a trailing account after the token program.
+  // After the pool comes the config account, so the claim
+  // payout cap is read from the config, not a constant.
   const [pool] = housePoolPda();
-  keys.push({ pubkey: pool, isSigner: false, isWritable: true });
+  const [config] = configPda();
+  keys.push(
+    { pubkey: pool, isSigner: false, isWritable: true },
+    { pubkey: config, isSigner: false, isWritable: false },
+  );
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys,
@@ -769,9 +823,10 @@ export async function claimIx(
 
 // Cash out a position before the market closes. The house buys
 // the bet back at a discount, marks the position claimed, and
-// pays from the pool. No args, discriminant 5. The sibling
-// markets, fix 3, 5 Dec 2026, come after the price account, so
-// the program prices the cash out from the aggregate book.
+// pays from the pool. No args, discriminant 5. The config
+// account comes after the price account, before the sibling
+// markets, fix 3, 5 Dec 2026, so the program prices the cash
+// out from the aggregate book and caps it from the config.
 export async function cashOutIx(
   bettor: PublicKey,
   market: PublicKey,
@@ -782,6 +837,7 @@ export async function cashOutIx(
   const [pool] = housePoolPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
   const [postedPrice] = postedPricePda(asset);
+  const [config] = configPda();
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -792,6 +848,7 @@ export async function cashOutIx(
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: postedPrice, isSigner: false, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
       ...siblingMarkets.map((m) => ({
         pubkey: m,
         isSigner: false,
@@ -910,7 +967,7 @@ export async function placeMultiBetIx(
   // Sibling markets for the aggregate exposure cap, fix 3,
   // 5 Dec 2026, in the order siblingMarketPdasForLegs returns
   // them. The program refuses the slip when it would push any
-  // leg asset past 150 USDC owed on one side.
+  // leg asset past 1500 USDC owed on one side.
   siblingMarkets: PublicKey[] = [],
 ): Promise<TransactionInstruction> {
   const [multi] = multiPda(bettor, id);

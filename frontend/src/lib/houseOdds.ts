@@ -62,21 +62,36 @@ export const HOUSE_OVERROUND = 1.05;
 // program/src/oracle.rs, so the preview and the locked odds agree.
 export const HOUSE_SKEW_WEIGHT = 0.35;
 export const HOUSE_SKEW_SCALE_USDC = 50;
-// Aggregate exposure cap, fix 3, 5 Dec 2026: total capped
-// payout owed on one side of one asset, summed across all
-// four open markets of that asset, at most 150 USDC. 150 is
-// about 11 percent of the payout pool, 1357.84 USDC at 22:05
-// WAT 5 Dec 2026, so the worst case, all three assets paying
-// the cap on the winning side at once, is 450 USDC, a third
-// of the pool. The recorded pile on, 12 bettors on one market,
-// owed 89.46 USDC on that market, so the same pile on across
-// four durations would owe 357.84 USDC per asset: the cap
-// binds well before that pile on completes. The live SOL book
-// already owes 84 USDC on Yes, so a 1000 USDC cap would block
-// normal betting at once. Same number as
-// AGGREGATE_MAX_LIABILITY_BASE in program/src/state.rs, so
-// the preview and the locked odds agree on when it binds.
-export const AGGREGATE_MAX_LIABILITY_USDC = 150;
+// Aggregate exposure cap, fix 3, 5 Dec 2026, raised to 1500
+// USDC on 8 Dec 2026: total capped payout owed on one side
+// of one asset, summed across all four open markets of that
+// asset, at most 1500 USDC, read from the config account.
+// 1500 is about 25 percent of the payout pool, 6006 USDC at
+// 8 Dec 2026, so the worst case, all three assets paying the
+// cap on the winning side at once, is 4500 USDC. The old 150
+// USDC cap was about 11 percent of the 1357.84 USDC Gerda pool
+// at 22:05 WAT 5 Dec 2026. Same number as
+// DEFAULT_AGGREGATE_MAX_LIABILITY_BASE in program/src/state.rs,
+// so the preview and the locked odds agree on when it binds.
+// AGGREGATE_MAX_LIABILITY_USDC is the default, used until the
+// config account is read: the live cap is the config value.
+export const AGGREGATE_MAX_LIABILITY_USDC = 1500;
+
+/** True when a side is 95 percent full or more of the
+ * aggregate cap, so it goes stale and unpickable in the UI.
+ * The cap is passed in, from the config account when it has
+ * been read, otherwise the default above. 95 percent of 1500
+ * is 1425, computed here, never hardcoded as a number. A side
+ * at 95 percent is not blocked on chain yet, the program hard
+ * cap is still 100 percent, this only stops a bettor picking
+ * a side that is nearly full. */
+export function aggregateSideStale(
+  aggregateSideLiabilityUsdc: number,
+  aggregateCapUsdc: number = AGGREGATE_MAX_LIABILITY_USDC,
+): boolean {
+  if (!aggregateCapUsdc || aggregateCapUsdc <= 0) return false;
+  return aggregateSideLiabilityUsdc >= (aggregateCapUsdc * 95) / 100;
+}
 
 /** Aggregate liability for one asset, in USDC: the capped
  * payouts owed on each side, summed across the open markets
@@ -100,14 +115,16 @@ export function aggregateLiabilities(
 }
 
 /** True when a new capped payout on this side would push the
- * aggregate past the 150 USDC cap. Exactly at the cap is
- * allowed, past it is refused, same rule as
- * aggregate_cap_exceeded in program/src/oracle.rs. */
+ * aggregate past the cap passed in, from the config account
+ * when it has been read, otherwise the default above.
+ * Exactly at the cap is allowed, past it is refused, same
+ * rule as aggregate_cap_exceeded in program/src/oracle.rs. */
 export function aggregateCapBlocks(
   aggregateSideLiabilityUsdc: number,
   newCappedPayoutUsdc: number,
+  aggregateCapUsdc: number = AGGREGATE_MAX_LIABILITY_USDC,
 ): boolean {
-  return aggregateSideLiabilityUsdc + newCappedPayoutUsdc > AGGREGATE_MAX_LIABILITY_USDC;
+  return aggregateSideLiabilityUsdc + newCappedPayoutUsdc > aggregateCapUsdc;
 }
 // Sentiment shift weight, section 2.6 of HOUSE_ODDS_DESIGN.md.
 // Fear and Greed now minus Fear and Greed at market open, in

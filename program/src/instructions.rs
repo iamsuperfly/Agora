@@ -36,7 +36,7 @@ use crate::oracle::{
 use crate::state::{
     sibling_market_ids, source_id_for_market_id, Config, Market, MultiBet, MultiLeg,
     Position, PostedPriceAccount, CONFIG_LEN, CONFIG_SEED, HOUSE_LAST_MIN_SECS,
-    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_MAX_PAYOUT_BASE, HOUSE_SEED, MARKET_LEN,
+    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_SEED, MARKET_LEN,
     MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS, MAX_POSTED_PRICE_AGE_SECS,
     MAX_QUESTION_LEN, MODE_HOUSE, MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID,
     MULTI_LEG_WON, MULTI_MAX_LEGS, MULTI_MIN_LEGS,
@@ -120,7 +120,7 @@ pub enum PredictionMarketInstruction {
     /// of the leg assets that are not themselves a leg market.
     /// Each leg is priced from the aggregate book of its asset,
     /// and the slip is refused when it would push any leg asset
-    /// past 150 USDC owed on one side.
+    /// past 1500 USDC owed on one side.
     PlaceMultiBet {
         id: u64,
         stake: u64,
@@ -362,7 +362,10 @@ fn update_config(
         config.max_single_stake_base = max_single_stake_base;
     }
     if max_multi_legs != 0 {
-        if !(MULTI_MIN_LEGS as u8..=12).contains(&max_multi_legs) {
+        // MULTI_MAX_LEGS is the array capacity, 12, not a limit:
+        // the config limit can never exceed the legs the account
+        // can hold, so the range ends at the capacity.
+        if !(MULTI_MIN_LEGS as u8..=MULTI_MAX_LEGS as u8).contains(&max_multi_legs) {
             return Err(PredictionMarketError::InvalidLegCount.into());
         }
         config.max_multi_legs = max_multi_legs;
@@ -874,7 +877,7 @@ fn place_bet(
     // and no per market total stakes cap. A bet is refused only
     // if the pool cannot cover its capped payout after the stake
     // lands in the pool. Fix 3, 5 Dec 2026, adds the aggregate
-    // exposure cap on top: 150 USDC per asset per direction
+    // exposure cap on top: 1500 USDC per asset per direction
     // across all four open markets of that asset, checked below
     // after the odds lock. The caps live in the config account,
     // not in the code, so they can change without a redeploy.
@@ -946,7 +949,7 @@ fn place_bet(
     // Aggregate exposure cap, fix 3, 5 Dec 2026: this bet is
     // refused when the aggregate liability already owed on its
     // side of its asset plus the capped payout this bet would
-    // add goes past 150 USDC. The market stays open for bets
+    // add goes past 1500 USDC. The market stays open for bets
     // on the other side. Exactly at the cap is allowed.
     let agg_side = if side == SIDE_YES { agg_yes } else { agg_no };
     if agg_side.saturating_add(capped_payout) > config.aggregate_max_liability_base {
@@ -1198,8 +1201,11 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let vault_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
-    // House mode only, trailing account: the HousePool token account.
+    // House mode only, trailing accounts: the HousePool token
+    // account, then the config account, so the claim payout
+    // cap is read from the config, not a constant.
     let house_pool = iter.next();
+    let config_account = iter.next();
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1214,6 +1220,10 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
+    let config = load_config(
+        program_id,
+        config_account.ok_or(PredictionMarketError::BadConfig)?,
+    )?;
 
     // Payout is stake x locked odds from the pool, loser gets 0.
     // Losing stakes stay in the pool, they fund future winner
@@ -1226,6 +1236,7 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         market.winning_side,
         position.stake(),
         position.locked_odds_milli,
+        config.max_payout_base,
     )?;
     let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
     let (house_pda, house_bump) = house_pda(program_id);
@@ -1277,6 +1288,11 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
     let price_account = next_account_info(iter)?;
+    // The config account comes after the price account, before
+    // the sibling markets, so the cash out payout cap is read
+    // from the config, not a constant. The frontend passes it
+    // in this order, see frontend/src/lib/solana.ts cashOutIx.
+    let config_account = next_account_info(iter)?;
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -1299,6 +1315,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
+    let config = load_config(program_id, config_account)?;
 
     // Current odds, computed on chain from the live CoinGecko price, time
     // left and liability skew, same formula as PlaceBet. The frontend
@@ -1341,7 +1358,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // PlaceBet. The own capped payout is excluded once from
     // the aggregate side, because the aggregate holds it once
     // through this market.
-    let gross = std::cmp::min(position.house_payout(), HOUSE_MAX_PAYOUT_BASE);
+    let gross = std::cmp::min(position.house_payout(), config.max_payout_base);
     let sibling_accounts: &[AccountInfo] = iter.as_slice();
     let (sib_yes, sib_no) = sum_sibling_liabilities(
         program_id,
@@ -1375,7 +1392,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     // out is capped at 0.95 x stake, won product 1000. A single
     // can never profit from a cash out, the win comes from the
     // claim at resolve.
-    let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds, 1000)?;
+    let payout = cashout_payout(position.stake(), position.locked_odds_milli, current_odds, 1000, config.max_payout_base)?;
     if payout > token_balance(pool_account)? {
         return Err(PredictionMarketError::PoolInsufficient.into());
     }
@@ -1628,10 +1645,11 @@ fn place_multi_bet(
         return Err(PredictionMarketError::Unauthorized.into());
     }
     let config = load_config(program_id, config_account)?;
-    if legs.len() < MULTI_MIN_LEGS || legs.len() > MULTI_MAX_LEGS {
-        return Err(PredictionMarketError::InvalidLegCount.into());
-    }
-    if legs.len() > config.max_multi_legs as usize {
+    // The leg count limit is config.max_multi_legs, never
+    // above the array capacity MULTI_MAX_LEGS, which the
+    // UpdateConfig range already enforces. There is no
+    // hardcoded leg limit in this check.
+    if legs.len() < MULTI_MIN_LEGS || legs.len() > config.max_multi_legs as usize {
         return Err(PredictionMarketError::InvalidLegCount.into());
     }
     if stake < MULTI_MIN_STAKE_BASE || stake > config.max_multi_stake_base {
@@ -1758,10 +1776,11 @@ fn place_multi_bet(
         leg_odds.push(odds);
     }
 
-    // Combined odds multiply, payout is capped at 1000 USDC, the
-    // only safety. A slip that would pay more pays 1000 capped.
+    // Combined odds multiply, payout is capped at the max
+    // payout in the config account, the only safety. A slip
+    // that would pay more pays the config cap, capped.
     let combined = combined_odds_milli(&leg_odds);
-    let capped_payout = multi_capped_payout(stake, &leg_odds);
+    let capped_payout = multi_capped_payout(stake, &leg_odds, config.max_payout_base);
 
     // Cash out v3, 5 Dec 2026: a slip whose uncapped combined
     // odds are over 1000x has no legal stake, the useful max
@@ -1777,7 +1796,7 @@ fn place_multi_bet(
     }
 
     // Aggregate exposure cap, fix 3, 5 Dec 2026: the slip is
-    // refused when it would push any leg asset past 150 USDC
+    // refused when it would push any leg asset past 1500 USDC
     // owed on one side. The slip adds its capped payout to
     // every leg market it touches, so the aggregate for an
     // asset grows by the capped payout times the number of
@@ -1965,7 +1984,11 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         .iter()
         .map(|l| (l.locked_odds_milli, l.result))
         .collect();
-    match multi_claim_outcome(multi.stake, &leg_states) {
+    // The claim payout is capped at the slip's stored capped
+    // payout, which is the config cap agreed at placement, so
+    // a later config change cannot raise a payout that was
+    // already agreed, and no hardcoded constant caps it here.
+    match multi_claim_outcome(multi.stake, &leg_states, multi.capped_payout) {
         MultiClaimOutcome::NotReady => Err(PredictionMarketError::MultiNotClaimable.into()),
         MultiClaimOutcome::Lost => {
             // First loss ends the slip. No payout, the stake stays
@@ -2250,7 +2273,10 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     }
     let locked_combined = combined_odds_raw_milli(&locked_cashout_odds);
     let current_combined = combined_odds_raw_milli(&current_odds);
-    let capped_cashout = multi_capped_payout(multi.stake, &locked_cashout_odds);
+    // The cash out cap is the slip's stored capped payout, the
+    // config cap agreed at placement, so no hardcoded constant
+    // caps it here either.
+    let capped_cashout = multi_capped_payout(multi.stake, &locked_cashout_odds, multi.capped_payout);
     // Cash out v3, 5 Dec 2026: the won product is the raw milli
     // product of the locked odds of the legs that already won,
     // 1000 when none have won. The cash out is capped at 0.95 x

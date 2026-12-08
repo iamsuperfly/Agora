@@ -342,18 +342,24 @@ layer on top of it.
 
 The cap: total capped payout owed on one side of one asset,
 summed across all four open markets of that asset, at most
-150 USDC. The sum counts only markets still open and before
+1500 USDC (raised 8 Dec 2026 from 150 USDC). The sum counts only markets still open and before
 close. A resolved market pays from its own recorded outcome,
 a stuck past close market refunds on cancel, neither is new
 exposure. The cap is a fixed USDC number, not a fraction of
 the pool balance, so the program and the frontend agree on
 it exactly with no pool read race.
 
-Why 150: the payout pool is 1357.84 USDC at 22:05 WAT
-5 Dec 2026, so 150 is about 11 percent of the pool per
-asset per direction, and the worst case, all three assets
-paying the cap on the winning side at once, is 450 USDC,
-a third of the pool, leaving about 908 USDC after it. The
+Why 1500: the payout pool is 6006 USDC at 8 Dec 2026, so
+1500 is about 25 percent of the pool per asset per
+direction, and the worst case, all three assets paying the
+cap on the winning side at once, is 4500 USDC, leaving
+about 1506 USDC after it. The old 150 USDC cap was about
+11 percent of the 1357.84 USDC Gerda pool at 22:05 WAT
+5 Dec 2026, and it bound too often and confused bettors.
+A side is also made unpickable in the UI once it is 95
+percent full, 1425 USDC at the 1500 cap, computed from the
+config value, so the on chain cap at 100 percent is a
+backstop, not the first thing a bettor hits. The
 recorded pile on, 12 bettors on one market, owed 89.46 USDC
 on that market and lost 29.46 USDC if Yes won, so the same
 pile on across four durations would owe 357.84 USDC and lose
@@ -367,9 +373,9 @@ asset, far under the cap.
 
 What happens when it binds: the bet is refused, with the
 program error AggregateExposureCapExceeded, and the page
-shows "House limit reached on Yes for SOL: 84.00 USDC
-already owed across the SOL markets, cap 150 USDC. Try the
-other side, or a smaller stake." The market stays open for
+shows "Too many bets already on Yes for SOL. Try the
+other side, or a smaller stake." No owed or left USDC
+numbers are shown, Superfly rejected those as dev lines. The market stays open for
 bets on the other side, and a smaller stake on the same side
 still fits when its capped payout fits under the cap.
 Exactly at the cap is allowed, past it is refused. Odds also
@@ -995,14 +1001,15 @@ no bare 18:32, no clipping at 360px.
 
 ### 5.7g Aggregate exposure cap, fix 3, 5 Dec 2026, built locally, not yet pushed or redeployed
 
-See section 2.7 for the design. Cap 150 USDC per asset per
-direction across all four open markets of that asset, fixed,
-not a fraction of the pool. The skew now reads the aggregate
-book, same formula, same weight 0.35, same scale 50 USDC,
-and the cap binds as a hard refusal, error
-AggregateExposureCapExceeded, custom code 34, when the
-aggregate on the bet side plus the new capped payout goes
-past 150 USDC. Exactly at the cap is allowed.
+See section 2.7 for the design. Cap 1500 USDC per asset per
+direction across all four open markets of that asset, raised
+8 Dec 2026 from 150 USDC, fixed, not a fraction of the pool,
+and now held in the config account, not a program constant.
+The skew now reads the aggregate book, same formula, same
+weight 0.35, same scale 50 USDC, and the cap binds as a hard
+refusal, error AggregateExposureCapExceeded, custom code 34,
+when the aggregate on the bet side plus the new capped payout
+goes past 1500 USDC. Exactly at the cap is allowed.
 
 Program: state.rs adds AGGREGATE_MAX_LIABILITY_BASE and
 series_for_market_id plus sibling_market_ids, errors.rs adds

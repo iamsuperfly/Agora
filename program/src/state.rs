@@ -96,12 +96,15 @@ pub const CONFIG_LEN: usize = 121;
 /// Default limits, used when the config account is created.
 /// Payout cap 1000 USDC per bet and per slip, single max stake
 /// 20 USDC, multi max 12 legs, multi max stake 50 USDC,
-/// aggregate exposure cap 150 USDC per asset per direction.
+/// aggregate exposure cap 1500 USDC per asset per direction.
+/// These are defaults only: once the config account exists,
+/// every bet, cash out and multi path reads the limits from
+/// the config account, not from these constants.
 pub const DEFAULT_MAX_PAYOUT_BASE: u64 = 1_000_000_000;
 pub const DEFAULT_MAX_SINGLE_STAKE_BASE: u64 = 20_000_000;
 pub const DEFAULT_MAX_MULTI_LEGS: u8 = 12;
 pub const DEFAULT_MAX_MULTI_STAKE_BASE: u64 = 50_000_000;
-pub const DEFAULT_AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000;
+pub const DEFAULT_AGGREGATE_MAX_LIABILITY_BASE: u64 = 1_500_000_000;
 
 /// House odds volatility, per hour, in basis points x10000.
 /// SOL 0.030, cash out v2, 5 Dec 2026. ETH 0.010, proposed in
@@ -180,14 +183,22 @@ pub const MODE_HOUSE: u8 = 1;
 /// without a redeploy. The pool must still cover
 /// the capped payout, that is the only other check. Fix 3, 5 Dec
 /// 2026, adds one more layer on top, not per market: the aggregate
-/// exposure cap, AGGREGATE_MAX_LIABILITY_BASE, 150 USDC per asset
-/// per direction across all four open markets of that asset.
+/// exposure cap, 1500 USDC per asset per direction across all
+/// four open markets of that asset, read from the config account
+/// (DEFAULT_AGGREGATE_MAX_LIABILITY_BASE is the default it is
+/// created with, not a limit the program enforces on its own).
 /// The 1000 USDC cap is still the only per bet safety, the
 /// aggregate cap is the only per asset safety.
-pub const HOUSE_MAX_BET_BASE: u64 = 20_000_000; // 20 USDC
+///
+/// The constants below that are limits are defaults or capacity
+/// only. HOUSE_MAX_BET_LAST_MIN_BASE is the last minute stake
+/// cap, 1 USDC, which has no config field. The odds, overround,
+/// sigma, skew and cash out fee constants are pricing, not
+/// limits, and stay fixed in code. The payout, single stake,
+/// multi stake, multi legs and aggregate limits all live in
+/// the config account, see Config.
 pub const HOUSE_MAX_BET_LAST_MIN_BASE: u64 = 1_000_000; // 1 USDC, last 60s
 pub const HOUSE_LAST_MIN_SECS: i64 = 60;
-pub const HOUSE_MAX_PAYOUT_BASE: u64 = 1_000_000_000; // 1000 USDC, the only safety
 pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
@@ -196,30 +207,28 @@ pub const HOUSE_SKEW_WEIGHT_BPS: u64 = 3500; // 0.35, x10000, inventory skew fix
 pub const HOUSE_SKEW_SCALE_BASE: u64 = 50_000_000; // 50 USDC, inventory skew saturation: liability of 50 USDC reaches half the max shift
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 
-/// Aggregate exposure cap, fix 3, 5 Dec 2026: total capped
+/// Aggregate exposure cap, fix 3, 5 Dec 2026, raised to 1500
+/// USDC on 8 Dec 2026 at Superfly's say so: total capped
 /// payout owed on one side of one asset, summed across all four
-/// open markets of that asset (30m, 1h, 4h, 1d), at most 150
-/// USDC. SOL 30m, 1h, 4h and 1d are one directional bet, same
-/// for ETH and BTC, so a pile on across durations must be
-/// capped as one book, not four separate ones. 150 USDC is
-/// about 11 percent of the payout pool, 1357.84 USDC at 22:05
-/// WAT 5 Dec 2026, so the worst case, all three assets paying
-/// the cap on the winning side at once, is 450 USDC, a third
-/// of the pool, and the pool keeps about 908 USDC after it.
-/// The recorded pile on, 12 bettors on one market, owed 89.46
-/// USDC on that market and lost 29.46 USDC if Yes won, so the
-/// same pile on across four durations would owe 357.84 USDC
-/// and lose 117.84 USDC per asset: the cap binds well before
-/// that pile on completes. The live SOL book already owes 84
-/// USDC on Yes, so a 1000 USDC cap would block normal betting
-/// at once, and a 200 USDC cap would let the worst case reach
-/// 600 USDC, 44 percent of the pool. 150 sits between them.
-/// When the cap binds, the bet is refused, the market stays
-/// open for bets on the other side. The cap is a fixed USDC
-/// number, not a fraction of the pool balance, so the program
-/// and the frontend agree on it exactly with no pool read race.
-/// The per bet 1000 USDC payout cap still applies on top.
-pub const AGGREGATE_MAX_LIABILITY_BASE: u64 = 150_000_000; // 150 USDC
+/// open markets of that asset (30m, 1h, 4h, 1d), at most 1500
+/// USDC, read from the config account. SOL 30m, 1h, 4h and 1d
+/// are one directional bet, same for ETH and BTC, so a pile on
+/// across durations must be capped as one book, not four
+/// separate ones. 1500 USDC is about 25 percent of the payout
+/// pool, 6006 USDC at 8 Dec 2026, so the worst case, all three
+/// assets paying the cap on the winning side at once, is 4500
+/// USDC, and the pool keeps about 1506 USDC after it. The old
+/// 150 USDC cap was about 11 percent of the 1357.84 USDC Gerda
+/// pool at 22:05 WAT 5 Dec 2026, and only 2.5 percent of the
+/// Agora pool, so it bound far too early and blocked normal
+/// betting. When the cap binds, the bet is refused, the market
+/// stays open for bets on the other side. The cap is a fixed
+/// USDC number in the config account, not a fraction of the
+/// pool balance, so the program and the frontend agree on it
+/// exactly with no pool read race. The frontend also makes a
+/// side unpickable once it is 95 percent full, so a bettor
+/// rarely reaches the on chain refusal. The per bet 1000 USDC
+/// payout cap still applies on top.
 
 /// The four duration series for one asset, as (base market id,
 /// duration seconds). House series only: SOL 5 to 8M, ETH 15
@@ -304,16 +313,18 @@ pub const HOUSE_SEED: &[u8] = b"house";
 
 /// Multi bet (accumulator) limits, decided 4 Dec 2026.
 /// One slip, one stake, combined odds multiply, max payout
-/// 1000 USDC per slip. The 1000 USDC cap is per slip, it is not
-/// the pool target: the payout pool has no target, keep claiming
-/// devnet USDC from the Circle faucet and sending it to the
-/// pool until Superfly says stop.
+/// 1000 USDC per slip, read from the config account. The 1000
+/// USDC cap is per slip, it is not the pool target: the payout
+/// pool has no target, keep claiming devnet USDC from the
+/// Circle faucet and sending it to the pool until Superfly
+/// says stop.
 pub const MULTI_SEED: &[u8] = b"multi";
+/// MULTI_MAX_LEGS is allocation capacity only, the size of
+/// the legs array in a MultiBet account. The limit a slip
+/// may use is config.max_multi_legs, never above this.
 pub const MULTI_MAX_LEGS: usize = 12;
 pub const MULTI_MIN_LEGS: usize = 2;
 pub const MULTI_MIN_STAKE_BASE: u64 = 1_000_000; // 1 USDC
-pub const MULTI_MAX_STAKE_BASE: u64 = 50_000_000; // 50 USDC per slip
-pub const MULTI_MAX_PAYOUT_BASE: u64 = 1_000_000_000; // 1000 USDC max payout
 pub const MULTI_MAX_COMBINED_ODDS_MILLI: u32 = 1_000_000; // 1000x, display cap
 /// Borsh size of a MultiBet account: 62 byte header + 6 legs of 38 bytes.
 pub const MULTI_BET_LEN: usize = 518; // 62 header + 12 legs x 38 bytes
@@ -728,8 +739,8 @@ mod tests {
         // A market id outside the house series has no siblings.
         assert!(sibling_market_ids(1_997_989, 1_796_506_363).is_empty());
         assert!(sibling_market_ids(999, 1_796_506_363).is_empty());
-        // The cap constant is 150 USDC in base units.
-        assert_eq!(AGGREGATE_MAX_LIABILITY_BASE, 150_000_000);
+        // The default aggregate cap is 1500 USDC in base units.
+        assert_eq!(DEFAULT_AGGREGATE_MAX_LIABILITY_BASE, 1_500_000_000);
     }
 
     #[test]

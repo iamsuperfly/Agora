@@ -234,18 +234,24 @@ pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
     (crate::state::HOUSE_SKEW_WEIGHT_BPS as f64 / 10000.0) * net_share * scale
 }
 
-/// Aggregate exposure cap check, fix 3, 5 Dec 2026: a new bet
-/// is refused when the aggregate liability already owed on its
-/// side of its asset, summed across all four open markets of
-/// that asset, plus the capped payout this bet would add, goes
-/// past AGGREGATE_MAX_LIABILITY_BASE, 150 USDC. Exactly at the
-/// cap is allowed, past it is refused. The caller passes the
-/// aggregate before this bet, the program and the frontend both
-/// compute it the same way, from the same stored liabilities.
-pub fn aggregate_cap_exceeded(aggregate_side_liability: u64, new_capped_payout: u64) -> bool {
+/// Aggregate exposure cap check, fix 3, 5 Dec 2026, raised
+/// to 1500 USDC on 8 Dec 2026: a new bet is refused when the
+/// aggregate liability already owed on its side of its asset,
+/// summed across all four open markets of that asset, plus the
+/// capped payout this bet would add, goes past the aggregate
+/// cap passed in, which the caller reads from the config
+/// account. Exactly at the cap is allowed, past it is refused.
+/// The caller passes the aggregate before this bet, the program
+/// and the frontend both compute it the same way, from the same
+/// stored liabilities.
+pub fn aggregate_cap_exceeded(
+    aggregate_side_liability: u64,
+    new_capped_payout: u64,
+    aggregate_cap_base: u64,
+) -> bool {
     aggregate_side_liability
         .saturating_add(new_capped_payout)
-        > crate::state::AGGREGATE_MAX_LIABILITY_BASE
+        > aggregate_cap_base
 }
 
 /// House odds with an explicit sigma, in basis points x10000.
@@ -295,8 +301,9 @@ pub fn house_odds_milli_with_sigma(
 }
 
 /// House claim payout: resolved, winner gets stake x locked odds from
-/// the pool, capped at 1000 USDC, the only safety, no matter the stake
-/// and the odds. 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250
+/// the pool, capped at the max payout passed in, which the caller
+/// reads from the config account (1000 USDC default), the only
+/// safety, no matter the stake and the odds. 1 USDC at 50x pays 50, 5 USDC at 50x would pay 250
 /// so it pays 100 capped, 10 USDC at 20x would pay 200 so it pays
 /// 100 capped. Loser gets 0. Cancelled: full stake refund from the
 /// pool. In house mode a market with no bets on the winning side is
@@ -308,6 +315,7 @@ pub fn house_claim_payout(
     winning_side: u8,
     stake: u64,
     locked_odds_milli: u32,
+    max_payout_base: u64,
 ) -> Result<u64, PredictionMarketError> {
     match status {
         crate::state::STATUS_CANCELLED => Ok(stake),
@@ -316,7 +324,7 @@ pub fn house_claim_payout(
                 let raw = (stake as u128)
                     .saturating_mul(locked_odds_milli as u128)
                     .saturating_div(1000) as u64;
-                Ok(std::cmp::min(raw, crate::state::HOUSE_MAX_PAYOUT_BASE))
+                Ok(std::cmp::min(raw, max_payout_base))
             } else {
                 Ok(0)
             }
@@ -346,12 +354,14 @@ pub fn house_claim_payout(
 /// 5 Dec 2026 with no leg won, and a stress test multi paid
 /// 1.593953 USDC on 1 USDC with no leg won. Under v3 both pay
 /// at most 0.95 USDC. The cap also sits under the full locked
-/// payout and the 1000 USDC payout cap.
+/// payout and the max payout passed in, which the caller reads
+/// from the config account (1000 USDC default).
 pub fn cashout_payout(
     stake: u64,
     locked_odds_milli: u32,
     current_odds_milli: u32,
     won_combined_milli: u128,
+    max_payout_base: u64,
 ) -> Result<u64, PredictionMarketError> {
     if current_odds_milli == 0 || locked_odds_milli == 0 {
         return Err(PredictionMarketError::ArithmeticOverflow);
@@ -360,7 +370,7 @@ pub fn cashout_payout(
         (stake as u128)
             .saturating_mul(locked_odds_milli as u128)
             .saturating_div(1000),
-        crate::state::HOUSE_MAX_PAYOUT_BASE as u128,
+        max_payout_base as u128,
     );
     // No-win cap: 0.95 x stake x product of won legs, 1000 when
     // none won, so a single or a no-win multi caps at 0.95 x stake.
@@ -401,9 +411,13 @@ pub fn combined_odds_raw_milli(leg_odds_milli: &[u32]) -> u128 {
 }
 
 /// Payout for a multi bet: stake x combined odds, capped at
-/// 1000 USDC per slip. The cap is per slip, it is not the pool
-/// target. Effective odds are the final payout divided by stake.
-pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
+/// the max payout passed in, which the caller reads from the
+/// config account for a new slip (1000 USDC default), or from
+/// the slip's stored capped payout for a claim or cash out,
+/// which is the cap agreed at placement. The cap is per slip,
+/// it is not the pool target. Effective odds are the final
+/// payout divided by stake.
+pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32], max_payout_base: u64) -> u64 {
     if leg_odds_milli.is_empty() || stake == 0 {
         return 0;
     }
@@ -413,7 +427,7 @@ pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
     }
     let divisor = 1000u128.saturating_pow(leg_odds_milli.len() as u32);
     let raw = prod / divisor;
-    std::cmp::min(raw, crate::state::MULTI_MAX_PAYOUT_BASE as u128) as u64
+    std::cmp::min(raw, max_payout_base as u128) as u64
 }
 
 /// Outcome of a multi bet claim, from the leg results.
@@ -422,7 +436,7 @@ pub fn multi_capped_payout(stake: u64, leg_odds_milli: &[u32]) -> u64 {
 /// 3 market cancelled, leg void. All legs must win. One loss
 /// ends the slip. A void leg is removed from the maths and the
 /// payout is worked out on the legs that are left, still under
-/// the 1000 USDC cap. All legs void means a full stake refund.
+/// the max payout passed in. All legs void means a full stake refund.
 pub enum MultiClaimOutcome {
     NotReady,
     Lost,
@@ -430,7 +444,7 @@ pub enum MultiClaimOutcome {
     Refunded(u64),
 }
 
-pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome {
+pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)], max_payout_base: u64) -> MultiClaimOutcome {
     if legs.iter().any(|(_, r)| *r == crate::state::MULTI_LEG_PENDING) {
         return MultiClaimOutcome::NotReady;
     }
@@ -445,7 +459,7 @@ pub fn multi_claim_outcome(stake: u64, legs: &[(u32, u8)]) -> MultiClaimOutcome 
     if remaining.is_empty() {
         return MultiClaimOutcome::Refunded(stake);
     }
-    MultiClaimOutcome::Won(multi_capped_payout(stake, &remaining))
+    MultiClaimOutcome::Won(multi_capped_payout(stake, &remaining, max_payout_base))
 }
 
 /// Multi cash out: the house buys the whole slip back, at the
@@ -549,20 +563,27 @@ mod tests {
 
     #[test]
     fn aggregate_cap_check() {
-        assert!(aggregate_cap_exceeded(84_000_000, 100_000_000));
-        assert!(!aggregate_cap_exceeded(50_000_000, 100_000_000));
+        // Default aggregate cap, 1500 USDC, passed in by the
+        // caller from the config account, not a constant here.
+        assert!(aggregate_cap_exceeded(84_000_000, 100_000_000, 150_000_000));
+        assert!(!aggregate_cap_exceeded(50_000_000, 100_000_000, 150_000_000));
+        assert!(!aggregate_cap_exceeded(1_400_000_000, 100_000_000, 1_500_000_000));
+        assert!(aggregate_cap_exceeded(1_425_000_000, 100_000_000, 1_500_000_000));
+        assert!(!aggregate_cap_exceeded(1_400_000_000, 100_000_000, 1_500_000_000));
     }
 
     #[test]
     fn multi_capped_payout_caps_at_1000_usdc() {
-        assert_eq!(multi_capped_payout(20_000_000, &[50000]), 1_000_000_000);
-        assert_eq!(multi_capped_payout(20_000_000, &[50000, 2000]), 1_000_000_000);
-        assert_eq!(multi_capped_payout(1_000_000, &[2000]), 2_000_000);
+        assert_eq!(multi_capped_payout(20_000_000, &[50000], 1_000_000_000), 1_000_000_000);
+        assert_eq!(multi_capped_payout(20_000_000, &[50000, 2000], 1_000_000_000), 1_000_000_000);
+        assert_eq!(multi_capped_payout(1_000_000, &[2000], 1_000_000_000), 2_000_000);
+        // A lower config cap binds instead of the old constant.
+        assert_eq!(multi_capped_payout(20_000_000, &[50000], 500_000_000), 500_000_000);
     }
 
     #[test]
     fn cashout_payout_caps_at_95_percent_of_stake() {
-        let p = cashout_payout(10_000_000, 2000, 2000, 1000).unwrap();
+        let p = cashout_payout(10_000_000, 2000, 2000, 1000, 1_000_000_000).unwrap();
         assert_eq!(p, 9_500_000);
     }
 }

@@ -14,11 +14,12 @@ This is a new feature built from 1 Dec 2026, based on Gerda code, with a new pro
 
 ## Limits
 
-Limits live in a config account on chain, so they can change without a redeploy. The starting limits are:
+Limits live in a config account on chain, so they can change without a redeploy. Every bet, cash out and multi path in the program reads the limits from that config account, not from constants in the code. The constants in the code are only the defaults used when the config is created. The starting limits are:
 
 - Payout cap: 1000 USDC per slip, single bets and multi bets alike.
 - Single bet max stake: 20 USDC.
-- Multi bet: up to 12 legs. A multi bet account is 518 bytes, 62 bytes header plus 12 legs at 38 bytes each. The config account limit for max legs is 12.
+- Multi bet: up to 12 legs. A multi bet account is 518 bytes, 62 bytes header plus 12 legs at 38 bytes each. The config account limit for max legs is 12. The 12 legs is also the account allocation size, so the config cannot raise it past 12 without a redeploy.
+- Aggregate cap: 1500 USDC per asset per side, summed across all four open durations of that asset. The program enforces it on chain as a backstop. The frontend makes a side unpickable once it is 95 percent full, 1425 USDC at the 1500 cap, computed from the config value, with the plain text "Too many bets already on Yes for SOL". No owed or left USDC numbers are shown.
 - Tier 2 minimums: 50,000 USDC liquidity and 10,000 USDC 24 hour volume before a user market can be created. The creator cannot bet on their own market.
 
 ## How CoinGecko API is used
