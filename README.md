@@ -52,13 +52,16 @@ Data by CoinGecko API, on every screen that shows CoinGecko data.
 
 ## Status
 
-Clean rebuild pushed as the first commit. Not yet done:
+Clean rebuild pushed as the first commit. The program is deployed on devnet, program ID `8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2`, upgraded 8 Dec 2026 to the config-only limits build, commit `6ff265120d3f435d7b259fd7712944966899f45d`, upgrade signature `4P8LRcyFkbXQu2Bget6rw9RpReDQJzYn6ieHm2DuPHR1ocPrNP6tirUwGiHvhAdh1fdDsJ1FofJKD8CSM1Uzn4Aa`. The frontend is live at `https://agora-alpha-nine.vercel.app`, and the Supabase project exists with the schema applied. The config account and the first markets are still to be created.
 
-- The program is not deployed yet. The program keypair is saved locally only, never in the repo.
-- The Supabase project is not created yet. The migrations in `supabase/migrations/` are the Gerda schema, plus a `tier` and `coingecko_id` column and a new `user_markets` table still to be added.
-- The Vercel project is not created yet.
-  - The settle path change is done: the program uses the posted CoinGecko price path, with a config account holding the limits and a 12 leg multi bet account of 518 bytes. No on-chain oracle account remains.
-- The program is not verified yet. Verification happens right after the deploy, first with `solana-verify` locally, then with a GitHub Action, with the manual `solana program dump` sha256 comparison as fallback.
+## Program verification
+
+The program is NOT officially verified yet. What is proven so far is a dump match, not the Explorer Verified badge:
+
+- Local binary sha256: `4db69b5913c45aeb55240848a704a75c5c88f73e203fd7ec0e37d77d52d2c992`, 208,968 bytes.
+- On-chain binary sha256, from `solana program dump` after the upgrade: `4db69b5913c45aeb55240848a704a75c5c88f73e203fd7ec0e37d77d52d2c992`, 208,968 bytes, executable true.
+- The two hashes match, so the bytes on chain are the bytes built from this source. That is a dump match only. It is NOT the Explorer Verified badge, and this README does not claim it is.
+- Local `solana-verify` could not be run in the build VM: the binary is not installed, and installing it needed an approval the task could not give. A GitHub Action workflow is prepared at `.github/workflows/verify-program.yml` to run `solana-verify verify-from-repo` in CI on every push that touches the program, using the 4.4.2 verifiable build image, but it could not be pushed with the current GitHub access: the connected GitHub App does not have the Workflows write permission, so pushing any file under `.github/workflows/` is refused with 403. Until that file is in the repo and the Action reports a match, the program stays unverified in the official sense. Note the deployed binary was built locally with `cargo build-sbf`, not in the Docker verifiable build image, so the Action may report a mismatch even though the dump hashes match. A mismatch there means the build is not reproducible from source in the Docker image, and the fix is to deploy a binary built with `solana-verify build` and re-verify, not to edit this section.
 
 ## Setup
 
