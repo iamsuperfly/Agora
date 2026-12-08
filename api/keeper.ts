@@ -1,9 +1,23 @@
 // Vercel serverless keeper for Agora, devnet only, no real money.
-// Called every 5 minutes by cron-job.org, POST /api/keeper with
-// header Authorization: Bearer <CRON_SECRET>. The same header is
-// what Vercel's own Cron Jobs send, so this endpoint works for
-// either caller. Without the secret it returns 401, so nobody on
-// the internet can trigger market creation, which costs SOL rent.
+// POST /api/keeper with header Authorization: Bearer <CRON_SECRET>.
+// The same header is what Vercel's own Cron Jobs send, so this
+// endpoint works for either caller. Without the secret it returns
+// 401, so nobody on the internet can trigger market creation,
+// which costs SOL rent.
+//
+// Agora does NOT use cron-job.org. Gerda did; for Agora the
+// browser route to cron-job.org failed, so the schedules are
+// Muse built-in crons driving the local keeper instead. This
+// Vercel keeper is the fallback for the local keepers, invoked
+// manually, never on a schedule, unless Superfly says yes to a
+// schedule. Do not add a cron-job.org job for it without his yes.
+// Modes: ?mode=settle (settle only), ?mode=create (create and
+// post live prices only), default full (settle, then create,
+// then post). The local keeper is split the same way, in
+// keeper/recurring.mjs, so the two are separate fallbacks for
+// each other: if the local settle keeper fails, this settle
+// mode still settles, and if the local create keeper fails,
+// this create mode still creates.
 //
 // Prices come from CoinGecko, never from an on-chain oracle. The
 // keeper fetches CoinGecko prices off chain and posts them on
@@ -18,7 +32,8 @@
 // more favourable price.
 //
 // This is a port of keeper/recurring.mjs, with two serverless
-// changes, both required by the 30 second cron-job.org timeout:
+// changes, both required by the 25 second pass budget below
+// (the Vercel function times out after 30 seconds):
 //   1. The whole pass has a 25 second budget. A transaction
 //      that is sent but not confirmed in time is reported as
 //      pending, and the next 5 minute pass retries inside the
@@ -42,10 +57,15 @@
 // the first seconds after a close. It never creates markets,
 // and it settles every market inside the 600 second program
 // window, not only just-closed ones: the caller can start late,
-// and the window is the real bound. A second cron-job.org job,
-// "Agora settle", calls it every 30 minutes at :00 and :30 WAT,
-// which covers every close: 30m at :00 and :30, 1h, 4h and 1d
-// at :00.
+// and the window is the real bound.
+//
+// Create-only mode: POST /api/keeper?mode=create, or POST with
+// JSON body {"mode":"create"}. It never settles. It creates the
+// current markets, pre-creates the next 30m, 1h and 4h markets
+// 5 minutes before close, and posts live prices, skipping the
+// posts in the first two minutes after a close so a live price
+// can never overwrite a close price the settle keeper is about
+// to resolve against.
 //
 // The keypair comes from a server only env var,
 // DEPLOY_WALLET_SECRET, holding the base58 secret key, never a
@@ -89,7 +109,7 @@ const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || '';
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
-// Whole pass budget, under cron-job.org's 30 second cap.
+// Whole pass budget, under the 30 second Vercel cap.
 const PASS_BUDGET_MS = 25_000;
 // Settle-only mode. A settle pass only handles markets that
 // closed in the last 45 seconds. 45, not 30: the job fires at
@@ -732,7 +752,7 @@ export default async function handler(req: any, res: any): Promise<void> {
   } catch {
     reqMode = '';
   }
-  const mode = reqMode === 'settle' ? 'settle' : 'full';
+  const mode = reqMode === 'settle' ? 'settle' : reqMode === 'create' ? 'create' : 'full';
 
   const logs: any[] = [];
   const created: any[] = [];
@@ -1074,8 +1094,8 @@ export default async function handler(req: any, res: any): Promise<void> {
       // the close price. It settles every market inside the 600
       // second program window, not only just-closed ones: the
       // caller can start late, and the window is the real bound.
-      // cron-job.org may start a job a few seconds early: if the
-      // next close is less than 10 seconds away, wait until 2
+      // The caller may start a few seconds early: if the next
+      // close is less than 10 seconds away, wait until 2
       // seconds after it, so the pass settles the market that
       // just closed instead of no-op-ing on the previous one.
       let settleNow = now;
@@ -1094,12 +1114,19 @@ export default async function handler(req: any, res: any): Promise<void> {
       await ensureConfig(connection, keeper);
       await settleClosingMarkets(connection, keeper, allSeries, settleNow);
     } else {
-      // Full pass, 8 Dec 2026: settle first, create second, post
-      // live prices last. At the 20:00 UTC triple roll the old
-      // order (post, create, settle) settled only 49 of 120
-      // closing markets before the 600 second window closed.
+      // Full pass, 8 Dec 2026, and create-only pass: settle
+      // first, create second, post live prices last, except
+      // create mode never settles. At the 20:00 UTC triple roll
+      // the old order (post, create, settle) settled only 49
+      // of 120 closing markets before the 600 second window
+      // closed. The two modes are separate keepers: a create
+      // failure can never block a settle, and a settle failure
+      // can never block a create, because they never run in
+      // the same invocation.
       await ensureConfig(connection, keeper);
-      await settleClosingMarkets(connection, keeper, allSeries, now);
+      if (mode !== 'create') {
+        await settleClosingMarkets(connection, keeper, allSeries, now);
+      }
       const livePrices = await fetchLivePricesForSeries(allSeries);
       // Existence check for every current market and every next
       // short market near close, in batched reads: 160
@@ -1136,8 +1163,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       } catch (e: any) {
         // A failed existence read must never turn into blind
         // creates: without the read every market looks missing.
-        // Skip creates this pass; the settle phase already ran,
-        // and the next pass retries.
+        // Skip creates this pass; the next create pass retries.
         readFailed = true;
         errors.push(`create phase skipped, market existence read failed: ${String(e && e.message ? e.message : e)}`);
       }
@@ -1178,21 +1204,29 @@ export default async function handler(req: any, res: any): Promise<void> {
         });
       }
       // Post live prices last, one per asset, in parallel, so a
-      // slow post can never delay a settle. Rotated per pass, 8
-      // Dec 2026: with 40 assets and a 25 second budget a pass
-      // posts about 10 prices, so a fixed order would re-post
-      // the same first assets every pass and starve the rest.
+      // slow post can never delay a settle. Never post in the
+      // first two minutes after a close: a live price posted
+      // between the settle keeper's close price post and its
+      // resolve would overwrite the close price the resolve
+      // reads. Rotated per pass, 8 Dec 2026: with 40 assets
+      // and a 25 second budget a pass posts about 10 prices,
+      // so a fixed order would re-post the same first assets
+      // every pass and starve the rest.
       const uniqueAssets = [...new Set(allSeries.map((s) => s.asset))];
-      await runSharded(rotate(uniqueAssets), SETTLE_CONCURRENCY, async (asset) => {
-        if (timeLeft() < 8000) return;
-        const priceUsd = livePrices.get(asset);
-        if (priceUsd === undefined) {
-          skipped.push({ asset, action: 'no live price, price not posted' });
-          return;
-        }
-        const price = await postLivePrice(connection, keeper, asset, priceUsd);
-        if (price === null) livePrices.delete(asset);
-      });
+      if (now % 1800 < 120) {
+        log({ action: 'live price posts skipped, close just happened, settle keeper owns the price accounts right now' });
+      } else {
+        await runSharded(rotate(uniqueAssets), SETTLE_CONCURRENCY, async (asset) => {
+          if (timeLeft() < 8000) return;
+          const priceUsd = livePrices.get(asset);
+          if (priceUsd === undefined) {
+            skipped.push({ asset, action: 'no live price, price not posted' });
+            return;
+          }
+          const price = await postLivePrice(connection, keeper, asset, priceUsd);
+          if (price === null) livePrices.delete(asset);
+        });
+      }
     }
   } catch (e: any) {
     errors.push(String(e && e.message ? e.message : e));

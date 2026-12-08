@@ -56,22 +56,34 @@ import { ed25519 } from '@noble/curves/ed25519';
 // pass: fetch one close price per asset, post it, send every
 // Resolve for that asset at once.
 //
-// Order of a full pass, 8 Dec 2026, after the 20:00 UTC triple
-// roll settled only 49 of 120 closing markets: settle first,
-// create second, post live prices last. At a rollover the pass
-// used to create about 120 new markets before settling any
-// closing one, one transaction at a time, and the 600 second
-// settle window closed while it was still creating. Now the
-// settle phase runs before any create, in parallel shards,
-// house first, then Tier crypto, then stocks, several
-// transactions in flight at once. The create phase then
-// pre-creates the next 30m, 1h and 4h markets 5 minutes before
-// close, so at close the pass only has to settle. Live price
-// posts go last, in parallel, so a slow post can never delay
-// a settle. Reads are batched with getMultipleAccountsInfo and
-// every RPC call retries on 429 or fetch failure, so one
-// transient failure never kills the pass the way the 21:16 WAT
-// run died on a single getAccountInfo fetch failure.
+// Two separate keepers, not one pass doing everything.
+//   Settle keeper: node keeper/recurring.mjs --settle-only.
+//   Runs at :00 and :30, ahead of anything else. It never
+//   creates markets. It settles every market that closed inside
+//   the 600 second program window, in parallel shards, house
+//   first, then Tier crypto, then stocks.
+//   Create keeper: node keeper/recurring.mjs --create-only.
+//   Runs every 5 minutes, offset 3 minutes after the half
+//   hour, so it never starts on a close. It creates the current
+//   markets, pre-creates the next 30m, 1h and 4h markets 5
+//   minutes before close, and posts live prices. It never
+//   settles, so a create failure can never block a settle and
+//   a settle failure can never block a create: they run in
+//   separate processes on separate crons. Each keeper catches
+//   its own errors per market and retries every RPC call, so
+//   one fetch failure never kills a pass, the bug that killed
+//   the 21:16, 21:21 and 21:26 WAT passes three in a row.
+//   The full pass (no flag) still runs both in order for manual
+//   use, but no cron runs it. The Vercel keeper is the same
+//   split in api/keeper.ts (?mode=settle, ?mode=create), so the
+//   local and Vercel keepers are separate fallbacks for each
+//   other: if the local settle keeper fails, the Vercel settle
+//   job still settles, and if the local create keeper fails,
+//   the Vercel create job still creates.
+//   One shared-account rule: the create keeper never posts a
+//   live price in the first two minutes after a close, so a
+//   live price can never overwrite a close price the settle
+//   keeper is about to resolve against.
 //
 // Helius RPC: the keeper uses HELIUS_API_KEY from the
 // environment or hidden_files/helius-rpc-url.txt when set, and
@@ -1015,36 +1027,27 @@ async function loadAllSeries() {
 // must never kill the pass, so settleAsset catches its own
 // post/resolve errors and logs them, matching api/keeper.ts.
 
-async function main() {
-  const dryRun = process.argv.includes('--dry-run');
-  const settleOnly = process.argv.includes('--settle-only');
-  const now = Math.floor(Date.now() / 1000);
-  const connection = new Connection(RPC_URL, 'confirmed');
-  const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
-  const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
-  const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
-  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, now });
+// True in the first two minutes after a 30 minute boundary,
+// while the settle keeper may still be posting close prices.
+// The create keeper must not post live prices then: a live
+// price posted between the settle keeper's close price post
+// and its resolve would overwrite the close price the resolve
+// reads. Creates are unaffected, they write new market
+// accounts, not the price account. The next create pass posts
+// the prices instead.
+function tooSoonAfterClose(now) {
+  return now % 1800 < 120;
+}
 
-  if (settleOnly) {
-    const { allSeries } = await loadAllSeries();
-    await settleOnlyPass(connection, keeper, dryRun, allSeries);
-    return;
-  }
-
-  await ensureConfig(connection, keeper, dryRun);
-  const { allSeries } = await loadAllSeries();
-
-  // Phase 1, settle first. Every closing market in the 600
-  // second window settles before a single new market is
-  // created, in parallel shards, house first, then Tier
-  // crypto, then stocks.
-  const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun);
-  log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
-
-  // Phase 2, create. Live price per asset, fetched once per
-  // pass in bulk. A missing price skips only that asset's
-  // series, so a stale price never stops the other assets'
-  // markets.
+// The create keeper's work: create the current markets and
+// pre-create the next short ones, then post live prices. Every
+// create catches its own error and every RPC read retries, so
+// one bad market or one failed fetch never kills the pass.
+// Returns the live prices fetched, for the price post phase.
+async function createPhase(connection, keeper, allSeries, now, dryRun) {
+  // Live price per asset, fetched once per pass in bulk. A
+  // missing price skips only that asset's series, so a stale
+  // price never stops the other assets' markets.
   const prices = await fetchLivePricesForSeries(allSeries);
   for (const asset of ['SOL', 'ETH', 'BTC']) {
     if (prices.has(asset)) log({ asset, livePriceUsd: prices.get(asset), thresholdUsd: thresholdForAsset(asset, prices.get(asset)) });
@@ -1079,7 +1082,7 @@ async function main() {
     // creates: without the read every market looks missing and
     // the pass would fire a create at each one, failing on the
     // ones that already exist. Skip creates this pass instead;
-    // the settle phase already ran, and the next pass retries.
+    // the next create pass retries.
     log({ action: 'create phase skipped, market existence read failed', error: String(e && e.message ? e.message : e) });
     createReadFailed = true;
     existingInfos = [];
@@ -1134,9 +1137,18 @@ async function main() {
     }
   });
   log({ action: 'create phase done', created: created.length, failed: createFailed.length, createdIds: created.map((m) => m.id) });
+  return { created, createFailed, prices };
+}
 
-  // Phase 3, post live prices last, one per asset, in
-  // parallel, so a slow post can never delay a settle.
+// Post one live price per asset, in parallel. Skipped when a
+// close just happened, see tooSoonAfterClose, so a live price
+// can never overwrite a close price the settle keeper is
+// about to resolve against.
+async function postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun) {
+  if (tooSoonAfterClose(now)) {
+    log({ action: 'live price posts skipped, close just happened, settle keeper owns the price accounts right now' });
+    return;
+  }
   const liveAssets = [...new Set(allSeries.map((s) => s.asset))];
   await runSharded(liveAssets, SETTLE_CONCURRENCY, async (asset) => {
     const priceUsd = prices.get(asset);
@@ -1158,6 +1170,44 @@ async function main() {
       log({ asset, action: 'price post failed', error: String(e && e.message ? e.message : e) });
     }
   });
+}
+
+async function main() {
+  const dryRun = process.argv.includes('--dry-run');
+  const settleOnly = process.argv.includes('--settle-only');
+  const createOnly = process.argv.includes('--create-only');
+  const now = Math.floor(Date.now() / 1000);
+  const connection = new Connection(RPC_URL, 'confirmed');
+  const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
+  const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
+  const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
+  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, now });
+
+  // Two separate keepers, two separate processes, two separate
+  // crons. The settle keeper only settles, the create keeper
+  // only creates and posts live prices. A create failure can
+  // never block a settle, and a settle failure can never block
+  // a create, because they never run in the same process. The
+  // full pass below (no flag) still runs both phases in order
+  // for manual use, but no cron runs it.
+  if (settleOnly) {
+    const { allSeries } = await loadAllSeries();
+    await settleOnlyPass(connection, keeper, dryRun, allSeries);
+    return;
+  }
+
+  await ensureConfig(connection, keeper, dryRun);
+  const { allSeries } = await loadAllSeries();
+
+  if (!createOnly) {
+    // Settle phase, only in the full pass. The settle keeper
+    // does this on its own schedule instead.
+    const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun);
+    log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
+  }
+
+  const { prices } = await createPhase(connection, keeper, allSeries, now, dryRun);
+  await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
 
   // No catch-up here: the program cannot settle a market more
   // than 600 seconds after close (see the note where
