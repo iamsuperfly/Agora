@@ -48,11 +48,41 @@ import { ed25519 } from '@noble/curves/ed25519';
 //
 // Settle-only mode: node keeper/recurring.mjs --settle-only [--dry-run].
 // A dedicated pass that runs in the first seconds after a close.
-// It never creates markets, and only handles markets that closed
-// in the last 45 seconds. Older markets are left to the 5 minute
-// pass and CancelStale. Same shape as the Vercel api/keeper.ts
-// ?mode=settle pass: fetch one close price per asset, post it,
-// send every Resolve for that asset at once.
+// It never creates markets, and it settles every market that
+// closed inside the 600 second program window, not only the
+// ones that closed in the last 45 seconds: agent start latency
+// can pass 45 seconds, and the 600 second window is the real
+// bound. Same shape as the Vercel api/keeper.ts ?mode=settle
+// pass: fetch one close price per asset, post it, send every
+// Resolve for that asset at once.
+//
+// Order of a full pass, 8 Dec 2026, after the 20:00 UTC triple
+// roll settled only 49 of 120 closing markets: settle first,
+// create second, post live prices last. At a rollover the pass
+// used to create about 120 new markets before settling any
+// closing one, one transaction at a time, and the 600 second
+// settle window closed while it was still creating. Now the
+// settle phase runs before any create, in parallel shards,
+// house first, then Tier crypto, then stocks, several
+// transactions in flight at once. The create phase then
+// pre-creates the next 30m, 1h and 4h markets 5 minutes before
+// close, so at close the pass only has to settle. Live price
+// posts go last, in parallel, so a slow post can never delay
+// a settle. Reads are batched with getMultipleAccountsInfo and
+// every RPC call retries on 429 or fetch failure, so one
+// transient failure never kills the pass the way the 21:16 WAT
+// run died on a single getAccountInfo fetch failure.
+//
+// Helius RPC: the keeper uses HELIUS_API_KEY from the
+// environment or hidden_files/helius-rpc-url.txt when set, and
+// falls back to the public devnet RPC without it. The key lives
+// in Vercel env only, and the Vercel API does not return
+// sensitive env values (verified 8 Dec 2026: the env read
+// returns no value), so there is no safe route to fetch it into
+// this local keeper without typing it, which is forbidden. The
+// Helius sub-part is blocked on that, and the keeper runs on
+// the public RPC with retry and backoff until a safe route
+// exists. Do not paste a key into any file to work around it.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HELIUS_API_KEY = process.env.HELIUS_API_KEY || (() => {
@@ -82,10 +112,77 @@ const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || (() => {
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
-const SETTLE_FRESH_SECS = 45;
 const SETTLE_WAIT_POLLS = 10;
 const SETTLE_WAIT_MS = 2000;
+// Parallel settle and create: how many transactions may be in
+// flight at once. Different markets use different accounts, so
+// they do not conflict; one asset's post plus its resolves stay
+// ordered inside that asset, see settleAsset.
+const SETTLE_CONCURRENCY = 5;
+// Pre-create the next 30m, 1h and 4h markets when the current
+// epoch closes within this many seconds, so at close the pass
+// only has to settle. 1d is never pre-created: it rolls once a
+// day and its create cost is one market per asset.
+const PRECREATE_SECS = 300;
+const HOUSE_ASSETS = new Set(['SOL', 'ETH', 'BTC']);
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'agora-wallet.json');
+
+// Retry a single RPC call on 429 or a transient fetch failure,
+// with growing backoff. The public devnet RPC rate limits under
+// parallel load, and one 429 must never kill a pass.
+async function withRpcRetry(fn, label, attempts = 5) {
+  let delayMs = 500;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      const retryable = msg.includes('429') || msg.includes('fetch failed')
+        || msg.includes('Too Many Requests') || msg.includes('ECONNRESET')
+        || msg.includes('timed out') || msg.includes('ETIMEDOUT');
+      if (!retryable || i === attempts - 1) throw e;
+      log({ action: 'rpc retry', label, attempt: i + 1, error: msg.slice(0, 200) });
+      await sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, 8000);
+    }
+  }
+}
+
+// Batched account reads, 100 per call, each call retried.
+// web3.js 1.x names this getMultipleAccountsInfo; the 2.x
+// name getMultipleAccounts does not exist here and throws.
+async function getMultipleAccountsSafe(connection, addresses) {
+  const out = [];
+  for (let start = 0; start < addresses.length; start += 100) {
+    const batch = addresses.slice(start, start + 100);
+    const infos = await withRpcRetry(
+      () => connection.getMultipleAccountsInfo(batch),
+      'getMultipleAccountsInfo',
+    );
+    out.push(...infos);
+  }
+  return out;
+}
+
+// Run items through fn with at most concurrency workers in
+// flight. Workers take the next item when they finish, so a
+// slow asset never blocks the rest of its shard.
+async function runSharded(items, concurrency, fn) {
+  const results = [];
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(concurrency, items.length) },
+    async () => {
+      while (next < items.length) {
+        const item = items[next];
+        next += 1;
+        results.push(await fn(item));
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
 
 function log(obj) {
   console.log(JSON.stringify({ at: new Date().toISOString(), ...obj }));
@@ -541,7 +638,16 @@ async function fetchLivePricesForSeries(allSeries) {
 }
 
 async function fetchClosePrice(coingeckoId, closeTs) {
-  const from = closeTs - 120;
+  // Wide range: from 30 minutes before close, not 2 minutes.
+  // A 12 minute span (close minus 2m to close plus 10m) returns
+  // no points at all for some coins right after close (SOL
+  // returned 0 points for 20:28 to 20:40 on 8 Dec 2026), while
+  // the same close queried over 20:00 to 20:40 returns the
+  // 20:30 point. The first point at or after close is still the
+  // price taken, so widening the start changes nothing about
+  // which price settles the market, it only makes the query
+  // return the 5 minute points at all.
+  const from = closeTs - 1800;
   const to = closeTs + 600;
   const data = await coingeckoFetch(
     `/coins/${coingeckoId}/market_chart/range?vs_currency=usd&from=${from}&to=${to}`,
@@ -574,10 +680,23 @@ async function fetchClosePriceStock(symbol, closeTs) {
 }
 
 async function sendAndConfirmHttps(connection, tx, signers, label) {
-  const sig = await connection.sendTransaction(tx, signers);
+  // A send that hits a 429 is retried: Solana dedups a
+  // re-sent identical transaction, so a retry is safe.
+  const sig = await withRpcRetry(
+    () => connection.sendTransaction(tx, signers),
+    `${label} send`,
+  );
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
-    const status = await connection.getSignatureStatus(sig, { searchTransactionHistory: true });
+    let status = null;
+    try {
+      status = await connection.getSignatureStatus(sig, { searchTransactionHistory: true });
+    } catch {
+      // Transient read failure while confirming: wait and poll
+      // again instead of failing the transaction.
+      await sleep(1000);
+      continue;
+    }
     const result = status?.value;
     if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
       if (result.err) throw new Error(`${label} failed on chain`);
@@ -591,7 +710,7 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
 
 async function ensureConfig(connection, keeper, dryRun) {
   const [config] = configPda();
-  const info = await connection.getAccountInfo(config);
+  const info = await withRpcRetry(() => connection.getAccountInfo(config), 'getAccountInfo config');
   if (info) return;
   if (dryRun) {
     log({ action: 'would create config' });
@@ -602,33 +721,53 @@ async function ensureConfig(connection, keeper, dryRun) {
   log({ action: 'config created', signature: sig });
 }
 
-async function settleOne(connection, keeper, series, marketId, closeTs, dryRun) {
-  const [market] = marketPda(keeper.publicKey, marketId);
-  const info = await connection.getAccountInfo(market);
-  if (!info) {
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'no market account' });
-    return;
-  }
-  const decoded = decodeMarket(info.data);
-  if (decoded.status !== 0) {
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'already settled' });
-    return;
-  }
+// Close price for one asset at one close, cached per pass.
+// All durations that close at the same time share one fetch:
+// at a triple roll the 30m, 1h and 4h markets of one asset
+// close together, so one chart fetch serves three markets.
+// Only a found price is cached; a miss is fetched again on
+// the next poll, while CoinGecko indexes the close.
+async function fetchClosePriceCached(cache, series, closeTs) {
+  const key = `${series.asset}:${closeTs}`;
+  if (cache.has(key)) return cache.get(key);
+  const close = series.assetClass === 'stocks'
+    ? await fetchClosePriceStock(series.asset, closeTs)
+    : await fetchClosePrice(series.coingeckoId, closeTs);
+  if (close) cache.set(key, close);
+  return close;
+}
+
+// Settle every closing market of one asset at one close.
+// One close price is fetched and posted once, then that
+// asset's resolves go out in parallel: resolves only read the
+// price account and write different market accounts, so they
+// do not conflict. A resolve is only counted as settled after
+// an on-chain re-read shows status 1.
+async function settleAsset(connection, keeper, group, dryRun, closeCache) {
+  const { asset, closeTs, list } = group;
+  const series = list[0].series;
+  const settled = [];
+  const failed = [];
+  const skipped = [];
   let close = null;
   for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
-    close = series.assetClass === 'stocks'
-      ? await fetchClosePriceStock(series.asset, closeTs)
-      : await fetchClosePrice(series.coingeckoId, closeTs);
+    close = await fetchClosePriceCached(closeCache, series, closeTs);
     if (close) break;
     await sleep(SETTLE_WAIT_MS);
   }
   if (!close) {
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'close price not ready' });
-    return;
+    for (const c of list) {
+      log({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
+      skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
+    }
+    return { settled, failed, skipped };
   }
   if (dryRun) {
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'would resolve', closeTs, priceUsd: close.priceUsd, priceTs: close.priceTs });
-    return;
+    for (const c of list) {
+      log({ series: c.series.label, asset, id: c.marketId, action: 'would resolve', closeTs, priceUsd: close.priceUsd, priceTs: close.priceTs });
+      skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'would resolve' });
+    }
+    return { settled, failed, skipped };
   }
   const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
   // A failed post or resolve must never kill the pass: log it
@@ -637,17 +776,129 @@ async function settleOne(connection, keeper, series, marketId, closeTs, dryRun) 
   // cannot be settled at all (see the note where settleCatchUp
   // used to be), so retrying it forever would only burn fees.
   try {
-    const postTx = new Transaction().add(postPriceIx(keeper.publicKey, series.asset, priceMicroUsd, close.priceTs));
-    await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${series.asset}`);
-    const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, series.asset));
-    const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${series.asset}`);
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'resolved', signature: sig, priceUsd: close.priceUsd });
+    const postTx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
+    await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${asset}`);
   } catch (e) {
-    log({ series: series.label, asset: series.asset, id: marketId, action: 'settle failed', error: String(e && e.message ? e.message : e) });
-    return;
+    for (const c of list) {
+      log({ series: c.series.label, asset, id: c.marketId, action: 'settle failed', error: String(e && e.message ? e.message : e) });
+      failed.push({ series: c.series.label, asset, id: c.marketId, action: 'close price post failed', error: String(e && e.message ? e.message : e) });
+    }
+    return { settled, failed, skipped };
   }
-  await refreshSupabaseBets(keeper, market);
-  await refreshSupabaseMultis(keeper, market);
+  const outcomes = await Promise.all(list.map(async (c) => {
+    const [market] = marketPda(keeper.publicKey, c.marketId);
+    try {
+      const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, asset));
+      const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${asset}`);
+      // Verify on chain before claiming a settle: status 1.
+      const info = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle ${asset} ${c.marketId}`);
+      const decoded = info ? decodeMarket(info.data) : null;
+      if (!decoded || decoded.status !== 1) {
+        log({ series: c.series.label, asset, id: c.marketId, action: 'settle not verified', signature: sig, status: decoded ? decoded.status : null });
+        return { kind: 'failed', item: { series: c.series.label, asset, id: c.marketId, action: 'resolve sent but status not 1 on chain', signature: sig } };
+      }
+      log({ series: c.series.label, asset, id: c.marketId, action: 'resolved', signature: sig, priceUsd: close.priceUsd, winningSide: decoded.winningSide });
+      await refreshSupabaseBets(keeper, market);
+      await refreshSupabaseMultis(keeper, market);
+      return { kind: 'settled', item: { series: c.series.label, asset, id: c.marketId, signature: sig, priceUsd: close.priceUsd, winningSide: decoded.winningSide } };
+    } catch (e) {
+      log({ series: c.series.label, asset, id: c.marketId, action: 'settle failed', error: String(e && e.message ? e.message : e) });
+      return { kind: 'failed', item: { series: c.series.label, asset, id: c.marketId, action: 'settle failed', error: String(e && e.message ? e.message : e) } };
+    }
+  }));
+  for (const o of outcomes) {
+    if (o.kind === 'settled') settled.push(o.item);
+    else failed.push(o.item);
+  }
+  return { settled, failed, skipped };
+}
+
+// Settle every market that closed inside the 600 second
+// program window, in parallel shards: house first, then Tier
+// crypto, then stocks. Each shard runs up to
+// SETTLE_CONCURRENCY assets at once; inside one asset the
+// close price is posted once and its resolves run together.
+// The candidate list is read in two batched calls instead of
+// 160 sequential reads. Returns the settled, failed and
+// skipped lists, so the caller can report exact market ids.
+async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun) {
+  const result = { settled: [], failed: [], skipped: [] };
+  const candidates = [];
+  for (const s of allSeries) {
+    const epoch = Math.floor(now / s.seconds);
+    const closeTs = epoch * s.seconds;
+    if (now < closeTs) continue;
+    if (now - closeTs > SETTLE_WINDOW_SECS) continue;
+    candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
+  }
+  if (candidates.length === 0) {
+    log({ action: 'settle phase, no closing markets in window' });
+    return result;
+  }
+  let infos;
+  try {
+    infos = await getMultipleAccountsSafe(
+      connection,
+      candidates.map((c) => marketPda(keeper.publicKey, c.marketId)[0]),
+    );
+  } catch (e) {
+    log({ action: 'settle phase, market read failed', error: String(e && e.message ? e.message : e) });
+    for (const c of candidates) result.failed.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'market read failed' });
+    return result;
+  }
+  const open = [];
+  candidates.forEach((c, i) => {
+    const info = infos[i];
+    if (!info) {
+      result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
+      return;
+    }
+    const decoded = decodeMarket(info.data);
+    if (decoded.status !== 0) {
+      result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
+      return;
+    }
+    open.push(c);
+  });
+  if (open.length === 0) {
+    log({ action: 'settle phase, no open closing markets' });
+    return result;
+  }
+  const groups = new Map();
+  for (const c of open) {
+    const key = `${c.series.asset}:${c.closeTs}`;
+    if (!groups.has(key)) groups.set(key, { asset: c.series.asset, closeTs: c.closeTs, list: [] });
+    groups.get(key).list.push(c);
+  }
+  const ordered = [...groups.values()];
+  const houseOrder = ['SOL', 'ETH', 'BTC'];
+  const rankOf = (g) => {
+    if (HOUSE_ASSETS.has(g.asset)) return 0;
+    return g.list[0].series.assetClass === 'stocks' ? 2 : 1;
+  };
+  // Stable sort: house first in SOL, ETH, BTC order, then Tier
+  // crypto in lock order, then stocks in lock order.
+  ordered.sort((a, b) => {
+    const r = rankOf(a) - rankOf(b);
+    if (r !== 0) return r;
+    if (rankOf(a) === 0) return houseOrder.indexOf(a.asset) - houseOrder.indexOf(b.asset);
+    return 0;
+  });
+  const closeCache = new Map();
+  const shardNames = ['house', 'tier crypto', 'stocks'];
+  for (let shard = 0; shard < 3; shard++) {
+    const shardGroups = ordered.filter((g) => rankOf(g) === shard);
+    if (shardGroups.length === 0) continue;
+    log({ action: 'settle shard start', shard: shardNames[shard], assets: shardGroups.length, markets: shardGroups.reduce((n, g) => n + g.list.length, 0) });
+    const shardResults = await runSharded(shardGroups, SETTLE_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache));
+    for (const r of shardResults) {
+      result.settled.push(...r.settled);
+      result.failed.push(...r.failed);
+      result.skipped.push(...r.skipped);
+    }
+    log({ action: 'settle shard done', shard: shardNames[shard], settled: shardResults.reduce((n, r) => n + r.settled.length, 0), failed: shardResults.reduce((n, r) => n + r.failed.length, 0) });
+  }
+  return result;
 }
 
 async function refreshSupabaseBets(keeper, marketAddress) {
@@ -712,13 +963,11 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries) {
       settleNow = Math.floor(Date.now() / 1000);
     }
   }
-  for (const s of allSeries) {
-    const epoch = Math.floor(settleNow / s.seconds);
-    const closeTs = epoch * s.seconds;
-    if (settleNow - closeTs > SETTLE_FRESH_SECS) continue;
-    const marketId = s.baseId + epoch - 1;
-    await settleOne(connection, keeper, s, marketId, closeTs, dryRun);
-  }
+  // No fresh-only gate: the pass settles every market inside
+  // the 600 second program window, so a late start still
+  // settles the rollover it was scheduled for.
+  const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun);
+  log({ action: 'settle-only pass done', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
 }
 
 // The full series for this pass: the old 12 plus four series
@@ -763,7 +1012,7 @@ async function loadAllSeries() {
 // must accept a close price posted late, or Resolve must take
 // the price as an argument instead of reading the posted price
 // account. Until then there is no catch-up, and a failed settle
-// must never kill the pass, so settleOne catches its own
+// must never kill the pass, so settleAsset catches its own
 // post/resolve errors and logs them, matching api/keeper.ts.
 
 async function main() {
@@ -773,7 +1022,7 @@ async function main() {
   const connection = new Connection(RPC_URL, 'confirmed');
   const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
   const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
-  const balance = await connection.getBalance(keeper.publicKey);
+  const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
   log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, now });
 
   if (settleOnly) {
@@ -785,93 +1034,130 @@ async function main() {
   await ensureConfig(connection, keeper, dryRun);
   const { allSeries } = await loadAllSeries();
 
-  // Live price per asset, fetched once per pass in bulk. A
-  // missing price skips only that asset's series, so a stale
-  // price never stops the other assets' markets.
+  // Phase 1, settle first. Every closing market in the 600
+  // second window settles before a single new market is
+  // created, in parallel shards, house first, then Tier
+  // crypto, then stocks.
+  const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun);
+  log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
+
+  // Phase 2, create. Live price per asset, fetched once per
+  // pass in bulk. A missing price skips only that asset's
+  // series, so a stale price never stops the other assets'
+  // markets.
   const prices = await fetchLivePricesForSeries(allSeries);
-  // One posted price per asset, not one per series: SOL, ETH
-  // and BTC each have four series sharing one price account.
-  const postedAssets = new Set();
-  for (const series of allSeries) {
-    const priceUsd = prices.get(series.asset);
-    if (priceUsd === undefined) {
-      log({ series: series.label, asset: series.asset, action: 'live price unavailable, skipping this asset' });
-      continue;
-    }
-    if (postedAssets.has(series.asset)) continue;
-    postedAssets.add(series.asset);
-    if (!dryRun) {
-      const priceMicroUsd = Math.round(priceUsd * 1_000_000);
-      const priceTs = Math.floor(Date.now() / 1000);
-      try {
-        const tx = new Transaction().add(postPriceIx(keeper.publicKey, series.asset, priceMicroUsd, priceTs));
-        const sig = await sendAndConfirmHttps(connection, tx, [keeper], `post price ${series.asset}`);
-        log({ action: 'price posted', asset: series.asset, priceUsd, signature: sig });
-      } catch (e) {
-        log({ asset: series.asset, action: 'price post failed', error: String(e && e.message ? e.message : e) });
-        prices.delete(series.asset);
-      }
-    } else {
-      log({ asset: series.asset, action: 'would post price', priceUsd });
-    }
-  }
   for (const asset of ['SOL', 'ETH', 'BTC']) {
     if (prices.has(asset)) log({ asset, livePriceUsd: prices.get(asset), thresholdUsd: thresholdForAsset(asset, prices.get(asset)) });
   }
   log({ series: allSeries.map((s) => `${s.label}:${s.baseId}:mode${s.mode}:${s.asset}`) });
 
+  // Existence of every current market and every next short
+  // market near close, in batched reads instead of 160
+  // sequential reads.
+  const createJobs = [];
+  const checkList = [];
   for (const series of allSeries) {
-    const priceUsd = prices.get(series.asset);
-    if (priceUsd === undefined) {
-      log({ series: series.label, asset: series.asset, action: 'skip, live price unavailable for this asset' });
-      continue;
-    }
-    const thresholdUsd = thresholdForAsset(series.asset, priceUsd);
     const epoch = Math.floor(now / series.seconds);
     const id = series.baseId + epoch;
     const closeTs = (epoch + 1) * series.seconds;
+    checkList.push({ kind: 'current', series, marketId: id, closeTs, address: marketPda(keeper.publicKey, id)[0] });
+    // Pre-create: the next 30m, 1h and 4h market, when the
+    // current epoch closes within 5 minutes. At close the pass
+    // then only has to settle. 1d is never pre-created.
+    if (series.seconds <= 14400 && closeTs - now <= PRECREATE_SECS) {
+      const nextId = series.baseId + epoch + 1;
+      const nextClose = (epoch + 2) * series.seconds;
+      checkList.push({ kind: 'precreate', series, marketId: nextId, closeTs: nextClose, address: marketPda(keeper.publicKey, nextId)[0] });
+    }
+  }
+  let existingInfos;
+  let createReadFailed = false;
+  try {
+    existingInfos = await getMultipleAccountsSafe(connection, checkList.map((c) => c.address));
+  } catch (e) {
+    // A failed existence read must never turn into blind
+    // creates: without the read every market looks missing and
+    // the pass would fire a create at each one, failing on the
+    // ones that already exist. Skip creates this pass instead;
+    // the settle phase already ran, and the next pass retries.
+    log({ action: 'create phase skipped, market existence read failed', error: String(e && e.message ? e.message : e) });
+    createReadFailed = true;
+    existingInfos = [];
+  }
+  if (!createReadFailed) {
+    checkList.forEach((c, i) => {
+      if (existingInfos[i]) {
+        const m = decodeMarket(existingInfos[i].data);
+        log({ series: c.series.label, id: c.marketId, action: c.kind === 'precreate' ? 'pre-created market exists' : 'exists', status: m.status, closeTs: Number(m.closeTs) });
+        return;
+      }
+      if (c.kind === 'current' && c.closeTs <= now + 600) {
+        log({ series: c.series.label, id: c.marketId, action: 'skip, less than 10 minutes left in this epoch, next epoch will be created' });
+        return;
+      }
+      const priceUsd = prices.get(c.series.asset);
+      if (priceUsd === undefined) {
+        log({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'skip, live price unavailable for this asset' });
+        return;
+      }
+      createJobs.push(c);
+    });
+  }
+  // Creates are independent accounts, so they run in parallel,
+  // house first, then Tier crypto, then stocks.
+  const createRank = (c) => {
+    if (HOUSE_ASSETS.has(c.series.asset)) return 0;
+    return c.series.assetClass === 'stocks' ? 2 : 1;
+  };
+  createJobs.sort((a, b) => createRank(a) - createRank(b));
+  const created = [];
+  const createFailed = [];
+  await runSharded(createJobs, SETTLE_CONCURRENCY, async (c) => {
+    const series = c.series;
+    const priceUsd = prices.get(series.asset);
+    const thresholdUsd = thresholdForAsset(series.asset, priceUsd);
     const question = `Will ${series.asset} close above $${thresholdTextForAsset(series.asset, thresholdUsd)} in ${series.label}?`;
-    const [market] = marketPda(keeper.publicKey, id);
-    const info = await connection.getAccountInfo(market);
-    if (info) {
-      const m = decodeMarket(info.data);
-      log({ series: series.label, id, action: 'exists', status: m.status, closeTs: Number(m.closeTs) });
-    } else if (closeTs <= now + 600) {
-      log({ series: series.label, id, action: 'skip, less than 10 minutes left in this epoch, next epoch will be created' });
-    } else if (dryRun) {
-      log({ series: series.label, id, mode: series.mode, action: 'would create', question, closeTs });
-    } else {
+    if (dryRun) {
+      log({ series: series.label, id: c.marketId, mode: series.mode, action: c.kind === 'precreate' ? 'would pre-create' : 'would create', question, closeTs: c.closeTs });
+      return;
+    }
+    try {
       const tx = new Transaction().add(
-        createMarketIx(keeper.publicKey, id, question, BigInt(Math.round(thresholdUsd * 1000000)), closeTs, series.mode, series.sigmaBps ?? 0, series.asset),
+        createMarketIx(keeper.publicKey, c.marketId, question, BigInt(Math.round(thresholdUsd * 1000000)), c.closeTs, series.mode, series.sigmaBps ?? 0, series.asset),
       );
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], 'CreateMarket');
-      log({ series: series.label, id, action: 'created', question, closeTs, signature: sig });
+      log({ series: series.label, id: c.marketId, action: c.kind === 'precreate' ? 'pre-created' : 'created', question, closeTs: c.closeTs, signature: sig });
+      created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: sig, threshold: thresholdUsd, precreated: c.kind === 'precreate' });
+    } catch (e) {
+      log({ series: series.label, asset: series.asset, id: c.marketId, action: 'create failed', error: String(e && e.message ? e.message : e) });
+      createFailed.push({ series: series.label, asset: series.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
     }
+  });
+  log({ action: 'create phase done', created: created.length, failed: createFailed.length, createdIds: created.map((m) => m.id) });
 
-    const prevEpoch = epoch - 1;
-    const prevId = series.baseId + prevEpoch;
-    const prevClose = (prevEpoch + 1) * series.seconds;
-    const [prevMarket] = marketPda(keeper.publicKey, prevId);
-    const prevInfo = await connection.getAccountInfo(prevMarket);
-    if (!prevInfo) {
-      log({ series: series.label, id: prevId, action: 'previous market does not exist, nothing to settle' });
-      continue;
-    }
-    const prev = decodeMarket(prevInfo.data);
-    if (prev.status !== 0) {
-      log({ series: series.label, id: prevId, action: 'previous market already settled', status: prev.status });
-      continue;
-    }
-    if (now < Number(prev.closeTs) || now > Number(prev.closeTs) + SETTLE_WINDOW_SECS) {
-      log({ series: series.label, id: prevId, action: 'previous market not in settle window', closeTs: Number(prev.closeTs) });
-      continue;
+  // Phase 3, post live prices last, one per asset, in
+  // parallel, so a slow post can never delay a settle.
+  const liveAssets = [...new Set(allSeries.map((s) => s.asset))];
+  await runSharded(liveAssets, SETTLE_CONCURRENCY, async (asset) => {
+    const priceUsd = prices.get(asset);
+    if (priceUsd === undefined) {
+      log({ asset, action: 'live price unavailable, skipping this asset' });
+      return;
     }
     if (dryRun) {
-      log({ series: series.label, id: prevId, action: 'would resolve' });
-      continue;
+      log({ asset, action: 'would post price', priceUsd });
+      return;
     }
-    await settleOne(connection, keeper, series, prevId, prevClose, dryRun);
-  }
+    try {
+      const priceMicroUsd = Math.round(priceUsd * 1_000_000);
+      const priceTs = Math.floor(Date.now() / 1000);
+      const tx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, priceTs));
+      const sig = await sendAndConfirmHttps(connection, tx, [keeper], `post price ${asset}`);
+      log({ action: 'price posted', asset, priceUsd, signature: sig });
+    } catch (e) {
+      log({ asset, action: 'price post failed', error: String(e && e.message ? e.message : e) });
+    }
+  });
 
   // No catch-up here: the program cannot settle a market more
   // than 600 seconds after close (see the note where

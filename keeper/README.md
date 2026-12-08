@@ -18,6 +18,10 @@ Id = base + floor(now / duration). Close = (epoch + 1) * duration, aligned to UT
 
 The id is deterministic, so a second run can never create a duplicate: the keeper checks if the market account already exists and skips it. It also tries to resolve the previous epoch market if it is open, past close, and still inside the 10 minute settle window. Resolve failures are logged and ignored, the next pass tries again while the window is open. A market is only created if at least 10 minutes are left before its close, so a late first run skips that epoch instead of creating a market with only a few minutes to bet.
 
+Order of a full pass, 8 Dec 2026: settle first, create second, post live prices last. The settle phase runs before any create, in parallel shards, house first, then Tier crypto, then stocks, several transactions in flight at once. The create phase pre-creates the next 30m, 1h and 4h markets 5 minutes before close, so at close the pass only has to settle. Live price posts go last, in parallel. Market reads are batched and every RPC call retries on 429 or fetch failure, so one transient failure never kills the pass. A separate settle-only pass (`node recurring.mjs --once --settle-only`) runs at :00 and :30, ahead of the create pass, and settles every market inside the 600 second program window.
+
+The keeper uses HELIUS_API_KEY from the environment or hidden_files/helius-rpc-url.txt when set, and falls back to the public devnet RPC without it. The Vercel API does not return sensitive env values, so there is no safe route to fetch the Helius key into this local keeper without typing it; do not paste a key into any file to work around it.
+
 Creator is the deploy wallet, H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9. The keeper signs with hidden_files/agora-deploy-wallet.json, which is gitignored and never pushed. Never log that file, never share it.
 
 ## Cost
