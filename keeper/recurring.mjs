@@ -631,11 +631,21 @@ async function settleOne(connection, keeper, series, marketId, closeTs, dryRun) 
     return;
   }
   const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
-  const postTx = new Transaction().add(postPriceIx(keeper.publicKey, series.asset, priceMicroUsd, close.priceTs));
-  await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${series.asset}`);
-  const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, series.asset));
-  const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${series.asset}`);
-  log({ series: series.label, asset: series.asset, id: marketId, action: 'resolved', signature: sig, priceUsd: close.priceUsd });
+  // A failed post or resolve must never kill the pass: log it
+  // and move on, matching api/keeper.ts. The pass runs again in
+  // 5 minutes, and a market whose 600 second window has passed
+  // cannot be settled at all (see the note where settleCatchUp
+  // used to be), so retrying it forever would only burn fees.
+  try {
+    const postTx = new Transaction().add(postPriceIx(keeper.publicKey, series.asset, priceMicroUsd, close.priceTs));
+    await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${series.asset}`);
+    const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, series.asset));
+    const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${series.asset}`);
+    log({ series: series.label, asset: series.asset, id: marketId, action: 'resolved', signature: sig, priceUsd: close.priceUsd });
+  } catch (e) {
+    log({ series: series.label, asset: series.asset, id: marketId, action: 'settle failed', error: String(e && e.message ? e.message : e) });
+    return;
+  }
   await refreshSupabaseBets(keeper, market);
   await refreshSupabaseMultis(keeper, market);
 }
@@ -732,57 +742,29 @@ async function loadAllSeries() {
   return { allSeries: [...SERIES, ...tier], lockSource, tierCount: tier.length };
 }
 
-// Settle catch-up, 8 Dec 2026: the full pass above only settles
-// the previous epoch of each series, inside a 600 second window.
-// At 160 series about 11 markets close per 5 minute pass, and a
-// slow pass can miss one. A missed crypto market is NOT lost:
-// the program accepts any CoinGecko price whose price_ts is in
-// [close, close+300], and the chart range still has it hours
-// later, so this walk settles open crypto markets a few epochs
-// back. Stocks cannot be caught up this way: their close price
-// is the live RWA price read within 300 seconds of close, after
-// that no valid price exists, so stocks keep the strict window
-// and must settle on the pass right after close. Capped at 10
-// settles per pass so the catch-up never starves the next
-// pass's creates.
-const CATCH_UP_EXTRA_EPOCHS = { 1800: 6, 3600: 4, 14400: 2, 86400: 1 };
-const CATCH_UP_MAX_SETTLES = 10;
-
-async function settleCatchUp(connection, keeper, dryRun, allSeries) {
-  let settled = 0;
-  const now = Math.floor(Date.now() / 1000);
-  for (const series of allSeries) {
-    if (settled >= CATCH_UP_MAX_SETTLES) break;
-    if (series.assetClass === 'stocks') continue;
-    const extra = CATCH_UP_EXTRA_EPOCHS[series.seconds] ?? 0;
-    if (extra === 0) continue;
-    const epoch = Math.floor(now / series.seconds);
-    // Back from 1, not 2: the main loop only settles the
-    // previous epoch inside its 600 second window, so a
-    // previous epoch whose window already passed is skipped
-    // there and must be caught here. Back 1 again is one extra
-    // read per series, and the status check skips a market the
-    // main loop already settled.
-    for (let back = 1; back <= 1 + extra; back += 1) {
-      if (settled >= CATCH_UP_MAX_SETTLES) break;
-      const prevId = series.baseId + epoch - back;
-      const [prevMarket] = marketPda(keeper.publicKey, prevId);
-      const prevInfo = await connection.getAccountInfo(prevMarket);
-      if (!prevInfo) continue;
-      const prev = decodeMarket(prevInfo.data);
-      if (prev.status !== 0) continue;
-      if (now < Number(prev.closeTs)) continue;
-      if (dryRun) {
-        log({ series: series.label, id: prevId, action: 'would resolve (catch-up)' });
-        settled += 1;
-        continue;
-      }
-      await settleOne(connection, keeper, series, prevId, Number(prev.closeTs), dryRun);
-      settled += 1;
-    }
-  }
-  if (settled > 0) log({ action: 'catch-up settles', settled });
-}
+// Settle catch-up REMOVED 8 Dec 2026, same day it was added:
+// it cannot work. The comment below used to say the program
+// accepts any CoinGecko price with price_ts in [close, close+300]
+// and the chart still has it hours later, which is true for the
+// Resolve check alone. But settle posts that price first through
+// PostPrice, and PostPrice rejects any price older than
+// MAX_POSTED_PRICE_AGE_SECS (600 seconds) against the clock
+// (oracle.rs validate_posted_price, state.rs). A close price more
+// than 10 minutes old can never be posted, so no market can be
+// settled more than 600 seconds after close with the current
+// program. The live run at 19:52 UTC proved it: the first
+// catch-up settle threw PostedPriceTooOld (0x8) and, uncaught,
+// killed the whole pass with exit 1. The main loop already
+// settles the previous epoch inside the 600 second window, which
+// is the only settlement the program allows. A market that misses
+// its window stays open until CancelStale, 7 days after close,
+// which refunds bettors. Fixing late settlement needs a program
+// change plus redeploy, not a keeper change: either PostPrice
+// must accept a close price posted late, or Resolve must take
+// the price as an argument instead of reading the posted price
+// account. Until then there is no catch-up, and a failed settle
+// must never kill the pass, so settleOne catches its own
+// post/resolve errors and logs them, matching api/keeper.ts.
 
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
@@ -891,9 +873,10 @@ async function main() {
     await settleOne(connection, keeper, series, prevId, prevClose, dryRun);
   }
 
-  // Crypto catch-up for markets the per-series settle above
-  // missed. Stocks are not caught up, see settleCatchUp.
-  await settleCatchUp(connection, keeper, dryRun, allSeries);
+  // No catch-up here: the program cannot settle a market more
+  // than 600 seconds after close (see the note where
+  // settleCatchUp used to be), so there is nothing to catch up.
+  // A market that misses its window waits for CancelStale.
 }
 
 main().catch((e) => {
