@@ -98,12 +98,23 @@ import {
 } from './lib/share';
 import {
   fetchProfile,
+  loadLocalUsername,
+  saveLocalUsername,
   signIn as signInToAgora,
   signOut as clearSignIn,
   storedSignIn,
+  updateUsername,
   type Session,
   type SignedIn,
 } from './lib/auth';
+import {
+  drawSlipImage,
+  shareSlipImage,
+  slipImageFilename,
+  type SlipImageData,
+  type SlipImageLeg,
+  type SlipImageOutcome,
+} from './lib/slipImage';
 
 // Cash out v3, 5 Dec 2026: a cash out is priced on a live
 // CoinGecko price, posted on chain by the keeper, so its price
@@ -458,6 +469,18 @@ export default function App() {
   // the bottom when the slip clears.
   const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
   const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number } | null>(null);
+  // The legs of the multi slip just placed, kept so the shareable
+  // slip image can show the placed bets, not only the totals.
+  const [confirmedMultiLegs, setConfirmedMultiLegs] = useState<SlipLeg[] | null>(null);
+  // Shareable slip image, SportyBet style, browser only. The
+  // image is drawn on a canvas in the browser and downloaded or
+  // shared from there. It is never uploaded and never saved to
+  // Supabase: Supabase only stores the username and the toggle,
+  // and the bet and slip records themselves.
+  const [usernameInput, setUsernameInput] = useState(() => loadLocalUsername().username);
+  const [showUsernameOnSlip, setShowUsernameOnSlip] = useState(() => loadLocalUsername().showUsername);
+  const [usernameBusy, setUsernameBusy] = useState(false);
+  const [slipImageBusy, setSlipImageBusy] = useState<string | null>(null);
   // Cash out v3, 5 Dec 2026: the age in seconds of the keeper
   // posted CoinGecko price per asset, read from the chain, not
   // from the display price. A fallback display price has age 0
@@ -861,6 +884,19 @@ export default function App() {
       cancelled = true;
     };
   }, [publicKey]);
+
+  // Username from the profile, when the server has one: it
+  // overrides the device copy, so a name set on another device
+  // shows here too. A profile with no username keeps the device
+  // copy, so a name saved before Supabase is set up is not lost.
+  useEffect(() => {
+    if (!signedIn) return;
+    if (signedIn.profile.username) {
+      setUsernameInput(signedIn.profile.username);
+      saveLocalUsername(signedIn.profile.username, signedIn.profile.show_username_on_slip);
+    }
+    setShowUsernameOnSlip(signedIn.profile.show_username_on_slip);
+  }, [signedIn]);
 
   // Sign in to Agora, or sign up on first sign-in. The referral
   // code box is optional, and only counts on a first sign-up.
@@ -1836,6 +1872,143 @@ export default function App() {
     }
   }
 
+  // The name a shared slip image shows, or null for no name.
+  // A username set in the profile shows when the toggle is on.
+  // Otherwise the shortened wallet address shows, so the image
+  // still has a name on it, but never the full address. When
+  // the toggle is off, no name shows at all.
+  function slipDisplayName(): string | null {
+    if (!showUsernameOnSlip) return null;
+    const name = usernameInput.trim();
+    if (name) return `@${name}`;
+    if (!publicKey) return null;
+    const addr = publicKey.toBase58();
+    return `${addr.slice(0, 4)}...${addr.slice(-4)}`;
+  }
+
+  // Save the username: on this device right away, and on the
+  // server in the profiles table when it answers. The server
+  // cannot answer yet, before the profiles migration is applied,
+  // so a failed server save keeps the local copy and says so
+  // plainly, instead of losing the name.
+  async function saveUsername(): Promise<void> {
+    const name = usernameInput.trim();
+    if (name && (name.length < 3 || name.length > 30 || !/^[A-Za-z0-9_]+$/.test(name))) {
+      setNotice('Pick a username, 3 to 30 letters, digits or underscores.');
+      return;
+    }
+    setUsernameBusy(true);
+    try {
+      saveLocalUsername(name, showUsernameOnSlip);
+      const session = sessionRef.current;
+      if (session && publicKey && session.wallet === publicKey.toBase58()) {
+        const saved = await updateUsername(session, name, showUsernameOnSlip);
+        if (saved) {
+          setNotice('Username saved.');
+          return;
+        }
+      }
+      setNotice(name ? 'Username saved on this device, it will sync when Supabase is set up.' : 'Username cleared.');
+    } finally {
+      setUsernameBusy(false);
+    }
+  }
+
+  // Draw a slip image in the browser and share or download it.
+  // The image never goes to Supabase or anywhere else except
+  // the place the user shares it to.
+  async function shareSlipImageNow(data: SlipImageData, key: string): Promise<void> {
+    if (slipImageBusy) return;
+    setSlipImageBusy(key);
+    try {
+      const blob = await drawSlipImage(data);
+      const result = await shareSlipImage(blob, slipImageFilename(data.code ?? null));
+      if (result === 'shared') setNotice('Slip image shared.');
+      else if (result === 'downloaded') setNotice('Slip image downloaded.');
+    } catch {
+      setNotice('Could not make the slip image, try again.');
+    } finally {
+      setSlipImageBusy(null);
+    }
+  }
+
+  // The live slip in the Bet Slip tab, as an image: the placed
+  // picks, their odds, stake and potential payout. It has no
+  // share code yet, because it has not been placed or shared.
+  function liveSlipImageData(): SlipImageData | null {
+    if (displaySlipLegs.length === 0) return null;
+    return {
+      legs: displaySlipLegs.map((l): SlipImageLeg => ({
+        question: l.question,
+        side: l.side === SIDE_YES ? 'Yes' : 'No',
+        odds: l.odds,
+      })),
+      stakeUsdc: multiStakeNum,
+      combinedOdds: slipCombined,
+      payoutUsdc: slipPayout,
+      displayName: slipDisplayName(),
+    };
+  }
+
+  // A settled multi slip from My bets, as an image: every leg
+  // with its result, and the outcome of the whole slip.
+  function multiSlipImageData(
+    row: MultiBetRow,
+    legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[],
+    results: ('pending' | 'won' | 'lost' | 'void')[],
+  ): SlipImageData {
+    const progress = multiProgress(results);
+    const outcome: SlipImageOutcome =
+      row.status === 'claimed' ? 'won'
+      : row.status === 'cashed_out' ? 'cashed_out'
+      : row.status === 'refunded' ? 'refunded'
+      : row.status === 'lost' || progress.anyLost ? 'lost'
+      : progress.allWon ? 'won'
+      : 'open';
+    return {
+      legs: legs.map(({ leg }, i): SlipImageLeg => ({
+        question: `Will ${leg.asset ?? 'SOL'} close above ${formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in ${leg.series}?`,
+        side: leg.side === SIDE_YES ? 'Yes' : 'No',
+        odds: leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? leg.locked_odds_milli / 1000 : null,
+        result: results[i],
+      })),
+      stakeUsdc: row.stake_usdc,
+      combinedOdds: row.combined_odds_milli !== null && row.combined_odds_milli !== undefined ? row.combined_odds_milli / 1000 : null,
+      payoutUsdc: row.payout_usdc ?? row.capped_payout_usdc ?? null,
+      code: multiShareByAddress[row.multi_address]?.code ?? null,
+      outcome,
+      displayName: slipDisplayName(),
+    };
+  }
+
+  // A single bet from My bets, as an image: the one pick, its
+  // result, and the outcome of the bet.
+  function singleBetImageData(
+    row: BetRow,
+    market: ReturnType<typeof decodeMarket>,
+    position: ReturnType<typeof decodePosition>,
+  ): SlipImageData {
+    const won = market.status === 1 && market.winningSide === position.side;
+    const outcome: SlipImageOutcome =
+      row.status === 'cashed_out' ? 'cashed_out'
+      : row.status === 'refunded' || row.status === 'cancelled' ? 'refunded'
+      : market.status === 1 ? (won ? 'won' : 'lost')
+      : 'open';
+    return {
+      legs: [{
+        question: market.question,
+        side: position.side === SIDE_YES ? 'Yes' : 'No',
+        odds: position.lockedOddsMilli > 0 ? position.lockedOddsMilli / 1000 : null,
+        result: row.status === 'cashed_out' ? 'pending' : market.status === 1 ? (won ? 'won' : 'lost') : 'pending',
+      }],
+      stakeUsdc: row.stake_usdc,
+      combinedOdds: position.lockedOddsMilli > 0 ? position.lockedOddsMilli / 1000 : null,
+      payoutUsdc: row.payout_usdc ?? (won && position.lockedOddsMilli > 0 ? cappedPayoutFor(row.stake_usdc, position.lockedOddsMilli / 1000) : null),
+      outcome,
+      displayName: slipDisplayName(),
+    };
+  }
+
   // After a claim lands, tell the server to read the market and
   // the position from the chain and update the saved bet.
   async function refreshSavedBet(targetMarket: ReturnType<typeof decodeMarket>): Promise<void> {
@@ -2476,6 +2649,25 @@ export default function App() {
             {signedIn.profile.referred_by && (
               <p>Signed up with a referral code.</p>
             )}
+            <label>Username for shared slips</label>
+            <input
+              value={usernameInput}
+              onChange={(e) => setUsernameInput(e.target.value)}
+              placeholder="Your username, 3 to 30 letters, digits or underscores"
+            />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, textTransform: 'none', letterSpacing: 0 }}>
+              <input
+                type="checkbox"
+                checked={showUsernameOnSlip}
+                onChange={(e) => setShowUsernameOnSlip(e.target.checked)}
+                style={{ width: 'auto' }}
+              />
+              Show my username on shared slip images
+            </label>
+            <p>Your username is what a shared slip image shows, instead of your wallet address. Turn it off and the image shows no name at all. The image is made in your browser, it is never uploaded or saved.</p>
+            <button className="btn" type="button" disabled={usernameBusy} onClick={() => void saveUsername()}>
+              {usernameBusy ? 'Working' : 'Save username'}
+            </button>{' '}
             <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
             <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
           </div>
@@ -2564,6 +2756,9 @@ export default function App() {
                 {prevCanClaim && (
                   <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
                 )}{' '}
+                <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow(singleBetImageData(row, prev, prevPos), `single-${row.id}`)}>
+                  {slipImageBusy === `single-${row.id}` ? 'Making image...' : 'Slip image'}
+                </button>
               </div>
             );
           })}
@@ -2769,7 +2964,10 @@ export default function App() {
                   Claim winnings
                 </button>
                 )}{' '}
-                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>
+                <button className="btn" disabled={!publicKey || !!shareBusy} onClick={() => shareMyMulti(row)}>Share</button>{' '}
+                <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow(multiSlipImageData(row, legs, results), `multi-${row.multi_address}`)}>
+                  {slipImageBusy === `multi-${row.multi_address}` ? 'Making image...' : 'Slip image'}
+                </button>
                 {multiShareByAddress[row.multi_address] && (
                   <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
                 )}
@@ -3117,6 +3315,15 @@ export default function App() {
           {confirmedSingle && (
             <div className="info-panel" role="status" style={{ marginTop: 12 }}>
               <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+              <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow({
+                legs: [{ question: previewQuestion, side: confirmedSingle.side === SIDE_YES ? 'Yes' : 'No', odds: confirmedSingle.odds }],
+                stakeUsdc: confirmedSingle.amount,
+                combinedOdds: confirmedSingle.odds,
+                payoutUsdc: confirmedSingle.payout,
+                displayName: slipDisplayName(),
+              }, 'confirmed-single')}>
+                {slipImageBusy === 'confirmed-single' ? 'Making image...' : 'Share slip image'}
+              </button>{' '}
               <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
             </div>
           )}
@@ -3169,7 +3376,23 @@ export default function App() {
         {confirmedMulti && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
-            <button className="btn" type="button" onClick={() => setConfirmedMulti(null)}>Start a new slip</button>
+            <button className="btn" type="button" disabled={slipImageBusy !== null || !confirmedMultiLegs} onClick={() => {
+              if (!confirmedMultiLegs) return;
+              void shareSlipImageNow({
+                legs: confirmedMultiLegs.map((l): SlipImageLeg => ({
+                  question: l.question,
+                  side: l.side === SIDE_YES ? 'Yes' : 'No',
+                  odds: l.odds,
+                })),
+                stakeUsdc: confirmedMulti.stake,
+                combinedOdds: confirmedMulti.odds,
+                payoutUsdc: confirmedMulti.payout,
+                displayName: slipDisplayName(),
+              }, 'confirmed-multi');
+            }}>
+              {slipImageBusy === 'confirmed-multi' ? 'Making image...' : 'Share slip image'}
+            </button>{' '}
+            <button className="btn" type="button" onClick={() => { setConfirmedMulti(null); setConfirmedMultiLegs(null); }}>Start a new slip</button>
           </div>
         )}
         <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, {AGGREGATE_MAX_LIABILITY_USDC} USDC per asset per side.</p>
@@ -3219,6 +3442,13 @@ export default function App() {
               <p>{stakeAdjustedNote}</p>
             )}
             <p>You could win {slipPayout.toFixed(2)} USDC if all picks win (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
+            <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => {
+              const data = liveSlipImageData();
+              if (data) void shareSlipImageNow(data, 'live-slip');
+            }}>
+              {slipImageBusy === 'live-slip' ? 'Making image...' : 'Share slip image'}
+            </button>
+            <p>The image is made in your browser, with your picks, odds, stake and potential payout. It is never uploaded or saved.</p>
             {slipReprice?.stale && (
               <p>Price is updating, try again in a moment.</p>
             )}
@@ -3264,6 +3494,7 @@ export default function App() {
                         odds: confirmOdds,
                         payout: Math.min(confirmStake * confirmOdds, MULTI_MAX_PAYOUT_USDC),
                       });
+                      setConfirmedMultiLegs(liveSlipLegs);
                       setConfirmedSingle(null);
                     });
                   }}

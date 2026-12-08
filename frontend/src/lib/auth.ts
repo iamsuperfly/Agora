@@ -41,6 +41,12 @@ export interface Profile {
   total_won_usdc: number;
   referral_code: string | null;
   referred_by: string | null;
+  // Username for the shareable slip image, from the profiles
+  // table in Supabase. Null when the user has not set one.
+  // The image is drawn in the browser and never stored, this
+  // is only the name and the toggle.
+  username: string | null;
+  show_username_on_slip: boolean;
 }
 
 export interface Session {
@@ -56,6 +62,53 @@ export interface SignedIn {
 }
 
 const SESSION_KEY = 'agora.session.v1';
+const USERNAME_KEY = 'agora.username.v1';
+const SHOW_USERNAME_KEY = 'agora.show_username.v1';
+
+// Username saved on this device, as a fallback until the
+// profiles table in Supabase is applied and the server can
+// store it. The server is the source of truth once it answers,
+// this device copy only fills the gap before then. The image
+// itself is never stored anywhere, only the name.
+export function loadLocalUsername(): { username: string; showUsername: boolean } {
+  if (typeof window === 'undefined') return { username: '', showUsername: true };
+  try {
+    return {
+      username: window.localStorage.getItem(USERNAME_KEY) ?? '',
+      showUsername: window.localStorage.getItem(SHOW_USERNAME_KEY) !== 'false',
+    };
+  } catch {
+    return { username: '', showUsername: true };
+  }
+}
+
+export function saveLocalUsername(username: string, showUsername: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(USERNAME_KEY, username);
+    window.localStorage.setItem(SHOW_USERNAME_KEY, showUsername ? 'true' : 'false');
+  } catch {
+    // Storage is best effort, the name still shows this session.
+  }
+}
+
+// Save the username and toggle on the server, in the profiles
+// table. Returns the saved values, or null when the server
+// cannot save them yet, for example before the profiles table
+// is applied. The caller keeps the local copy in that case.
+export async function updateUsername(
+  auth: Session | ServerAuth,
+  username: string,
+  showUsername: boolean,
+): Promise<{ username: string; show_username_on_slip: boolean } | null> {
+  const body =
+    'token' in auth
+      ? { action: 'username', wallet: auth.wallet, token: auth.token, username, show_username_on_slip: showUsername }
+      : { action: 'username', ...auth, username, show_username_on_slip: showUsername };
+  const data = await callAuth(body);
+  if (!data || typeof data.username !== 'string') return null;
+  return { username: data.username, show_username_on_slip: data.show_username_on_slip !== false };
+}
 
 async function callAuth(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;

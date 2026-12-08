@@ -60,6 +60,14 @@
 //               { profile, session }.
 //   signout:  { action, wallet, token } Revokes the session
 //               token server side. Returns { signed_out: true }.
+//   username: { action, wallet, token, username, show_username }
+//               Sets the profile username and whether it shows
+//               on a shared slip image. The username is 3 to 30
+//               chars, letters, digits and underscores only,
+//               unique across wallets. The image itself is never
+//               stored here: this only stores the name and the
+//               toggle, the image is drawn in the browser.
+//               Returns { username, show_username_on_slip }.
 //
 // Totals are always counted from the bets table, never added up
 // step by step, so a bet can never be counted twice: a wallet
@@ -296,7 +304,7 @@ function cleanReferralCode(code: unknown): string | null {
   return upper;
 }
 
-function publicProfile(row: any): any {
+function publicProfile(row: any, profileRow?: any | null): any {
   return {
     wallet_address: row.wallet_address,
     first_seen: row.first_seen,
@@ -312,7 +320,66 @@ function publicProfile(row: any): any {
     total_won_usdc: Number(row.total_won_usdc ?? 0),
     referral_code: row.referral_code ?? null,
     referred_by: row.referred_by ?? null,
+    // Username for the shareable slip image, from the profiles
+    // table. Null when the user has not set one, or when the
+    // profiles table has not been applied yet.
+    username: profileRow?.username ?? null,
+    show_username_on_slip: profileRow?.show_username_on_slip ?? true,
   };
+}
+
+// The profiles row for a wallet, or null. The profiles table
+// is new, so a missing table must never break sign-in or the
+// profile read: a failed read returns null and the caller
+// carries on without a username.
+async function findProfile(wallet: string): Promise<any | null> {
+  try {
+    const rows = await sb(
+      `profiles?wallet_address=eq.${encodeURIComponent(wallet)}&limit=1`,
+      'GET',
+    );
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    return rows[0];
+  } catch {
+    return null;
+  }
+}
+
+function cleanUsername(username: unknown): string {
+  if (typeof username !== 'string') throw new Error('Pick a username, 3 to 30 letters, digits or underscores');
+  const name = username.trim();
+  if (name.length < 3 || name.length > 30 || !/^[A-Za-z0-9_]+$/.test(name)) {
+    throw new Error('Pick a username, 3 to 30 letters, digits or underscores');
+  }
+  return name;
+}
+
+// Set the username and the show-on-slip toggle for one wallet.
+// The username is unique: another wallet with the same name
+// fails with a plain message, never a database error.
+async function setUsername(
+  wallet: string,
+  usernameRaw: unknown,
+  showRaw: unknown,
+): Promise<{ username: string; show_username_on_slip: boolean }> {
+  const username = cleanUsername(usernameRaw);
+  const show = typeof showRaw === 'boolean' ? showRaw : true;
+  const taken = await sb(
+    `profiles?username=eq.${encodeURIComponent(username)}&limit=1`,
+    'GET',
+  );
+  const takenRow = Array.isArray(taken) ? taken[0] : null;
+  if (takenRow && takenRow.wallet_address !== wallet) {
+    throw new Error('That username is taken, pick another one');
+  }
+  const existing = await findProfile(wallet);
+  const body = { wallet_address: wallet, username, show_username_on_slip: show };
+  if (existing) {
+    await sb(`profiles?wallet_address=eq.${encodeURIComponent(wallet)}`, 'PATCH', body);
+  } else {
+    await sb('profiles', 'POST', body);
+  }
+  return { username, show_username_on_slip: show };
 }
 
 async function findUser(wallet: string): Promise<any | null> {
@@ -420,7 +487,8 @@ async function register(
     }
     const counts = await syncTotals(wallet);
     const fresh = await findUser(wallet);
-    const shown = publicProfile(fresh ?? row);
+    const profileRow = await findProfile(wallet);
+    const shown = publicProfile(fresh ?? row, profileRow);
     // Same as profile(): the reply uses the counts just made,
     // not a re-read that may lag the PATCH.
     shown.total_bets = counts.totalBets;
@@ -471,7 +539,8 @@ async function profile(wallet: string): Promise<any> {
   if (!existing) throw new Error('Not signed up yet, sign in first');
   const counts = await syncTotals(wallet);
   const fresh = await findUser(wallet);
-  const shown = publicProfile(fresh ?? existing);
+  const profileRow = await findProfile(wallet);
+  const shown = publicProfile(fresh ?? existing, profileRow);
   // The reply uses the counts just made, not the stored row:
   // the PATCH above writes them back, but a re-read that lags
   // or fails must never show stale totals for this request.
@@ -504,7 +573,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     return;
   }
   const { action } = body as Record<string, unknown>;
-  if (typeof action !== 'string' || !['register', 'profile', 'signout'].includes(action)) {
+  if (typeof action !== 'string' || !['register', 'profile', 'signout', 'username'].includes(action)) {
     json(res, 400, { error: 'Unknown action' });
     return;
   }
@@ -520,6 +589,25 @@ export default async function handler(req: any, res: any): Promise<void> {
       return;
     }
     const { wallet, session: tokenSession } = await authenticate(record);
+    if (action === 'username') {
+      // Username only: no session is created here, the caller
+      // already has one. The profiles table may not be applied
+      // yet, then this fails with a plain message and the
+      // browser keeps the name on the device instead.
+      let saved: { username: string; show_username_on_slip: boolean };
+      try {
+        saved = await setUsername(wallet, record.username, record.show_username_on_slip);
+      } catch (e) {
+        const reason = e instanceof Error ? e.message : 'Could not save the username';
+        if (reason.startsWith('Supabase request failed')) {
+          json(res, 400, { error: 'Username is not available yet, it will sync when Supabase is set up' });
+          return;
+        }
+        throw e;
+      }
+      json(res, 200, saved);
+      return;
+    }
     // Register / profile first, session second. The users row
     // must exist before a session row can reference it:
     // sessions.wallet_address has a foreign key to users, so
