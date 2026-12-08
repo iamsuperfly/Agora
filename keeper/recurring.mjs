@@ -757,7 +757,13 @@ async function settleCatchUp(connection, keeper, dryRun, allSeries) {
     const extra = CATCH_UP_EXTRA_EPOCHS[series.seconds] ?? 0;
     if (extra === 0) continue;
     const epoch = Math.floor(now / series.seconds);
-    for (let back = 2; back <= 1 + extra; back += 1) {
+    // Back from 1, not 2: the main loop only settles the
+    // previous epoch inside its 600 second window, so a
+    // previous epoch whose window already passed is skipped
+    // there and must be caught here. Back 1 again is one extra
+    // read per series, and the status check skips a market the
+    // main loop already settled.
+    for (let back = 1; back <= 1 + extra; back += 1) {
       if (settled >= CATCH_UP_MAX_SETTLES) break;
       const prevId = series.baseId + epoch - back;
       const [prevMarket] = marketPda(keeper.publicKey, prevId);
