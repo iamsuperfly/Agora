@@ -346,21 +346,55 @@ function rowsFromLock(lock: TierLock, fresh: Map<string, TierRow>): TierRow[] {
   });
 }
 
-// Stablecoins, wrapped and staked versions, and gold backed
-// tokens, filtered out of the top 20 crypto list client side.
-// CoinGecko has no exclude parameter, so this list is the filter.
+// Stablecoins, wrapped and staked versions, gold backed
+// tokens, and tokenized real world assets, filtered out of
+// the top 20 crypto list client side. CoinGecko has no
+// exclude parameter, so this list is the filter. RWA tokens
+// are the big leak: Figure HELOC alone is about $28B market
+// cap, rank 8, so it pushes a real crypto out of the top 20.
+// Tokenized funds, tokenized stocks and tokenized ETFs are
+// the same class, they belong on the stocks / RWA side, not
+// in Top 20 Crypto. Chainlink and Stellar stay: they are
+// RWA category infrastructure, not tokenized off chain assets.
 const TIER1_EXCLUDE_IDS = new Set([
   'tether', 'usd-coin', 'dai', 'binance-usd', 'true-usd',
   'first-digital-usd', 'paypal-usd', 'usdd', 'frax', 'ethena-usde',
   'wrapped-bitcoin', 'staked-ether', 'wrapped-steth',
   'lido-staked-ether', 'wrapped-eeth', 'pax-gold', 'tether-gold',
   'coinbase-wrapped-btc', 'rocket-pool-eth', 'mantle-staked-ether',
+  'figr_heloc', 'circle-usyc', 'ondo-us-dollar-yield',
+  'blackrock-usd-institutional-digital-liquidity-fund',
+  'spiko-amundi-overnight-swap-fund-eur',
+  'spiko-amundi-overnight-swap-fund',
+  'invesco-short-duration-us-government-securities-fund',
+  'franklin-onchain-u-s-government-money-fund',
+  'securitize-tokenized-aaa-clo-fund',
+  'janus-henderson-anemoy-aaa-clo-fund',
+  'ondo-us-dollar-token', 'onre-tokenized-reinsurance', 'tradable-apac-diversified-finance-provider-sstn',
 ]);
 const TIER1_EXCLUDE_SYMBOLS = new Set([
   'USDT', 'USDC', 'DAI', 'BUSD', 'TUSD', 'FDUSD', 'PYUSD', 'USDD',
   'FRAX', 'USDE', 'WBTC', 'STETH', 'WSTETH', 'WEETH', 'RETH',
   'PAXG', 'XAUT', 'CBETH',
+  'FIGR_HELOC', 'USYC', 'USDY', 'BUIDL', 'USTB', 'EURSAFO', 'SAFO',
+  'FOBXX', 'STAC', 'JAAA', 'ONYC', 'YLDS',
+  'NVDAB', 'SPCXB', 'CRCLB', 'GOOGLB', 'SNDKB', 'NVDAX', 'GOOGLX',
+  'SOXLB', 'CRCLON',
 ]);
+
+// Name based RWA catch, so a tokenized asset CoinGecko adds
+// tomorrow is dropped even if its id is not listed above.
+function isTokenizedRwaName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.includes('tokenized') || lower.includes('bstocks')
+    || lower.includes('xstock') || lower.includes('heloc')
+    || lower.includes('tokenized stock') || lower.includes('tokenized etf');
+}
+
+function isExcludedCrypto(id: string, symbol: string, name: string): boolean {
+  return TIER1_EXCLUDE_IDS.has(id) || TIER1_EXCLUDE_SYMBOLS.has(symbol)
+    || isTokenizedRwaName(name);
+}
 
 async function fetchTierJson(path: string): Promise<unknown> {
   const [endpoint, qs] = path.split('?');
@@ -401,11 +435,12 @@ async function fetchTopCryptoFresh(): Promise<TierRow[]> {
     const id = typeof item.id === 'string' ? item.id : '';
     const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';
     if (!id || !symbol) continue;
-    if (TIER1_EXCLUDE_IDS.has(id) || TIER1_EXCLUDE_SYMBOLS.has(symbol)) continue;
+    const name = typeof item.name === 'string' ? item.name : symbol;
+    if (isExcludedCrypto(id, symbol, name)) continue;
     rows.push({
       id,
       symbol,
-      name: typeof item.name === 'string' ? item.name : symbol,
+      name,
       priceUsd: typeof item.current_price === 'number' ? item.current_price : null,
       change24h: typeof item.price_change_percentage_24h === 'number' ? item.price_change_percentage_24h : null,
       marketCapUsd: typeof item.market_cap === 'number' ? item.market_cap : null,
@@ -418,10 +453,16 @@ async function fetchTopCryptoFresh(): Promise<TierRow[]> {
 export async function fetchTopCrypto(): Promise<TierRow[]> {
   const lock = readTierLock('crypto');
   if (lock) {
-    const fresh = await fetchCryptoPricesByIds(lock.members.map((m) => m.id));
-    const rows = rowsFromLock(lock, fresh);
-    if (fresh.size > 0) writeTierLock('crypto', rows);
-    return rows;
+    // A lock built before the RWA filter can still hold a
+    // tokenized asset for the rest of the day. Drop such a
+    // lock and rebuild fresh, so the fix takes effect today.
+    const lockHasRwa = lock.members.some((m) => isExcludedCrypto(m.id, m.symbol, m.name));
+    if (!lockHasRwa) {
+      const fresh = await fetchCryptoPricesByIds(lock.members.map((m) => m.id));
+      const rows = rowsFromLock(lock, fresh);
+      if (fresh.size > 0) writeTierLock('crypto', rows);
+      return rows;
+    }
   }
   const rows = await fetchTopCryptoFresh();
   if (rows.length === 0) return [];
