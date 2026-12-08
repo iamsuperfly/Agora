@@ -362,7 +362,8 @@ const TIER1_EXCLUDE_IDS = new Set([
   'wrapped-bitcoin', 'staked-ether', 'wrapped-steth',
   'lido-staked-ether', 'wrapped-eeth', 'pax-gold', 'tether-gold',
   'coinbase-wrapped-btc', 'rocket-pool-eth', 'mantle-staked-ether',
-  'figr_heloc', 'circle-usyc', 'ondo-us-dollar-yield',
+  'figr_heloc', 'figure-heloc', 'circle-usyc', 'hashnote-usyc',
+  'ondo-us-dollar-yield',
   'blackrock-usd-institutional-digital-liquidity-fund',
   'spiko-amundi-overnight-swap-fund-eur',
   'spiko-amundi-overnight-swap-fund',
@@ -371,6 +372,15 @@ const TIER1_EXCLUDE_IDS = new Set([
   'securitize-tokenized-aaa-clo-fund',
   'janus-henderson-anemoy-aaa-clo-fund',
   'ondo-us-dollar-token', 'onre-tokenized-reinsurance', 'tradable-apac-diversified-finance-provider-sstn',
+  // Stablecoins that leaked into the top 20 after the first
+  // filter, verified against live CoinGecko top 35 on 8 Dec 2026:
+  // USDS id usds rank 14, RLUSD id ripple-usd rank 26,
+  // Global Dollar id global-dollar rank 29. USD1, EURC and
+  // USDT0 are not in the top 35 today but are the same class,
+  // so they are excluded now instead of after they leak in.
+  'usds', 'ripple-usd', 'global-dollar', 'usd1',
+  'world-liberty-financial-usd', 'euro-coin', 'usdt0',
+  'tether-usdt0',
 ]);
 const TIER1_EXCLUDE_SYMBOLS = new Set([
   'USDT', 'USDC', 'DAI', 'BUSD', 'TUSD', 'FDUSD', 'PYUSD', 'USDD',
@@ -380,6 +390,7 @@ const TIER1_EXCLUDE_SYMBOLS = new Set([
   'FOBXX', 'STAC', 'JAAA', 'ONYC', 'YLDS',
   'NVDAB', 'SPCXB', 'CRCLB', 'GOOGLB', 'SNDKB', 'NVDAX', 'GOOGLX',
   'SOXLB', 'CRCLON',
+  'USDS', 'RLUSD', 'USDG', 'USD1', 'EURC', 'USDT0',
 ]);
 
 // Name based RWA catch, so a tokenized asset CoinGecko adds
@@ -391,9 +402,23 @@ function isTokenizedRwaName(name: string): boolean {
     || lower.includes('tokenized stock') || lower.includes('tokenized etf');
 }
 
+// Name based stablecoin catch, so a stablecoin CoinGecko
+// re-lists under a new id is still dropped. The id for
+// Circle USYC already changed once, from circle-usyc to
+// hashnote-usyc, while the name stayed Circle USYC.
+const STABLECOIN_NAMES = new Set([
+  'tether', 'usdc', 'usds', 'ripple usd', 'global dollar',
+  'paypal usd', 'world liberty financial usd', 'euro coin',
+  'dai', 'usde', 'frax', 'usdd', 'usdt0', 'usd1',
+]);
+
+function isStablecoinName(name: string): boolean {
+  return STABLECOIN_NAMES.has(name.toLowerCase().trim());
+}
+
 function isExcludedCrypto(id: string, symbol: string, name: string): boolean {
   return TIER1_EXCLUDE_IDS.has(id) || TIER1_EXCLUDE_SYMBOLS.has(symbol)
-    || isTokenizedRwaName(name);
+    || isTokenizedRwaName(name) || isStablecoinName(name);
 }
 
 async function fetchTierJson(path: string): Promise<unknown> {

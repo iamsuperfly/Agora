@@ -117,10 +117,33 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
   .market-row { grid-template-columns: minmax(0, 1.6fr) auto auto auto auto; }
 }
 @media (max-width: 560px) {
-  .market-row { display: flex; flex-wrap: wrap; grid-template-columns: none; row-gap: 8px; }
-  .market-name { flex: 1 1 45%; }
-  .market-price, .market-change { display: block; flex: 0 0 auto; }
-  .odds-btn { flex: 1 1 0; min-width: 0; padding: 10px 6px; }
-  .coming-soon { flex: 1 1 100%; grid-column: auto; text-align: left; }
+  /* Explicit stacked grid, no flex-wrap. The flex-wrap version
+     broke on a real 360px phone: name, price and change together
+     are wider than one row, so Yes got squeezed into row 1 as a
+     thin vertical strip and No dropped to row 2 full width.
+     Here every item has a fixed grid area, so nothing can wrap
+     into the wrong row. Columns are 1fr 1fr, so Yes and No are
+     exactly 50 percent each. At 360px viewport the row content
+     is about 302px wide, each button about 147px, and
+     "Yes 1.90x" at 14px bold is about 70px, so the text fits
+     with room to spare. Price and change are never hidden. */
+  .market-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      "name price"
+      "name change"
+      "yes no"
+      "soon soon";
+    gap: 4px 8px;
+    align-items: center;
+  }
+  .market-name { grid-area: name; min-width: 0; }
+  .market-price { grid-area: price; display: block; text-align: right; }
+  .market-change { grid-area: change; display: block; text-align: right; }
+  .odds-btn { width: 100%; min-width: 0; padding: 10px 4px; white-space: nowrap; text-align: center; }
+  .odds-btn.yes { grid-area: yes; }
+  .odds-btn.no { grid-area: no; }
+  .coming-soon { grid-area: soon; grid-column: 1 / -1; text-align: left; }
 }
 .logo { background: #050505; color: #ffd400; padding: 10px 14px; font-size: 18px; font-weight: 800; letter-spacing: 0.02em; }
