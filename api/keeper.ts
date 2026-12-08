@@ -51,11 +51,13 @@
 // /api/bets with a signed message, exactly like the local
 // keeper, so no Supabase key is here.
 //
-// Sigma is 0 at creation, unset: the program falls back to its
-// per-asset sigma, SOL 300 bps, ETH 100 bps, BTC 80 bps per
-// hour. The old Binance realised vol computation was dropped
-// with the oracle removal; the fallback is the designed
-// behaviour for an unset sigma, see Market::sigma_hourly_bps.
+// Sigma is 0 at creation for the old three, unset: the program
+// falls back to its per-asset sigma, SOL 300 bps, ETH 100 bps,
+// BTC 80 bps per hour. Tier markets store their sigma at
+// creation, 150 bps for crypto, 60 bps for stocks. The old
+// Binance realised vol computation was dropped with the oracle
+// removal; the fallback is the designed behaviour for an unset
+// sigma, see Market::sigma_hourly_bps.
 
 import {
   Connection,
@@ -106,19 +108,166 @@ const SETTLE_WAIT_MS = 2_000;
 // id is what the keeper fetches and what the posted price
 // account is bound to, via the source id "SOL", "ETH" or "BTC".
 const SERIES = [
-  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1, asset: 'SOL', coingeckoId: 'solana' },
-  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1, asset: 'SOL', coingeckoId: 'solana' },
-  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1, asset: 'SOL', coingeckoId: 'solana' },
-  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1, asset: 'SOL', coingeckoId: 'solana' },
-  { label: '30m', seconds: 1800, baseId: 15000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum' },
-  { label: '1h', seconds: 3600, baseId: 16000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum' },
-  { label: '4h', seconds: 14400, baseId: 17000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum' },
-  { label: '1d', seconds: 86400, baseId: 18000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum' },
-  { label: '30m', seconds: 1800, baseId: 25000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin' },
-  { label: '1h', seconds: 3600, baseId: 26000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin' },
-  { label: '4h', seconds: 14400, baseId: 27000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin' },
-  { label: '1d', seconds: 86400, baseId: 28000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin' },
+  { label: '30m', seconds: 1800, baseId: 5000000, mode: 1, asset: 'SOL', coingeckoId: 'solana', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1h', seconds: 3600, baseId: 6000000, mode: 1, asset: 'SOL', coingeckoId: 'solana', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '4h', seconds: 14400, baseId: 7000000, mode: 1, asset: 'SOL', coingeckoId: 'solana', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1d', seconds: 86400, baseId: 8000000, mode: 1, asset: 'SOL', coingeckoId: 'solana', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '30m', seconds: 1800, baseId: 15000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1h', seconds: 3600, baseId: 16000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '4h', seconds: 14400, baseId: 17000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1d', seconds: 86400, baseId: 18000000, mode: 1, asset: 'ETH', coingeckoId: 'ethereum', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '30m', seconds: 1800, baseId: 25000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1h', seconds: 3600, baseId: 26000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '4h', seconds: 14400, baseId: 27000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin', assetClass: 'crypto', sigmaBps: 0 },
+  { label: '1d', seconds: 86400, baseId: 28000000, mode: 1, asset: 'BTC', coingeckoId: 'bitcoin', assetClass: 'crypto', sigmaBps: 0 },
 ];
+
+// Tier 1d series, 8 Dec 2026: one 1d market per Top 20 member
+// that is not already on chain as SOL, ETH or BTC. The list
+// comes from /api/top20 at run time, crypto 0 to 19 then stocks
+// 20 to 39, never a fixed list of names. Base id is 100000000
+// plus the combined lock index times 1000000. Sigma at creation
+// is 150 bps for crypto, 60 bps for stocks, both inside the
+// program clamp of 50 to 200.
+const TIER_BASE = 100_000_000;
+
+function tierSeriesForMember(member: { symbol: string; id: string }, combinedIndex: number): (typeof SERIES)[number] {
+  const isStock = combinedIndex >= 20;
+  return {
+    label: '1d',
+    seconds: 86400,
+    baseId: TIER_BASE + combinedIndex * 1_000_000,
+    mode: 1,
+    asset: member.symbol,
+    coingeckoId: member.id,
+    assetClass: isStock ? 'stocks' : 'crypto',
+    sigmaBps: isStock ? 60 : 150,
+  };
+}
+
+function buildTierSeries(
+  lockCrypto: { symbol: string; id: string }[],
+  lockStocks: { symbol: string; id: string }[],
+): (typeof SERIES)[number][] {
+  const out: (typeof SERIES)[number][] = [];
+  const seen = new Set(['SOL', 'ETH', 'BTC']);
+  lockCrypto.forEach((m, i) => {
+    if (!m?.symbol || seen.has(m.symbol)) return;
+    seen.add(m.symbol);
+    out.push(tierSeriesForMember(m, i));
+  });
+  lockStocks.forEach((m, i) => {
+    if (!m?.symbol || seen.has(m.symbol)) return;
+    seen.add(m.symbol);
+    out.push(tierSeriesForMember(m, 20 + i));
+  });
+  return out;
+}
+
+async function fetchTop20Lock(): Promise<{ crypto: { symbol: string; id: string }[]; stocks: { symbol: string; id: string }[] } | null> {
+  const out: { crypto: { symbol: string; id: string }[] | null; stocks: { symbol: string; id: string }[] | null } = { crypto: null, stocks: null };
+  for (const assetClass of ['crypto', 'stocks'] as const) {
+    try {
+      const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}`);
+      if (!res.ok) continue;
+      const data = await res.json() as any;
+      if (Array.isArray(data?.members) && data.members.length === 20) out[assetClass] = data.members;
+    } catch {
+      // Fall through to the CoinGecko fallback below.
+    }
+  }
+  if (out.crypto && out.stocks) return { crypto: out.crypto, stocks: out.stocks };
+  return null;
+}
+
+// Direct CoinGecko fallback, same filters as api/top20.ts.
+// Only used when /api/top20 answers 503, so a Supabase outage
+// never stops market creation. Never a fixed list: the members
+// are whatever CoinGecko ranks top 20 right now.
+const TIER1_EXCLUDE_IDS = new Set([
+  'tether', 'usd-coin', 'dai', 'binance-usd', 'true-usd',
+  'first-digital-usd', 'paypal-usd', 'usdd', 'frax', 'ethena-usde',
+  'wrapped-bitcoin', 'staked-ether', 'wrapped-steth',
+  'lido-staked-ether', 'wrapped-eeth', 'pax-gold', 'tether-gold',
+  'coinbase-wrapped-btc', 'rocket-pool-eth', 'mantle-staked-ether',
+  'figr_heloc', 'figure-heloc', 'circle-usyc', 'hashnote-usyc',
+  'ondo-us-dollar-yield',
+  'blackrock-usd-institutional-digital-liquidity-fund',
+  'spiko-amundi-overnight-swap-fund-eur',
+  'spiko-amundi-overnight-swap-fund',
+  'invesco-short-duration-us-government-securities-fund',
+  'franklin-onchain-u-s-government-money-fund',
+  'securitize-tokenized-aaa-clo-fund',
+  'janus-henderson-anemoy-aaa-clo-fund',
+  'ondo-us-dollar-token', 'onre-tokenized-reinsurance',
+  'tradable-apac-diversified-finance-provider-sstn',
+  'usds', 'ripple-usd', 'global-dollar', 'usd1',
+  'world-liberty-financial-usd', 'euro-coin', 'usdt0',
+  'tether-usdt0',
+]);
+const TIER1_EXCLUDE_SYMBOLS = new Set([
+  'USDT', 'USDC', 'DAI', 'BUSD', 'TUSD', 'FDUSD', 'PYUSD', 'USDD',
+  'FRAX', 'USDE', 'WBTC', 'STETH', 'WSTETH', 'WEETH', 'RETH',
+  'PAXG', 'XAUT', 'CBETH',
+  'FIGR_HELOC', 'USYC', 'USDY', 'BUIDL', 'USTB', 'EURSAFO', 'SAFO',
+  'FOBXX', 'STAC', 'JAAA', 'ONYC', 'YLDS',
+  'NVDAB', 'SPCXB', 'CRCLB', 'GOOGLB', 'SNDKB', 'NVDAX', 'GOOGLX',
+  'SOXLB', 'CRCLON',
+  'USDS', 'RLUSD', 'USDG', 'USD1', 'EURC', 'USDT0',
+]);
+
+function isTokenizedRwaName(name: unknown): boolean {
+  const lower = String(name || '').toLowerCase();
+  return lower.includes('tokenized') || lower.includes('bstocks')
+    || lower.includes('xstock') || lower.includes('heloc');
+}
+
+const STABLECOIN_NAMES = new Set([
+  'tether', 'usdc', 'usds', 'ripple usd', 'global dollar',
+  'paypal usd', 'world liberty financial usd', 'euro coin',
+  'dai', 'usde', 'frax', 'usdd', 'usdt0', 'usd1',
+]);
+
+function isExcludedCrypto(id: string, symbol: string, name: unknown): boolean {
+  return TIER1_EXCLUDE_IDS.has(id) || TIER1_EXCLUDE_SYMBOLS.has(symbol)
+    || isTokenizedRwaName(name) || STABLECOIN_NAMES.has(String(name || '').toLowerCase().trim());
+}
+
+async function buildLockFromCoinGecko(): Promise<{ crypto: { symbol: string; id: string }[]; stocks: { symbol: string; id: string }[] } | null> {
+  const crypto: { symbol: string; id: string }[] = [];
+  const cryptoData = await coingeckoFetch('/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=30&page=1&price_change_percentage=24h');
+  if (Array.isArray(cryptoData)) {
+    for (const item of cryptoData as Array<Record<string, unknown>>) {
+      const id = typeof item.id === 'string' ? item.id : '';
+      const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';
+      if (!id || !symbol) continue;
+      if (isExcludedCrypto(id, symbol, item.name)) continue;
+      crypto.push({ id, symbol });
+      if (crypto.length >= 20) break;
+    }
+  }
+  const stocks: { symbol: string; id: string }[] = [];
+  const stockData = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  if (Array.isArray(stockData)) {
+    const rows: { id: string; symbol: string; marketCapUsd: number }[] = [];
+    for (const item of stockData as Array<Record<string, unknown>>) {
+      if (typeof item.asset_type === 'string' && item.asset_type !== 'stock') continue;
+      const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase()
+        : typeof item.ticker === 'string' ? String(item.ticker).toUpperCase() : '';
+      if (!symbol) continue;
+      const tmd = (item.tokenized_market_data ?? {}) as Record<string, unknown>;
+      rows.push({
+        id: typeof item.id === 'string' ? item.id : symbol,
+        symbol,
+        marketCapUsd: typeof tmd.market_cap === 'number' ? tmd.market_cap : 0,
+      });
+    }
+    rows.sort((a, b) => (b.marketCapUsd ?? 0) - (a.marketCapUsd ?? 0));
+    for (const r of rows.slice(0, 20)) stocks.push({ id: r.id, symbol: r.symbol });
+  }
+  if (crypto.length !== 20 || stocks.length !== 20) return null;
+  return { crypto, stocks };
+}
 
 // Threshold from the live price: 2 decimals for SOL and ETH,
 // whole dollars for BTC.
@@ -246,10 +395,16 @@ function createMarketIx(
   closeTs: number,
   mode = 1,
   sigmaBps = 0,
+  // Source id, the asset symbol, appended as 32 zero padded
+  // bytes after sigma_bps. Empty means 32 zero bytes, and the
+  // program falls back to deriving the id from the market id.
+  sourceId = '',
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
-  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode]), borshU32(sigmaBps)];
+  const sourceIdBytes = new Uint8Array(32);
+  sourceIdBytes.set(new TextEncoder().encode(sourceId).slice(0, 32));
+  const parts = [borshU64(id), borshString(question), borshU64(thresholdMicroUsd), borshI64(closeTs), new Uint8Array([mode]), borshU32(sigmaBps), sourceIdBytes];
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -352,11 +507,55 @@ async function coingeckoFetch(path: string): Promise<any | null> {
   }
 }
 
-// Live price in USD for one CoinGecko id.
-async function fetchLivePriceUsd(coingeckoId: string): Promise<number | null> {
-  const data = await coingeckoFetch(`/simple/price?ids=${coingeckoId}&vs_currencies=usd`);
-  const price = data?.[coingeckoId]?.usd;
-  return typeof price === 'number' && price > 0 ? price : null;
+// Live prices for many CoinGecko ids in one call, keyed by id.
+async function fetchLivePricesCrypto(coingeckoIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (coingeckoIds.length === 0) return out;
+  const data = await coingeckoFetch(`/simple/price?ids=${coingeckoIds.join(',')}&vs_currencies=usd`);
+  if (!data) return out;
+  for (const id of coingeckoIds) {
+    const price = (data as any)?.[id]?.usd;
+    if (typeof price === 'number' && price > 0) out.set(id, price);
+  }
+  return out;
+}
+
+// Live prices for all tokenized stocks in one call, keyed by
+// symbol. /simple/price does not work for RWA ids: some, like
+// "apple", collide with unrelated tokens, so stocks are priced
+// from /rwas/markets, the same endpoint /api/top20 builds the
+// stock list from.
+async function fetchLivePricesStocks(): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const data = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  if (!Array.isArray(data)) return out;
+  for (const item of data as Array<Record<string, unknown>>) {
+    const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';
+    const price = (item?.tokenized_market_data as Record<string, unknown> | undefined)?.current_price;
+    if (symbol && typeof price === 'number' && price > 0) out.set(symbol, price);
+  }
+  return out;
+}
+
+// Live prices for every series asset, keyed by symbol.
+async function fetchLivePricesForSeries(allSeries: (typeof SERIES)[number][]): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  const cryptoIds = [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))];
+  const cryptoPrices = await fetchLivePricesCrypto(cryptoIds);
+  for (const s of allSeries) {
+    if (s.assetClass === 'stocks') continue;
+    const price = cryptoPrices.get(s.coingeckoId);
+    if (price !== undefined) prices.set(s.asset, price);
+  }
+  if (allSeries.some((s) => s.assetClass === 'stocks')) {
+    const stockPrices = await fetchLivePricesStocks();
+    for (const s of allSeries) {
+      if (s.assetClass !== 'stocks') continue;
+      const price = stockPrices.get(s.asset);
+      if (price !== undefined) prices.set(s.asset, price);
+    }
+  }
+  return prices;
 }
 
 // First CoinGecko price at or after a unix close time, from the
@@ -380,6 +579,23 @@ async function fetchClosePrice(
     if (ts >= closeTs && ts <= closeTs + 300) return { priceUsd: price, priceTs: ts };
   }
   return null;
+}
+
+// Close price for a tokenized stock. /coins/{id}/market_chart
+// does not exist for RWA ids, so the close price is the live
+// RWA price read at or just after close, with price_ts set to
+// the read time. The program accepts a price whose price_ts is
+// at close and no more than 300 seconds after it.
+async function fetchClosePriceStock(
+  symbol: string,
+  closeTs: number,
+): Promise<{ priceUsd: number; priceTs: number } | null> {
+  const now = Math.floor(Date.now() / 1000);
+  if (now < closeTs || now > closeTs + 300) return null;
+  const prices = await fetchLivePricesStocks();
+  const priceUsd = prices.get(symbol);
+  if (priceUsd === undefined) return null;
+  return { priceUsd, priceTs: now };
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
@@ -474,13 +690,8 @@ export default async function handler(req: any, res: any): Promise<void> {
     connection: Connection,
     keeper: Keypair,
     asset: string,
-    coingeckoId: string,
+    priceUsd: number,
   ): Promise<number | null> {
-    const priceUsd = await fetchLivePriceUsd(coingeckoId);
-    if (priceUsd === null) {
-      errors.push(`live price unavailable for ${asset}`);
-      return null;
-    }
     const priceMicroUsd = Math.round(priceUsd * 1_000_000);
     const priceTs = Math.floor(Date.now() / 1000);
     try {
@@ -517,7 +728,9 @@ export default async function handler(req: any, res: any): Promise<void> {
     let close: { priceUsd: number; priceTs: number } | null = null;
     for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
       if (timeLeft() < 5000) break;
-      close = await fetchClosePrice(series.coingeckoId, closeTs);
+      close = series.assetClass === 'stocks'
+        ? await fetchClosePriceStock(series.asset, closeTs)
+        : await fetchClosePrice(series.coingeckoId, closeTs);
       if (close) break;
       await sleep(SETTLE_WAIT_MS);
     }
@@ -595,6 +808,31 @@ export default async function handler(req: any, res: any): Promise<void> {
     const balance = await connection.getBalance(keeper.publicKey);
     log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, now });
 
+    // The full series for this pass: the old 12 plus one 1d
+    // series per Top 20 member that is not SOL, ETH or BTC.
+    // When the lock cannot be built at all, the pass still runs
+    // the old 12, so SOL, ETH and BTC markets never stop on a
+    // lock outage. A 25 second pass cannot post 40 prices and
+    // create 37 markets at once, so each pass does what fits
+    // in budget and the next pass continues: market ids are
+    // deterministic and creation checks existence first.
+    let allSeries: (typeof SERIES)[number][] = SERIES;
+    {
+      let lock = await fetchTop20Lock();
+      let lockSource = 'top20';
+      if (!lock) {
+        lock = await buildLockFromCoinGecko();
+        lockSource = 'coingecko';
+      }
+      if (!lock) {
+        log({ action: 'top20 lock unavailable, running old 12 series only' });
+      } else {
+        const tier = buildTierSeries(lock.crypto, lock.stocks);
+        log({ action: 'top20 lock loaded', source: lockSource, crypto: lock.crypto.length, stocks: lock.stocks.length, tierSeries: tier.length });
+        allSeries = [...SERIES, ...tier];
+      }
+    }
+
     if (mode === 'settle') {
       // Settle-only pass. No creation, no live price fetch beyond
       // the close price. Only markets that closed in the last
@@ -606,7 +844,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       let settleNow = now;
       {
         let nextClose = Infinity;
-        for (const s of SERIES) {
+        for (const s of allSeries) {
           const epoch = Math.floor(now / s.seconds);
           const close = (epoch + 1) * s.seconds;
           if (close < nextClose) nextClose = close;
@@ -617,7 +855,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         }
       }
       await ensureConfig(connection, keeper);
-      for (const s of SERIES) {
+      for (const s of allSeries) {
         if (timeLeft() < 5000) break;
         const epoch = Math.floor(settleNow / s.seconds);
         const closeTs = epoch * s.seconds;
@@ -630,14 +868,23 @@ export default async function handler(req: any, res: any): Promise<void> {
       // then settle markets that closed in the last settle
       // window, 600 seconds.
       await ensureConfig(connection, keeper);
-      const livePrices: Record<string, number> = {};
-      for (const asset of ['SOL', 'ETH', 'BTC']) {
+      const livePrices = await fetchLivePricesForSeries(allSeries);
+      // One posted price per asset, not one per series: SOL, ETH
+      // and BTC each have four series sharing one price account.
+      const postedAssets = new Set<string>();
+      for (const s of allSeries) {
         if (timeLeft() < 8000) break;
-        const s = SERIES.find((x) => x.asset === asset) as (typeof SERIES)[number];
-        const price = await postLivePrice(connection, keeper, asset, s.coingeckoId);
-        if (price !== null) livePrices[asset] = price;
+        const priceUsd = livePrices.get(s.asset);
+        if (priceUsd === undefined) {
+          skipped.push({ series: s.label, asset: s.asset, action: 'no live price, price not posted' });
+          continue;
+        }
+        if (postedAssets.has(s.asset)) continue;
+        postedAssets.add(s.asset);
+        const price = await postLivePrice(connection, keeper, s.asset, priceUsd);
+        if (price === null) livePrices.delete(s.asset);
       }
-      for (const s of SERIES) {
+      for (const s of allSeries) {
         if (timeLeft() < 8000) break;
         const epoch = Math.floor(now / s.seconds);
         const marketId = s.baseId + epoch;
@@ -645,7 +892,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         const [market] = marketPda(keeper.publicKey, marketId);
         const info = await connection.getAccountInfo(market);
         if (info) continue;
-        const priceUsd = livePrices[s.asset];
+        const priceUsd = livePrices.get(s.asset);
         if (priceUsd === undefined) {
           skipped.push({ series: s.label, asset: s.asset, id: marketId, action: 'no live price, market not created' });
           continue;
@@ -655,7 +902,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         const question = `Will ${s.asset} close above $${thresholdTextForAsset(s.asset, threshold)} in ${s.label}?`;
         try {
           const tx = new Transaction().add(
-            createMarketIx(keeper.publicKey, marketId, question, thresholdMicroUsd, closeTs, s.mode, 0),
+            createMarketIx(keeper.publicKey, marketId, question, thresholdMicroUsd, closeTs, s.mode, s.sigmaBps ?? 0, s.asset),
           );
           const sig = await sendAndConfirmHttps(connection, tx, [keeper], `create ${s.asset} ${s.label}`);
           created.push({ series: s.label, asset: s.asset, id: marketId, signature: sig, threshold });
@@ -664,7 +911,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           errors.push(`create failed for ${s.asset} ${s.label}: ${String(e && e.message ? e.message : e)}`);
         }
       }
-      for (const s of SERIES) {
+      for (const s of allSeries) {
         if (timeLeft() < 5000) break;
         const epoch = Math.floor(now / s.seconds);
         const closeTs = epoch * s.seconds;

@@ -14,7 +14,9 @@ export interface Series {
   label: string;
   seconds: number;
   baseId: number;
-  asset: 'SOL' | 'ETH' | 'BTC';
+  // Asset symbol, 'SOL', 'ETH', 'BTC' on the old series, any
+  // Top 20 symbol on a Tier 1d series, for example 'XRP'.
+  asset: string;
 }
 
 export const SERIES: Series[] = [
@@ -37,12 +39,37 @@ export const SERIES: Series[] = [
   { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
 ];
 
-/** Series for one asset, in the same order as SERIES. */
-export function seriesForAsset(asset: string): Series[] {
-  return SERIES.filter((s) => s.asset === asset);
+/** Series for one asset, in the same order as SERIES. A Tier
+ * asset, any symbol outside the old three, has one series only,
+ * the 1d series for its lock index, passed in as tierIndex.
+ * The index is the asset's position in the day's combined
+ * lock, crypto 0 to 19 then stocks 20 to 39, read from
+ * /api/top20 at run time, never a fixed list. Without an index
+ * a Tier asset has no series, so no market id is ever guessed
+ * from a stale list. */
+export function seriesForAsset(asset: string, tierIndex?: number): Series[] {
+  const old = SERIES.filter((s) => s.asset === asset);
+  if (old.length > 0) return old;
+  if (typeof tierIndex === 'number') return [tierSeriesForIndex(tierIndex, asset)];
+  return [];
 }
 
-/** Asset for a market id, same rule as the program. */
+/** Base id for a Tier 1d market: 100000000 plus the lock index
+ * times 1000000. The index is the day's lock position, stable
+ * for the day, and the epoch differs daily, so no two days
+ * collide and no Tier base ever overlaps the old series. */
+export function tierBaseIdForIndex(index: number): number {
+  return 100_000_000 + index * 1_000_000;
+}
+
+/** The 1d series for one Tier asset, from its lock index. */
+export function tierSeriesForIndex(index: number, symbol: string): Series {
+  return { label: '1d', seconds: 86400, baseId: tierBaseIdForIndex(index), asset: symbol };
+}
+
+/** Asset for a market id, same rule as the program. Tier ids
+ * carry no asset in the id: read the source id stored on the
+ * market instead. */
 export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
   if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';

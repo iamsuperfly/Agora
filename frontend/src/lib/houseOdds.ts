@@ -23,10 +23,25 @@ export const HOUSE_SIGMA_ETH_HOURLY = 0.010;
  * sigma_hourly_bps_for_feed. */
 export const HOUSE_SIGMA_BTC_HOURLY = 0.008;
 
-/** Volatility per hour for an asset, 'SOL', 'ETH' or 'BTC'. */
-export function sigmaForAsset(asset: string): number {
+/** Volatility per hour for a Tier crypto asset, 150 bps, the
+ * sigma the keeper stores at creation for a new crypto market. */
+export const HOUSE_SIGMA_TIER_CRYPTO_HOURLY = 0.015;
+
+/** Volatility per hour for a Tier stock, 60 bps, the sigma the
+ * keeper stores at creation for a new stock market. Stocks move
+ * less per hour than crypto, so they get the narrower range. */
+export const HOUSE_SIGMA_TIER_STOCK_HOURLY = 0.006;
+
+/** Volatility per hour for an asset, any symbol. The old three
+ * keep their values. Any other crypto gets the Tier crypto
+ * sigma, any stock the Tier stock sigma, the same values the
+ * keeper stores at creation, so the preview and the locked
+ * odds agree. */
+export function sigmaForAsset(asset: string, isStock = false): number {
   if (asset === 'BTC') return HOUSE_SIGMA_BTC_HOURLY;
-  return asset === 'ETH' ? HOUSE_SIGMA_ETH_HOURLY : HOUSE_SIGMA_HOURLY;
+  if (asset === 'ETH') return HOUSE_SIGMA_ETH_HOURLY;
+  if (asset === 'SOL') return HOUSE_SIGMA_HOURLY;
+  return isStock ? HOUSE_SIGMA_TIER_STOCK_HOURLY : HOUSE_SIGMA_TIER_CRYPTO_HOURLY;
 }
 
 /** Realised vol clamp, Realised vol fix 1, 5 Dec 2026: the keeper
@@ -43,11 +58,11 @@ export const REALISED_VOL_MAX_HOURLY = 0.02; // horizon fix 5 Dec 2026: was 0.08
  * for the asset, the same fallback the program uses, so the
  * preview and the locked odds agree. sigmaBps is the stored
  * value from the market account, reserved[25..29], 0 when unset. */
-export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: string): number {
+export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: string, isStock = false): number {
   if (typeof sigmaBps === 'number' && sigmaBps >= 50 && sigmaBps <= 200) {
     return sigmaBps / 10000;
   }
-  return sigmaForAsset(asset);
+  return sigmaForAsset(asset, isStock);
 }
 export const HOUSE_OVERROUND = 1.05;
 // Inventory skew, fix 2, 5 Dec 2026: odds are priced from the

@@ -232,10 +232,13 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
-// Asset of a leg, 'SOL', 'ETH' or 'BTC'. Old callers send none,
-// which means SOL, the old behaviour.
+// Asset of a leg, any symbol. Old callers send none, which
+// means SOL, the old behaviour.
 function assetOf(leg: any): string {
-  if (typeof leg?.asset === 'string' && (leg.asset === 'ETH' || leg.asset === 'BTC')) return leg.asset;
+  if (typeof leg?.asset === 'string') {
+    const symbol = leg.asset.trim().toUpperCase();
+    if (symbol && symbol.length <= 32) return symbol;
+  }
   return 'SOL';
 }
 
@@ -286,6 +289,11 @@ function decodeMarket(dataB64: string): any {
     resolvedPriceMicroUsd: i64(290),
     thresholdMicroUsd: u64(200),
     closeTs: i64(240),
+    // Source id stored on the market at offset 208, 32 bytes,
+    // the asset symbol, the authority for which price settles
+    // the market. Empty on markets created before the 8 Dec
+    // 2026 redeploy, which fall back to the market id rule.
+    sourceId: new TextDecoder().decode(bytes.slice(208, 240)).replace(/\0+$/, ''),
     // Market id lives in reserved[0..8], which starts at
     // offset 308.
     marketId: u64(308),
@@ -470,10 +478,12 @@ async function ensureLegDetails(
 // Series label for a market id. Market ids are base + epoch
 // slot, with bases 5000000 to 8000000 for SOL, 15000000 to
 // 18000000 for ETH and 25000000 to 28000000 for BTC, all house
-// odds. Used only to backfill legs from the chain, where the
-// series was never stored on chain.
+// odds, plus Tier 1d bases at 100000000 and up. Used only to
+// backfill legs from the chain, where the series was never
+// stored on chain.
 function seriesForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
+  if (base >= 100_000_000) return '1d';
   const labels: Record<number, string> = {
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
     15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
@@ -730,7 +740,7 @@ async function refreshMulti(wallet: string, multiAddress: string): Promise<any> 
     legMeta.push({
       market_address: marketAddress,
       market_id: Number(market.marketId),
-      asset: assetForMarketId(Number(market.marketId)),
+      asset: market.sourceId || assetForMarketId(Number(market.marketId)),
       series: seriesForMarketId(Number(market.marketId)),
       side: leg.side,
       locked_odds_milli: leg.lockedOddsMilli > 0 ? leg.lockedOddsMilli : null,

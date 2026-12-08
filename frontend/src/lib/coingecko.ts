@@ -156,7 +156,7 @@ export async function fetchLiveBtcPrice(connection?: Connection): Promise<LivePr
 // source id 32, price micro USD i64 at 40, price ts i64 at 48,
 // posted at i64 at 56.
 export async function fetchPostedPrice(
-  asset: 'SOL' | 'ETH' | 'BTC',
+  asset: string,
   connection: Connection,
 ): Promise<LivePrice | null> {
   try {
@@ -183,7 +183,7 @@ export async function fetchPostedPrice(
 // Age in seconds of the keeper posted price for one asset, read
 // from the chain. Null means unknown, treated as stale.
 export async function fetchPostedPriceAge(
-  asset: 'SOL' | 'ETH' | 'BTC',
+  asset: string,
   connection: Connection,
 ): Promise<number | null> {
   const price = await fetchPostedPrice(asset, connection);

@@ -59,11 +59,14 @@ export const KEEPER_PUBKEY = new PublicKey(
   'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9',
 );
 
-/** Source id for an asset: "SOL", "ETH" or "BTC", the CoinGecko
- * id the keeper posts under, zero padded to 32 bytes on chain. */
+/** Source id for an asset: the symbol itself, for example
+ * "SOL", "XRP" or "AAPL", the id the keeper posts under, zero
+ * padded to 32 bytes on chain. The market stores it at
+ * creation, and every price check after that reads it from
+ * the market, never from a fixed list, so a symbol that joins
+ * the daily Top 20 gets a market with no code change. */
 export function sourceIdForAsset(asset: string): string {
-  if (asset === 'BTC') return 'BTC';
-  return asset === 'ETH' ? 'ETH' : 'SOL';
+  return asset.trim().toUpperCase();
 }
 
 /** Source id bytes for an asset, 32 bytes, zero padded. */
@@ -82,7 +85,7 @@ export function postedPricePda(asset: string): [PublicKey, number] {
   );
 }
 
-/** Posted price account for an asset, 'SOL', 'ETH' or 'BTC'. */
+/** Posted price account for an asset, any symbol. */
 export function postedPriceAccountForAsset(asset: string): PublicKey {
   return postedPricePda(asset)[0];
 }
@@ -92,18 +95,25 @@ export function configPda(): [PublicKey, number] {
   return PublicKey.findProgramAddressSync([Buffer.from('config')], PROGRAM_ID);
 }
 
-/** Asset for a market source id. Unknown ids are SOL, the old
- * behaviour, so markets created before ETH keep working. */
-export function assetForSourceId(sourceId: string): 'SOL' | 'ETH' | 'BTC' {
+/** Asset for a market source id: the symbol itself, uppercased.
+ * Old CoinGecko ids map to their symbol, so a market created
+ * before symbols were stored still reads right. */
+export function assetForSourceId(sourceId: string): string {
   const id = sourceId.trim().toUpperCase();
-  if (id === 'BTC' || id === 'BITCOIN') return 'BTC';
-  return id === 'ETH' || id === 'ETHEREUM' ? 'ETH' : 'SOL';
+  if (id === 'BITCOIN') return 'BTC';
+  if (id === 'ETHEREUM') return 'ETH';
+  if (id === 'SOLANA') return 'SOL';
+  return id;
 }
 
-/** Asset for a market id. ETH series use bases 11000000 to
- * 18000000, BTC series use bases 21000000 to 28000000, SOL
- * series use 1000000 to 8000000, same rule as the program,
- * source_id_for_market_id in state.rs. */
+/** Asset for a market id, legacy rule for the three house
+ * assets only. ETH series use bases 11000000 to 18000000,
+ * BTC series use bases 21000000 to 28000000, SOL series use
+ * 1000000 to 8000000, same rule as the program,
+ * source_id_for_market_id in state.rs. A Tier 1d market id,
+ * base 100000000 and up, carries no asset in the id: its
+ * asset is the source id stored on the market, read with
+ * assetForSourceId, never this function. */
 export function assetForMarketId(marketId: number): 'SOL' | 'ETH' | 'BTC' {
   if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
@@ -139,8 +149,9 @@ export const ASSET_SERIES: Record<string, { baseId: number; seconds: number }[]>
 /** The market ids of the other three durations of the same
  * asset, in duration order 30m, 1h, 4h, 1d, for the epoch the
  * clock is in. Empty for a market id outside the house series,
- * which has no siblings. Same rule as sibling_market_ids in
- * program/src/state.rs. */
+ * which has no siblings. A Tier 1d market has no siblings
+ * either: it is the only duration for its asset. Same rule as
+ * sibling_market_ids in program/src/state.rs. */
 export function siblingMarketIds(marketId: number, nowSecs: number): number[] {
   const asset = assetForMarketId(marketId);
   const series = ASSET_SERIES[asset];
@@ -610,9 +621,19 @@ export function createMarketIx(
   closeTs: bigint,
   mode: number = MODE_HOUSE,
   sigmaBps: number = 0,
+  // Source id, the asset symbol, for example "XRP". Appended
+  // as 32 zero padded bytes after sigma_bps, the layout the
+  // program reads since the 8 Dec 2026 redeploy. Empty means
+  // 32 zero bytes, and the program falls back to deriving the
+  // source id from the market id, so old SOL, ETH and BTC
+  // markets keep working.
+  sourceId: string = '',
 ): TransactionInstruction {
   const [market] = marketPda(creator, id);
   const [vault] = vaultPda(market);
+  const sourceIdBytes = new Uint8Array(32);
+  const symbolBytes = new TextEncoder().encode(sourceIdForAsset(sourceId));
+  sourceIdBytes.set(symbolBytes.slice(0, 32));
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -632,6 +653,7 @@ export function createMarketIx(
       borshI64(closeTs),
       new Uint8Array([mode]),
       borshU32(sigmaBps),
+      sourceIdBytes,
     ),
   });
 }
@@ -665,7 +687,7 @@ export async function placeBetIx(
   // Every bet needs the live price to lock the odds, and the pool
   // to take the stake, as trailing accounts after rent. The price
   // account is the keeper posted price account for the market's
-  // own asset, SOL, ETH or BTC, never a fixed SOL account. After
+  // own asset, any symbol, never a fixed SOL account. After
   // the pool comes the config account, then the sibling markets,
   // so the program can read the aggregate book for the asset.
   const [pool] = housePoolPda();
@@ -946,7 +968,7 @@ export function decodeMultiBet(address: PublicKey, data: Uint8Array): MultiBetSt
 export interface MultiLegArg {
   market: PublicKey;
   side: number;
-  /** Asset for this leg, 'SOL', 'ETH' or 'BTC'. Defaults to
+  /** Asset for this leg, any symbol. Defaults to
    * SOL when not given, the old behaviour. A mixed slip passes
    * each leg's own asset, one posted price account per leg,
    * in leg order. */

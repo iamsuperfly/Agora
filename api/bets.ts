@@ -259,10 +259,13 @@ async function sb(path: string, method: string, body?: unknown, prefer?: string)
   return JSON.parse(text);
 }
 
-// Asset of a bet, 'SOL', 'ETH' or 'BTC'. Old callers send none,
-// which means SOL, the old behaviour.
+// Asset of a bet, any symbol. Old callers send none, which
+// means SOL, the old behaviour.
 function assetOf(bet: any): string {
-  if (typeof bet?.asset === 'string' && (bet.asset === 'ETH' || bet.asset === 'BTC')) return bet.asset;
+  if (typeof bet?.asset === 'string') {
+    const symbol = bet.asset.trim().toUpperCase();
+    if (symbol && symbol.length <= 32) return symbol;
+  }
   return 'SOL';
 }
 
@@ -314,6 +317,10 @@ function decodeMarket(dataB64: string): any {
     resolvedPriceMicroUsd: i64(290),
     thresholdMicroUsd: u64(200),
     closeTs: i64(240),
+    // Source id stored on the market at offset 208, 32 bytes,
+    // the asset symbol. Empty on markets created before the
+    // 8 Dec 2026 redeploy.
+    sourceId: new TextDecoder().decode(bytes.slice(208, 240)).replace(/\0+$/, ''),
   };
 }
 

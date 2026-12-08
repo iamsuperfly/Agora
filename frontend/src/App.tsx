@@ -45,6 +45,7 @@ import {
   questionFor,
   roundThresholdUsd,
   seriesForAsset,
+  tierBaseIdForIndex,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
@@ -132,11 +133,13 @@ const CASHOUT_MAX_PRICE_AGE_SECS = 300;
 // limit that kept marking slips stale and blocking placement.
 const MULTI_REPRICE_MAX_PRICE_AGE_SECS = 300;
 
-// All twelve series the keeper creates, house odds only,
+// All twelve old series the keeper creates, house odds only,
 // 30m, 1h, 4h, 1d, SOL, ETH and BTC. The picker only shows the four
 // series of the picked asset, but a wallet can have bets in any of
-// the twelve, so the repair scan below walks all of them. Old
-// parimutuel markets are not scanned any more: every parimutuel
+// the twelve, so the repair scan below walks all of them. Tier 1d
+// series are not listed here: they come from the Top 20 lock at
+// run time, and the repair scan builds them from the lock lists.
+// Old parimutuel markets are not scanned any more: every parimutuel
 // position is settled and claimed, and the old rows already saved
 // in Supabase still show in My bets.
 const ALL_SERIES: { label: string; seconds: number; baseId: number; asset: string }[] = [
@@ -237,6 +240,8 @@ async function scanSeriesBets(
 
 function labelForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
+  // Tier 1d bases, 100000000 and up, are all 1d.
+  if (base >= 100_000_000) return '1d';
   const labels: Record<number, string> = {
     1000000: '30m', 2000000: '1h', 3000000: '4h', 4000000: '1d',
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
@@ -248,7 +253,10 @@ function labelForMarketId(marketId: number): string {
   return labels[base] ?? '30m';
 }
 
-/** Asset for a market id, same rule as the program. */
+/** Asset for a market id, same rule as the program, for the
+ * old three assets only. A Tier 1d market id carries no asset
+ * in the id: its asset is the source id stored on the market,
+ * so callers that have the market use that instead. */
 function assetForMarketId(marketId: number): string {
   if (marketId >= 21_000_000 && marketId <= 28_999_999) return 'BTC';
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
@@ -258,7 +266,10 @@ function betInputFor(found: FoundBet): BetInput {
   return {
     market_address: found.address.toBase58(),
     market_id: found.marketId,
-    asset: assetForMarketId(found.marketId),
+    // The asset is the source id stored on the market, the
+    // authority, never guessed from the market id: a Tier 1d
+    // id carries no asset in it.
+    asset: found.market.sourceId || assetForMarketId(found.marketId),
     series: labelForMarketId(found.marketId),
     side: found.position.side,
     stake_usdc: Number(found.position.amountYes + found.position.amountNo) / 1000000,
@@ -295,11 +306,11 @@ function formatCloseDateTime(tsSecs: number): string {
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction, signMessage } = useWallet();
-  // Asset picker, SOL, ETH or BTC, default SOL. Everything below
-  // follows the pick: live price, threshold, market list, odds.
-  // Multi slips can still mix all three assets, a leg keeps its
+  // Asset picker, any Top 20 symbol, default SOL. Everything
+  // below follows the pick: live price, threshold, market list,
+  // odds. Multi slips can still mix all assets, a leg keeps its
   // own asset, the picker only chooses what the main market shows.
-  const [asset, setAsset] = useState<'SOL' | 'ETH' | 'BTC'>('SOL');
+  const [asset, setAsset] = useState<string>('SOL');
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
   // bet slip on the right with Bet Slip, Cash Out and My Bets tabs.
@@ -314,10 +325,17 @@ export default function App() {
   const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
   const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
   const [liveBtcPrice, setLiveBtcPrice] = useState<LivePrice | null>(null);
-  // Live price of the picked asset. All three assets are fetched,
-  // so a multi slip with legs in any of them still prices each
-  // leg live.
-  const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : liveSolPrice;
+  // Live price of the picked asset. The old three are fetched
+  // on their own tick below. A Tier asset takes its live price
+  // from its Top 20 row, refreshed on the same 10 second tick
+  // as the list, so no extra price fetch is needed per asset.
+  const tierRowForAsset = tierCrypto.find((r) => r.symbol === asset)
+    ?? tierStocks.find((r) => r.symbol === asset)
+    ?? null;
+  const tierLivePrice: LivePrice | null = tierRowForAsset && tierRowForAsset.priceUsd !== null
+    ? { priceUsd: tierRowForAsset.priceUsd, confUsd: 0, publishTime: new Date(), ageSeconds: 0, source: 'CoinGecko' }
+    : null;
+  const livePrice = asset === 'BTC' ? liveBtcPrice : asset === 'ETH' ? liveEthPrice : asset === 'SOL' ? liveSolPrice : tierLivePrice;
   const [priceError, setPriceError] = useState('');
   const [, setSentiment] = useState<Sentiment | null>(null);
   const [, setSentimentSamples] = useState<SentimentSample[]>(() =>
@@ -550,8 +568,20 @@ export default function App() {
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlight = useRef(false);
 
-  const assetSeries = seriesForAsset(asset);
-  const series = assetSeries[duration] ?? SERIES[duration];
+  // Lock index of the picked asset in the day's combined Top
+  // 20, crypto 0 to 19 then stocks 20 to 39, read from the lock
+  // lists at run time. The old three need no index: their series
+  // are fixed. A Tier asset without an index yet, lock still
+  // loading, has no series until the lock lands.
+  const tierIndex = useMemo(() => {
+    const ci = tierCrypto.findIndex((r) => r.symbol === asset);
+    if (ci >= 0) return ci;
+    const si = tierStocks.findIndex((r) => r.symbol === asset);
+    if (si >= 0) return 20 + si;
+    return undefined;
+  }, [asset, tierCrypto, tierStocks]);
+  const assetSeries = seriesForAsset(asset, tierIndex);
+  const series = assetSeries[duration] ?? assetSeries[0] ?? SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
   const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd, asset) : null;
   const previewQuestion = previewThreshold !== null
@@ -683,9 +713,10 @@ export default function App() {
   }, [connection]);
   // Tier 1 list, 8 Dec 2026: top 20 crypto and top 20 stocks
   // from CoinGecko, through /api/coingecko, so the key stays
-  // server side. Only SOL, ETH and BTC are on chain so far, the
-  // rest of the list shows its CoinGecko price with a plain
-  // "coming soon on chain" state, never a faked market.
+  // server side. All 40 are on chain as 1d markets, SOL, ETH
+  // and BTC on their old series plus a 1d market each, the rest
+  // on a Tier 1d series each, so every row shows live odds and
+  // is pickable, never a faked market.
   // Daily lock: the Top 20 membership is locked once per
   // Africa/Lagos calendar day in localStorage, in the
   // coingecko lib. This effect fetches on every load and
@@ -754,7 +785,7 @@ export default function App() {
       }
       const entries = await Promise.all(
         [...assets].map(async (a) => {
-          const age = await fetchPostedPriceAge(a as 'SOL' | 'ETH' | 'BTC', connection);
+          const age = await fetchPostedPriceAge(a, connection);
           return [a, age] as const;
         }),
       );
@@ -1159,6 +1190,20 @@ export default function App() {
           fullBackfillWallet.current = publicKey.toBase58();
           for (const def of ALL_SERIES) {
             const found = await scanSeriesBets(conn, publicKey, def, 50);
+            scanned.push(...found);
+          }
+          // Tier 1d series, 8 Dec 2026: one per Top 20 member
+          // that is not SOL, ETH or BTC, from the lock lists at
+          // run time, never a fixed list. 1d markets only go
+          // back a few days, so 3 epochs back is enough, and
+          // the per load diff below covers the selected series
+          // on every load after this.
+          const tierDefs = [
+            ...tierCrypto.map((r, i) => ({ label: '1d', seconds: 86400, baseId: tierBaseIdForIndex(i), asset: r.symbol })),
+            ...tierStocks.map((r, i) => ({ label: '1d', seconds: 86400, baseId: tierBaseIdForIndex(20 + i), asset: r.symbol })),
+          ].filter((d) => d.asset !== 'SOL' && d.asset !== 'ETH' && d.asset !== 'BTC');
+          for (const def of tierDefs) {
+            const found = await scanSeriesBets(conn, publicKey, def, 3);
             scanned.push(...found);
           }
         } else {
@@ -1754,7 +1799,7 @@ export default function App() {
       // the reprice to the slowest single call.
       const legResults = await Promise.all(
         liveSlipLegs.map(async (leg) => {
-          const legAsset = (leg.asset ?? 'SOL') as 'SOL' | 'ETH' | 'BTC';
+          const legAsset = leg.asset ?? 'SOL';
           const [postedPrice, info] = await Promise.all([
             fetchPostedPrice(legAsset, conn),
             fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
@@ -2341,6 +2386,7 @@ export default function App() {
   // shifted with it showed odds the program would never lock.
   // The odds on a bet already placed are locked and do not move.
   const marketAsset = market ? assetForSourceId(market.sourceId) : asset;
+  const marketIsStock = tierStocks.some((r) => r.symbol === marketAsset);
   // Aggregate book for this asset, fix 3, 5 Dec 2026: the
   // capped payouts owed on each side, summed across this
   // market and its three sibling durations. Only open markets
@@ -2374,7 +2420,7 @@ export default function App() {
         noLiabilityUsdc: market ? Number(market.noLiability) / 1000000 : 0,
         aggYesLiabilityUsdc: aggBook.yes,
         aggNoLiabilityUsdc: aggBook.no,
-        sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset),
+        sigmaUsd: sigmaUsdForMarket(market?.sigmaBps, marketAsset, marketIsStock),
       })
     : null;
   const betAmountNum = Number.parseFloat(betAmount) || 0;
@@ -2408,7 +2454,7 @@ export default function App() {
           noLiabilityUsdc: Math.max(0, Number(market.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
           aggYesLiabilityUsdc: Math.max(0, aggBook.yes - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
           aggNoLiabilityUsdc: Math.max(0, aggBook.no - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
-          sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset),
+          sigmaUsd: sigmaUsdForMarket(market.sigmaBps, marketAsset, marketIsStock),
         })
       : null;
   const positionCurrentOdds =
@@ -3047,30 +3093,45 @@ export default function App() {
     );
   }
 
-  // Tier 1 rows for the market list, and preview odds for the
-  // three assets that are on chain. The preview uses an empty
-  // book, so it is the odds before any money on this market,
-  // and the bet card below shows the live odds with the real
-  // book. Stocks and the rest of the top 20 have no odds yet,
-  // they show "coming soon on chain", never a faked market.
+  // Tier 1 rows for the market list, and preview odds for every
+  // asset on chain. The preview uses an empty book, so it is the
+  // odds before any money on this market, and the bet card below
+  // shows the live odds with the real book. The old three take
+  // their live price from the price tick, a Tier asset from its
+  // Top 20 row, refreshed every 10 seconds, so every row has a
+  // live price and live odds, never a faked market.
   const tierRows = assetClass === 'crypto' ? tierCrypto : tierStocks;
   const liveByAsset: Record<string, LivePrice | null> = { SOL: liveSolPrice, ETH: liveEthPrice, BTC: liveBtcPrice };
+  for (const row of [...tierCrypto, ...tierStocks]) {
+    if (row.priceUsd !== null) {
+      liveByAsset[row.symbol] = { priceUsd: row.priceUsd, confUsd: 0, publishTime: new Date(), ageSeconds: 0, source: 'CoinGecko' };
+    }
+  }
   const rowOdds = (symbol: string): { yes: number; no: number } | null => {
     const lp = liveByAsset[symbol];
     if (!lp) return null;
     if (symbol === asset && house) return { yes: house.yesOdds, no: house.noOdds };
-    const timeLeftRow = seriesClose - nowSecs;
+    // A Tier row is always a 1d market, closing at the next
+    // 00:00 UTC, so its preview odds use that close, not the
+    // selected duration of the old three.
+    const isTierRow = symbol !== 'SOL' && symbol !== 'ETH' && symbol !== 'BTC';
+    const rowClose = isTierRow ? (Math.floor(nowSecs / 86400) + 1) * 86400 : seriesClose;
+    const timeLeftRow = rowClose - nowSecs;
     if (timeLeftRow <= 0) return null;
+    const isStock = tierStocks.some((r) => r.symbol === symbol);
     const o = houseOdds({
       livePriceUsd: lp.priceUsd,
       thresholdUsd: roundThresholdUsd(lp.priceUsd, symbol),
       timeLeftSecs: timeLeftRow,
-      sigmaUsd: sigmaForAsset(symbol),
+      sigmaUsd: sigmaForAsset(symbol, isStock),
     });
     return { yes: o.yesOdds, no: o.noOdds };
   };
-  const selectMarketRow = (symbol: 'SOL' | 'ETH' | 'BTC', side: number): void => {
+  const selectMarketRow = (symbol: string, side: number): void => {
     setAsset(symbol);
+    // A Tier asset has one duration only, 1d, so a duration
+    // picked for SOL, ETH or BTC would point past its series.
+    setDuration(0);
     setBetSide(side);
     const el = document.getElementById('bet');
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -3190,11 +3251,7 @@ export default function App() {
         <div className="markets">
       <section className="market-list" aria-label="Markets">
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
-        {assetClass === 'crypto' ? (
-          <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
-        ) : (
-          <p className="market-note">Stocks are not on chain yet. Prices below are tokenized prices from CoinGecko, markets are coming soon.</p>
-        )}
+        <p className="market-note">{displayQuestion} Closes {formatCloseTime(seriesClose)}, in {formatTimeLeft(timeLeft)}.</p>
         {tierLoading && tierRows.length === 0 && (
           <p className="market-note">Loading top list from CoinGecko...</p>
         )}
@@ -3202,8 +3259,7 @@ export default function App() {
           <p className="market-note">{tierError}</p>
         )}
         {tierRows.map((row) => {
-          const onChain = row.symbol === 'SOL' || row.symbol === 'ETH' || row.symbol === 'BTC';
-          const odds = onChain ? rowOdds(row.symbol) : null;
+          const odds = rowOdds(row.symbol);
           const change = row.change24h;
           // Stale sides, 8 Dec 2026: only the featured asset
           // has a loaded aggregate book, so only its row can
@@ -3221,10 +3277,10 @@ export default function App() {
               </div>
               <div className="market-price">{row.priceUsd !== null ? `$${row.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Price unavailable'}</div>
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
-              {onChain && odds ? (
+              {odds ? (
                 <>
-                  <button type="button" disabled={rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_YES)}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" disabled={rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol as 'SOL' | 'ETH' | 'BTC', SIDE_NO)}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
+                  <button type="button" disabled={rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol, SIDE_YES)}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" disabled={rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol, SIDE_NO)}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
@@ -3232,7 +3288,7 @@ export default function App() {
             </div>
           );
         })}
-        <p className="market-note">Data by CoinGecko API. {assetClass === 'crypto' ? 'SOL, ETH and BTC are live on chain now. The rest of the top 20 shows its CoinGecko price and is coming soon on chain.' : 'Stocks are not on chain yet. Prices are from CoinGecko, markets are coming soon.'}</p>
+        <p className="market-note">Data by CoinGecko API. All 40 top assets are live on chain now, as 1d markets closing at 00:00 UTC, plus 30m, 1h and 4h markets for SOL, ETH and BTC.</p>
         {tierRows.length > 0 && tierLockDate && (
           <p className="market-note">Top 20 locked for {formatLockDate(tierLockDate)}, updates tomorrow.</p>
         )}
@@ -3242,11 +3298,6 @@ export default function App() {
       </section>
       <section className="card" id="market">
         <h2>Market, {series.label}</h2>
-        {assetClass === 'stocks' ? (
-          <div>
-            <p>Stocks are not on chain yet. There is no stock market to bet on right now, the prices above are tokenized prices from CoinGecko, and stock markets are coming soon.</p>
-          </div>
-        ) : (
         <>
         {!market && (
           <div>
@@ -3288,10 +3339,9 @@ export default function App() {
           </div>
         )}
         </>
-        )}
       </section>
 
-      {assetClass === 'crypto' && market !== null && market.status === 0 && (
+      {market !== null && market.status === 0 && (
         <section className="card" id="bet">
           <h2>Place a bet <button className="info-btn" type="button" aria-label="Bet limits and multi bet slip" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
           {infoOpen('placeBet') && (
