@@ -1,18 +1,17 @@
 # Agora Supabase
 
 Project: Agora
-Project URL: to be set when the Agora Supabase project is created
-Project ref: to be set when the Agora Supabase project is created
+Project URL: https://regcmnrlrohjnwquatgd.supabase.co
+Project ref: regcmnrlrohjnwquatgd
 Region: West EU (Ireland), eu-west-1
 Plan: Free, Nano
 Account: sendamailtosuperfly@gmail.com
-Status: ready, schema applied 4 Dec 2026 (four tables, RLS on,
-one policy only on `share_codes`). The grants migration and the
-sessions migration were applied 4 Dec 2026. The cashed out
-migration and the multi bets migration below are NOT applied
-yet: a cash out is recorded as a win or a loss until the first
-is applied, and a multi bet slip is not saved or shared until
-the second is applied. See "How to apply".
+Status: project created 8 Dec 2026, schema NOT applied yet.
+Apply the migrations in date order before any bet, market,
+profile, or Top 20 lock is written, so there is no backfill
+later. The cashed out migration and the multi bets migration
+are corrected for Agora before first apply: cap 1000 USDC
+per slip, multi up to 12 legs, not Gerda's 100 USDC and 6 legs.
 
 ## What lives here
 
@@ -51,10 +50,20 @@ Current migrations, apply in order:
   `legs`, `combined_odds_milli` and `capped_payout_usdc` to
   `share_codes`, so one code can share a whole slip. RLS on,
   no policies, grants to `service_role` only, in the same file.
-  NOT applied yet: apply it after the cashed out file, before
-  multi bets can be saved or shared live. Until then, placing
-  a multi bet works on chain, but My bets will not save the
-  slip and sharing it will fail server side.
+  Agora values, corrected 8 Dec 2026 before first apply: cap
+  1000 USDC per slip, 2 to 12 legs per slip, multi max stake
+  50 USDC, single max stake 20 USDC. NOT applied yet: apply
+  it after the cashed out file, before multi bets can be saved
+  or shared live. Until then, placing a multi bet works on
+  chain, but My bets will not save the slip and sharing it will
+  fail server side.
+- `migrations/20261208_add_profiles_top20_locks_user_markets.sql`
+  Adds `tier` and `coingecko_id` to `bets`, `multi_bets`,
+  `multi_legs`, and `share_codes`, and creates `profiles`,
+  `top20_locks`, and `user_markets`. RLS on, no policies,
+  grants to `service_role` only, in the same file. NOT applied
+  yet: apply it last, after the multi bets file, before any
+  profile, Top 20 lock, or Tier 2 market is written.
 
 ## What each table is for, in plain language
 
@@ -92,10 +101,23 @@ Current migrations, apply in order:
   after the slip lands on chain. It keeps the slip account, the
   slip id, the stake, the combined odds, the capped payout, the
   status, and the payout. One row per wallet and slip account.
-- `multi_legs`: one row per pick in a slip, 2 to 6 per slip. It
+- `multi_legs`: one row per pick in a slip, 2 to 12 per slip. It
   keeps the market, the time frame, the side, the locked odds,
   the threshold, the close time, and the result, pending, won,
   lost or void. A leg is void when its market was cancelled.
+- `profiles`: one row per wallet, with the username the user
+  shares instead of the wallet address, and
+  `show_username_on_slip`, true by default. The shareable bet
+  slip image shows the username only if the user allows it, and
+  never shows the wallet address as a fallback.
+- `top20_locks`: one shared Top 20 lock per Lagos calendar day,
+  per asset class, crypto or stocks. One row per day per class,
+  members is the locked list of 20, prices is the last known
+  snapshot. This replaces the per browser localStorage lock.
+- `user_markets`: one row per Tier 2 user created market, with
+  creator wallet, CoinGecko id, token mint, direction, threshold,
+  close time, status, and pool totals per side. Winner takes all,
+  pool splits pro rata among the winners.
 
 What is NOT in this migration, on purpose:
 - ETH and BTC: a future migration only. Adding ETH and BTC needs
@@ -169,11 +191,14 @@ GRANT ALL. RLS stays on exactly as before.
 
 ## How to apply
 
-Apply the migrations in order. The first file, the grants
-file, and the sessions file were already applied 4 Dec 2026;
-the cashed out file and the multi bets file are new and must
-be applied next, cashed out first, then multi bets. Grants take effect immediately, no
-Vercel redeploy is needed for them.
+Apply the migrations in order, all of them, none applied yet
+to this project. The 4 Dec 2026 apply dates in the Gerda copy
+were for Gerda, not for Agora project regcmnrlrohjnwquatgd.
+Order: create users, bets, share codes, then grants, then
+sessions, then cashed out, then multi bets, then the asset
+column, then 20261208 profiles, Top 20 locks, user markets.
+Grants take effect immediately, no Vercel redeploy is needed
+for them.
 
 Option 1, dashboard (simplest, no install):
 
@@ -190,10 +215,15 @@ Option 1, dashboard (simplest, no install):
    the whole file, paste it into a new query, and run it.
 7. Then open `migrations/20261204_add_multi_bets.sql`, copy
    the whole file, paste it into a new query, and run it.
-8. Check the Tables page: `users`, `bets`, `share_codes`,
-   `sessions`, `multi_bets` and `multi_legs` should all be
-   there, with RLS enabled, and `bets` should have a
-   `cashout_usdc` column.
+8. Then open `migrations/20261205_add_asset.sql`, copy the
+   whole file, paste it into a new query, and run it.
+9. Then open `migrations/20261208_add_profiles_top20_locks_user_markets.sql`,
+   copy the whole file, paste it into a new query, and run it.
+10. Check the Tables page: `users`, `bets`, `share_codes`,
+   `sessions`, `multi_bets`, `multi_legs`, `profiles`,
+   `top20_locks`, and `user_markets` should all be there, with
+   RLS enabled, and `bets` should have `cashout_usdc`,
+   `tier`, and `coingecko_id` columns.
 
 Option 2, Supabase CLI:
 
@@ -203,10 +233,11 @@ Option 2, Supabase CLI:
 3. Run the migration with the CLI. Do not edit the file after
    it has been applied; write a new migration file instead.
 
-After applying, verify in the dashboard: six tables, RLS on
+After applying, verify in the dashboard: nine tables, RLS on
 for each, one policy only, `share_codes_anon_select_by_code`
 on `share_codes`, no policies on `users`, `bets`,
-`sessions`, `multi_bets` or `multi_legs`, and the indexes listed in the migration file. Then
+`sessions`, `multi_bets`, `multi_legs`, `profiles`,
+`top20_locks`, or `user_markets`, and the indexes listed in the migration files. Then
 verify live: a signed call to `/api/bets` list must return 200,
 not 403, and a sign-in must return a session token that still
 works for a profile call the next day, with no fresh sign.

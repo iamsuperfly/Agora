@@ -1,6 +1,6 @@
 -- Agora Supabase schema, migration 20261204, multi bets
--- Project: Agora, Supabase project to be created
--- https://AGORA_SUPABASE_PROJECT.supabase.co
+-- Project: Agora, regcmnrlrohjnwquatgd
+-- https://regcmnrlrohjnwquatgd.supabase.co
 --
 -- This file is the source of truth for the schema. It lives in
 -- GitHub first (iamsuperfly/Agora, supabase/migrations/). The
@@ -12,22 +12,24 @@
 --
 -- Why this change exists: a multi bet is one slip with several
 -- picks, one stake, combined odds that multiply, and a max payout
--- of 100 USDC per slip. A single bet row cannot hold it, because
+-- of 1000 USDC per slip. A single bet row cannot hold it, because
 -- a slip spans several markets. So a multi bet gets its own
 -- tables, multi_bets with one row per slip and multi_legs with
 -- one row per pick, and share_codes gets columns so one code can
 -- share a whole slip.
 --
--- Status: written 4 Dec 2026, NOT applied to Supabase yet.
+-- Status: written 4 Dec 2026 for Gerda, corrected 8 Dec 2026
+-- for Agora before first apply: cap 100 USDC to 1000 USDC,
+-- legs 6 to 12. NOT applied to Supabase yet.
 -- Apply it in the Supabase SQL Editor before multi bets can be
 -- saved or shared live. Until then, placing a multi bet works on
 -- chain, but My bets will not save the slip and sharing it will
 -- fail server side.
 --
 -- Multi bet rules, decided 4 Dec 2026:
--- - 2 to 6 legs per slip, one pick per market, one stake.
+-- - 2 to 12 legs per slip, one pick per market, one stake.
 -- - Combined odds multiply, payout is stake x combined odds,
---   capped at 100 USDC per slip. The cap is per slip, it is not
+--   capped at 1000 USDC per slip. The cap is per slip, it is not
 --   the pool target: the house pool has no target.
 -- - All legs must win. One loss ends the slip, the stake stays
 --   in the house pool. Claim only when every leg has won.
@@ -49,7 +51,7 @@
 -- multi_id is the slip id the bettor passed at placement.
 -- combined_odds_milli: combined odds x 1000, for example 4815
 -- for 4.82x. capped_payout_usdc: the most the slip can pay,
--- stake x combined odds capped at 100 USDC.
+-- stake x combined odds capped at 1000 USDC.
 -- status: open, won, lost, claimed, refunded, cashed_out.
 -- payout_usdc: what the slip paid, or will pay, null until known.
 -- claimed: true after the user claims or cashes out, so My bets
@@ -71,7 +73,7 @@ create table if not exists public.multi_bets (
   updated_at timestamptz not null default now(),
   constraint multi_bets_status_check check (status in ('open', 'won', 'lost', 'claimed', 'refunded', 'cashed_out')),
   constraint multi_bets_stake_check check (stake_usdc >= 1 and stake_usdc <= 50),
-  constraint multi_bets_payout_check check (capped_payout_usdc is null or capped_payout_usdc <= 100)
+  constraint multi_bets_payout_check check (capped_payout_usdc is null or capped_payout_usdc <= 1000)
 );
 
 -- One slip per wallet and multi account, matching the program:
@@ -87,7 +89,7 @@ create index if not exists multi_bets_created_at_idx
   on public.multi_bets (created_at);
 
 -- ----------------------------------------------------------------
--- multi_legs: one row per pick in a slip, 2 to 6 per slip.
+-- multi_legs: one row per pick in a slip, 2 to 12 per slip.
 -- result: pending, won, lost, void. A leg is void when its
 -- market was cancelled. The server updates each leg result from
 -- the chain when the slip is refreshed.
