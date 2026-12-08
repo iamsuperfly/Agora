@@ -360,7 +360,8 @@ export default function App() {
   const [siblingMarkets, setSiblingMarkets] = useState<ReturnType<typeof decodeMarket>[]>([]);
   // Last ten settled markets, public results, fix 4, 5 Dec 2026:
   // read from the market accounts on chain, previous epochs of
-  // all twelve series, both keeper creators, newest close first.
+  // the twelve house series plus the Tier 1d series from the
+  // daily Top 20 lock, both keeper creators, newest close first.
   // The odds offered come from /api/settled, the earliest bet
   // recorded per side per market in Supabase, because the chain
   // does not store offered odds. A market nobody bet on has no
@@ -1333,10 +1334,11 @@ export default function App() {
 
   // Last ten settled markets, fix 4, 5 Dec 2026, server side
   // since 6 Dec 2026: the browser used to read the previous
-  // three epochs of all twelve series itself, 72 market accounts
-  // one read each, and the list stayed empty in real browsers.
-  // The scan now runs in /api/settled, one Helius call for all
-  // 72 accounts, and the browser makes one fetch. Refreshes
+  // three epochs of the twelve house series itself, 72 market
+  // accounts one read each, and the list stayed empty in real
+  // browsers. The scan now runs in /api/settled, batched Helius
+  // calls for the twelve house series plus the Tier 1d series
+  // from the daily Top 20 lock, and the browser makes one fetch. Refreshes
   // every 60 seconds, not every 10 like the live market,
   // because settled results do not move between closes. A
   // failure leaves the previous list on screen instead of

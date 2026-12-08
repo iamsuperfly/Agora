@@ -8,13 +8,13 @@
 //
 // The settlement truth itself, winner, close price, threshold,
 // comes from the chain, read here, not by the browser. The browser
-// used to read the 72 market accounts itself, one read each, and
-// the list stayed empty in real browsers: 72 single-attempt reads
+// used to read the market accounts itself, one read each, and
+// the list stayed empty in real browsers: single-attempt reads
 // through the RPC proxy, every 60 seconds, on top of the live
-// market reads. The scan now runs here, one Helius call for all
-// 72 accounts, and the browser makes one fetch. The odds offered
-// come from Supabase, the earliest bet recorded per side per
-// market, because the chain does not store offered odds. A market
+// market reads. The scan now runs here, batched Helius calls for
+// all the accounts, and the browser makes one fetch. The odds
+// offered come from Supabase, the earliest bet recorded per side
+// per market, because the chain does not store offered odds. A market
 // nobody bet on has no odds to show, it still lists with its
 // close price. This is a public list of settled markets only,
 // never personal bet history.
@@ -53,6 +53,29 @@ const SERIES: { label: string; seconds: number; baseId: number; asset: string }[
   { label: '1d', seconds: 86400, baseId: 28000000, asset: 'BTC' },
 ];
 
+// Tier 1d series, 8 Dec 2026: one 1d market per daily Top 20
+// member that is not already on chain as SOL, ETH or BTC. The
+// series come from the same source as the live list, the daily
+// Top 20 lock in Supabase table top20_locks, read by
+// /api/top20 and locked per Africa/Lagos day, never a fixed
+// list of names. Base id is 100000000 plus the combined lock
+// index times 1000000, crypto 0 to 19 then stocks 20 to 39,
+// same rule as the keeper in api/keeper.ts buildTierSeries.
+// The scan reads the locks for today and the three previous
+// Lagos days, because a settled market from a previous epoch
+// was created under that day's lock, and an asset that dropped
+// out of today's lock still has a settled market to show. The
+// union of base ids across those four days is what gets
+// scanned, so lock churn never hides a settled result. The
+// asset shown for a Tier market comes from the source id
+// stored on the market account itself, never from the lock,
+// so a base id that meant one symbol yesterday and another
+// today still labels each market right.
+const TIER_BASE = 100_000_000;
+const TIER_SECONDS = 86400;
+const TIER_SLOTS = 40;
+const OLD_ASSETS = new Set(['SOL', 'ETH', 'BTC']);
+
 // Both keeper creators, new first. Markets created before the
 // 5 Dec 2026 key rotation live under the old creator, markets
 // after it under the new one; the scan checks both.
@@ -89,22 +112,104 @@ function marketPda(creator: PublicKey, id: number): PublicKey {
 
 // Market account layout, same offsets as
 // frontend/src/lib/solana.ts decodeMarket: threshold u64 at 200,
-// closeTs i64 at 240, status u8 at 288 (1 resolved), winning
-// side u8 at 289 (1 Yes, 2 No), resolved price i64 at 290.
+// source id 32 bytes at 208, closeTs i64 at 240, status u8 at
+// 288 (1 resolved), winning side u8 at 289 (1 Yes, 2 No),
+// resolved price i64 at 290. The source id is the asset symbol
+// itself for Tier markets, stored at creation, so the asset is
+// read from the market, never guessed from the market id.
 function decodeSettled(data: Buffer): {
   thresholdUsd: number;
   closeTs: number;
   resolvedPriceUsd: number;
   winningSide: number;
+  sourceId: string;
 } | null {
   if (data.length < 306 || data[288] !== 1) return null;
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const sourceId = Buffer.from(data.subarray(208, 240)).toString('utf8').replace(/\0+$/, '').trim();
   return {
     thresholdUsd: Number(d.getBigUint64(200, true)) / 1000000,
     closeTs: Number(d.getBigInt64(240, true)),
     resolvedPriceUsd: Number(d.getBigInt64(290, true)) / 1000000,
     winningSide: data[289],
+    sourceId,
   };
+}
+
+// Asset for a market source id, same rule as
+// frontend/src/lib/solana.ts assetForSourceId: the symbol
+// itself, uppercased, with the old CoinGecko ids mapped to
+// their symbol, so a market created before symbols were
+// stored still reads right.
+function assetForSourceId(sourceId: string): string {
+  const id = sourceId.trim().toUpperCase();
+  if (id === 'BITCOIN') return 'BTC';
+  if (id === 'ETHEREUM') return 'ETH';
+  if (id === 'SOLANA') return 'SOL';
+  return id;
+}
+
+// Calendar day in Africa/Lagos, offset by whole days, same
+// rule as api/top20.ts lagosToday, never UTC.
+function lagosDate(offsetDays: number): string {
+  const when = new Date(Date.now() + offsetDays * 86400_000);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Lagos',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(when);
+    const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? '';
+    const date = `${get('year')}-${get('month')}-${get('day')}`;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) return date;
+  } catch {
+    // Fall through to the UTC date below.
+  }
+  return when.toISOString().slice(0, 10);
+}
+
+// Tier 1d base ids from the daily Top 20 locks, today and the
+// three previous Lagos days, both asset classes. Returns the
+// union of base ids plus, per base id, the symbol from the
+// newest lock day that lists it, as a fallback label when a
+// market account carries no source id. Null when Supabase
+// cannot be read: the caller then scans all forty Tier slots
+// instead, so a Supabase outage never hides settled results.
+async function readTierSeries(): Promise<{ baseIds: number[]; symbolByBaseId: Map<number, string> } | null> {
+  const dates = [0, -1, -2, -3].map((o) => lagosDate(o));
+  let rows: any;
+  try {
+    rows = await sb(
+      `top20_locks?lock_date=in.(${dates.join(',')})&asset_class=in.(crypto,stocks)&select=lock_date,asset_class,members`,
+    );
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const baseIds = new Set<number>();
+  const symbolByBaseId = new Map<number, string>();
+  // Newest lock day first, so the fallback symbol for a base
+  // id is the newest one that lists it.
+  const sorted = [...rows].sort((a, b) => String(b.lock_date || '').localeCompare(String(a.lock_date || '')));
+  for (const row of sorted) {
+    const members = (row as Record<string, unknown>).members;
+    if (!Array.isArray(members)) continue;
+    const assetClass = (row as Record<string, unknown>).asset_class;
+    const offset = assetClass === 'stocks' ? 20 : assetClass === 'crypto' ? 0 : -1;
+    if (offset < 0) continue;
+    members.forEach((m: unknown, i: number) => {
+      const symbol = typeof (m as Record<string, unknown>)?.symbol === 'string'
+        ? String((m as Record<string, unknown>).symbol).toUpperCase()
+        : '';
+      if (!symbol || OLD_ASSETS.has(symbol)) return;
+      const baseId = TIER_BASE + (offset + i) * 1_000_000;
+      baseIds.add(baseId);
+      if (!symbolByBaseId.has(baseId)) symbolByBaseId.set(baseId, symbol);
+    });
+  }
+  if (baseIds.size === 0) return null;
+  return { baseIds: [...baseIds], symbolByBaseId };
 }
 
 async function sb(path: string): Promise<any> {
@@ -135,11 +240,14 @@ export default async function handler(req: any, res: any): Promise<void> {
     json(res, 503, { ok: false, error: 'Settled results are unavailable right now' });
     return;
   }
-  // Previous three epochs of all twelve series, both creators,
-  // same ids the browser scan used to read. 72 accounts, one
-  // getMultipleAccounts call, not 72 single reads.
+  // Previous three epochs of all twelve house series, plus
+  // the previous three 1d epochs of every Tier 1d series from
+  // the daily Top 20 lock. At most 36 house accounts and 120
+  // Tier accounts, 156 in all. getMultipleAccounts takes at
+  // most 100 addresses per call, so the scan runs in two
+  // batched calls, not one read per market.
   const nowSecs = Math.floor(Date.now() / 1000);
-  const wanted: { id: number; asset: string; label: string; address: string }[] = [];
+  const wanted: { id: number; asset: string | null; label: string; address: string; tierBaseId?: number }[] = [];
   for (const def of SERIES) {
     const epoch = Math.floor(nowSecs / def.seconds);
     for (const creator of CREATORS) {
@@ -149,27 +257,42 @@ export default async function handler(req: any, res: any): Promise<void> {
       }
     }
   }
-  let accounts: (any | null)[] | null = null;
+  const tier = await readTierSeries();
+  const tierBaseIds = tier ? tier.baseIds
+    : Array.from({ length: TIER_SLOTS }, (_, i) => TIER_BASE + i * 1_000_000);
+  const tierEpoch = Math.floor(nowSecs / TIER_SECONDS);
+  for (const baseId of tierBaseIds) {
+    for (const creator of CREATORS) {
+      for (let offset = 1; offset <= 3; offset += 1) {
+        const id = baseId + tierEpoch - offset;
+        wanted.push({ id, asset: null, label: '1d', address: marketPda(creator, id).toBase58(), tierBaseId: baseId });
+      }
+    }
+  }
+  const accounts: (any | null)[] = [];
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10_000);
+    const timeout = setTimeout(() => controller.abort(), 15_000);
     try {
-      const upstream = await fetch(HELIUS_DEVNET + key, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'getMultipleAccounts',
-          params: [wanted.map((w) => w.address), { encoding: 'base64' }],
-        }),
-        signal: controller.signal,
-      });
-      const body = await upstream.json();
-      if (!upstream.ok || !body || !Array.isArray(body.result?.value)) {
-        throw new Error('Helius getMultipleAccounts failed');
+      for (let start = 0; start < wanted.length; start += 100) {
+        const batch = wanted.slice(start, start + 100);
+        const upstream = await fetch(HELIUS_DEVNET + key, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getMultipleAccounts',
+            params: [batch.map((w) => w.address), { encoding: 'base64' }],
+          }),
+          signal: controller.signal,
+        });
+        const body = await upstream.json();
+        if (!upstream.ok || !body || !Array.isArray(body.result?.value)) {
+          throw new Error('Helius getMultipleAccounts failed');
+        }
+        accounts.push(...body.result.value);
       }
-      accounts = body.result.value;
     } finally {
       clearTimeout(timeout);
     }
@@ -190,14 +313,28 @@ export default async function handler(req: any, res: any): Promise<void> {
     winningSide: number;
   }[] = [];
   for (let i = 0; i < wanted.length; i += 1) {
-    const entry = accounts ? accounts[i] : null;
+    const entry = accounts[i] ?? null;
     if (!entry || !Array.isArray(entry.data) || typeof entry.data[0] !== 'string') continue;
     const decoded = decodeSettled(Buffer.from(entry.data[0], 'base64'));
     if (!decoded) continue;
+    // A Tier market carries its asset in the source id stored
+    // on the account. Fall back to the lock symbol for that
+    // base id when a market has no source id, and skip the
+    // market when neither names it, instead of showing a
+    // market with a wrong asset.
+    let asset = wanted[i].asset;
+    if (asset === null) {
+      if (decoded.sourceId) {
+        asset = assetForSourceId(decoded.sourceId);
+      } else if (typeof wanted[i].tierBaseId === 'number') {
+        asset = tier?.symbolByBaseId.get(wanted[i].tierBaseId as number) ?? null;
+      }
+      if (!asset) continue;
+    }
     settled.push({
       marketId: wanted[i].id,
       address: wanted[i].address,
-      asset: wanted[i].asset,
+      asset,
       label: wanted[i].label,
       thresholdUsd: decoded.thresholdUsd,
       closeTs: decoded.closeTs,
