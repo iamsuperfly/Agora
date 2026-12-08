@@ -58,7 +58,7 @@ on 4 Dec 2026. Anything not verified is marked as such.
 
 | # | Name | Who | What it does |
 |---|---|---|---|
-| 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time. Close must be in the future, threshold > 0. |
+| 0 | CreateMarket | creator (signer) | Creates the market PDA and its USDC vault. Args: id (u64), question (max 160 bytes), threshold in micro USD, close unix time, mode, sigma in bps, source id (32 bytes, the CoinGecko id of the asset, zero padded). All zeros means legacy: the source id is derived from the market id. Close must be in the future, threshold > 0. |
 | 1 | PlaceBet | bettor (signer) | Bets devnet USDC on Yes (1) or No (2). Creates the position PDA on first bet. Fails after close or if the market is not open. Odds are priced from the aggregate book of the asset, and the bet is refused when it would push the aggregate past 1500 USDC on its side (fix 3, raised 8 Dec 2026). |
 | 2 | Resolve | keeper (signer) | Reads the keeper posted price account for the market asset, checks the source id, that the price_ts is at close and no more than 300 seconds after it, and freshness, sets the winning side from price vs threshold. |
 | 3 | CancelStale | anyone (signer) | After the 7-day grace period, cancels an unresolved market. Bettors claim refunds. |

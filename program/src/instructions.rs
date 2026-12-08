@@ -59,6 +59,12 @@ pub enum PredictionMarketInstruction {
     /// reserved[25..29], so PlaceBet, CashOut and the multi
     /// instructions all price from the same stored sigma, and the
     /// frontend preview reads it from the market account.
+    /// source_id is the CoinGecko id of the asset, zero padded to
+    /// 32 bytes, passed by the caller: the program never hardcodes
+    /// asset names, the Top 20 list changes daily and markets
+    /// follow it with no code change and no redeploy. All zeros
+    /// means legacy: derive from the market id, so old SOL, ETH
+    /// and BTC markets keep working.
     CreateMarket {
         id: u64,
         question: String,
@@ -66,6 +72,7 @@ pub enum PredictionMarketInstruction {
         close_ts: i64,
         mode: u8,
         sigma_bps: u32,
+        source_id: [u8; 32],
     },
     /// Bet on a side. Args: side (1 Yes, 2 No), amount in USDC base units (6 decimals).
     /// House mode takes trailing accounts after rent: the keeper
@@ -208,6 +215,7 @@ pub fn process_instruction(
             close_ts,
             mode,
             sigma_bps,
+            source_id,
         } => create_market(
             program_id,
             accounts,
@@ -217,6 +225,7 @@ pub fn process_instruction(
             close_ts,
             mode,
             sigma_bps,
+            source_id,
         ),
         PredictionMarketInstruction::PlaceBet { side, amount } => {
             place_bet(program_id, accounts, side, amount)
@@ -688,6 +697,7 @@ fn create_market(
     close_ts: i64,
     mode: u8,
     sigma_bps: u32,
+    source_id: [u8; 32],
 ) -> ProgramResult {
     let iter = &mut accounts.iter();
     let creator = next_account_info(iter)?;
@@ -788,13 +798,29 @@ fn create_market(
         ],
     )?;
 
-    // The source id follows the market id: ETH series bases
-    // 11000000 to 18000000 get the ETH source, BTC series bases
-    // 21000000 to 28000000 get the BTC source, everything else
-    // gets SOL, the old behaviour. The source id is stored on
-    // the market, offset 208, 32 bytes, and every price check
-    // after creation reads it from there, never a fixed value.
-    // No instruction change, no market size change.
+    // The source id is passed by the caller, 8 Dec 2026: the
+    // program never hardcodes asset names, the Top 20 list
+    // changes daily and markets follow it with no code change
+    // and no redeploy. All zeros means legacy: derive from the
+    // market id, so old SOL, ETH and BTC markets keep working.
+    // Anything else must be a non-empty, printable ASCII id,
+    // zero padded, with no non-zero byte after the first zero.
+    // An invalid id is rejected, never silently stored as SOL.
+    // The source id is stored on the market, offset 208, 32
+    // bytes, and every price check after creation reads it from
+    // there, never a fixed value. No market size change.
+    let resolved_source_id = if source_id == [0u8; 32] {
+        source_id_for_market_id(id)
+    } else {
+        let end = source_id.iter().position(|b| *b == 0).unwrap_or(32);
+        if end == 0
+            || !source_id[..end].iter().all(|b| (0x20..=0x7e).contains(b))
+            || source_id[end..].iter().any(|b| *b != 0)
+        {
+            return Err(PredictionMarketError::PostedPriceInvalid.into());
+        }
+        source_id
+    };
     let mut market = Market::new(
         *creator.key,
         question,
@@ -802,7 +828,7 @@ fn create_market(
         close_ts,
         market_bump,
         vault_bump,
-        source_id_for_market_id(id),
+        resolved_source_id,
     );
     market.set_id(id);
     market.set_mode(mode);
@@ -2352,14 +2378,61 @@ mod encoding_tests {
             close_ts: 1796380200,
             mode: 1,
             sigma_bps: 242,
+            source_id: crate::state::source_id_from_str("SOL"),
         };
         let b = borsh::to_vec(&ix).unwrap();
-        assert_eq!(b.len(), 66);
+        // 1 discriminant + 8 id + 4 + 32 question + 8 threshold
+        // + 8 close + 1 mode + 4 sigma + 32 source id = 98.
+        assert_eq!(b.len(), 98);
         assert_eq!(b[0], 0);
         assert_eq!(&b[1..9], &1997988u64.to_le_bytes());
         assert_eq!(&b[9..13], &32u32.to_le_bytes());
         assert_eq!(b[61], 1);
         assert_eq!(&b[62..66], &242u32.to_le_bytes());
+        assert_eq!(&b[66..69], b"SOL");
+        assert!(b[69..98].iter().all(|x| *x == 0));
+    }
+
+    #[test]
+    fn create_market_with_source_id_round_trips() {
+        // Explicit source id, 8 Dec 2026: any asset can be
+        // created without the program knowing its name.
+        let source_id = crate::state::source_id_from_str("XRP");
+        let ix = PredictionMarketInstruction::CreateMarket {
+            id: 100_000_000,
+            question: "Will XRP close above $2 in 1d?".to_string(),
+            threshold_micro_usd: 2_000_000,
+            close_ts: 1796380200,
+            mode: 1,
+            sigma_bps: 0,
+            source_id,
+        };
+        let b = borsh::to_vec(&ix).unwrap();
+        // Question here is 30 bytes: 1 + 8 + 4 + 30 + 8 + 8
+        // + 1 + 4 + 32 source id = 96.
+        assert_eq!(b.len(), 96);
+        let back = PredictionMarketInstruction::try_from_slice(&b).unwrap();
+        if let PredictionMarketInstruction::CreateMarket {
+            id,
+            question,
+            threshold_micro_usd,
+            close_ts,
+            mode,
+            sigma_bps,
+            source_id: back_source,
+        } = back
+        {
+            assert_eq!(id, 100_000_000);
+            assert_eq!(question, "Will XRP close above $2 in 1d?");
+            assert_eq!(threshold_micro_usd, 2_000_000);
+            assert_eq!(close_ts, 1796380200);
+            assert_eq!(mode, 1);
+            assert_eq!(sigma_bps, 0);
+            assert_eq!(back_source, source_id);
+            assert_eq!(&back_source[..3], b"XRP");
+        } else {
+            panic!("round trip decoded the wrong variant");
+        }
     }
 
     #[test]
