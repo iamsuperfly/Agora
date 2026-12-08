@@ -251,7 +251,12 @@ function parseStockItem(item: Record<string, unknown>): TierRow | null {
 }
 
 async function buildStockRows(): Promise<TierRow[]> {
-  const data = await fetchCoinGecko('/rwas/markets?asset_type=stock&per_page=20');
+  // per_page=100, not 20: CoinGecko's default order puts some
+  // locked stocks past the first 20 (SECZ was 21st, so per_page=20
+  // silently dropped it from every price poll), and the Top 20 is
+  // computed by market cap from the rows fetched, so the fetch
+  // must cover more than 20 rows to be a true top 20.
+  const data = await fetchCoinGecko('/rwas/markets?asset_type=stock&per_page=100');
   if (!Array.isArray(data)) return [];
   const rows: TierRow[] = [];
   for (const item of data as Array<Record<string, unknown>>) {

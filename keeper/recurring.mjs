@@ -238,7 +238,7 @@ async function buildLockFromCoinGecko() {
     }
   }
   const stocks = [];
-  const stockData = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  const stockData = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=100');
   if (Array.isArray(stockData)) {
     const rows = [];
     for (const item of stockData) {
@@ -467,7 +467,12 @@ async function fetchLivePricesCrypto(coingeckoIds) {
 // stock list from.
 async function fetchLivePricesStocks() {
   const out = new Map();
-  const data = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  // per_page=100, not 20: CoinGecko's default order puts some
+  // locked stocks past the first 20 (SECZ was 21st, so per_page=20
+  // silently dropped it from every price poll, and its close price
+  // could never be read). A missing price skips that asset, so
+  // the page must cover the whole lock.
+  const data = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=100');
   if (!Array.isArray(data)) return out;
   for (const item of data) {
     const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';

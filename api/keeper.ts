@@ -247,7 +247,7 @@ async function buildLockFromCoinGecko(): Promise<{ crypto: { symbol: string; id:
     }
   }
   const stocks: { symbol: string; id: string }[] = [];
-  const stockData = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  const stockData = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=100');
   if (Array.isArray(stockData)) {
     const rows: { id: string; symbol: string; marketCapUsd: number }[] = [];
     for (const item of stockData as Array<Record<string, unknown>>) {
@@ -527,7 +527,11 @@ async function fetchLivePricesCrypto(coingeckoIds: string[]): Promise<Map<string
 // stock list from.
 async function fetchLivePricesStocks(): Promise<Map<string, number>> {
   const out = new Map<string, number>();
-  const data = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=20');
+  // per_page=100, not 20: CoinGecko's default order puts some
+  // locked stocks past the first 20 (SECZ was 21st, so per_page=20
+  // silently dropped it from every price poll). A missing price
+  // skips that asset, so the page must cover the whole lock.
+  const data = await coingeckoFetch('/rwas/markets?asset_type=stock&per_page=100');
   if (!Array.isArray(data)) return out;
   for (const item of data as Array<Record<string, unknown>>) {
     const symbol = typeof item.symbol === 'string' ? item.symbol.toUpperCase() : '';
