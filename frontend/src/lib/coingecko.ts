@@ -475,7 +475,70 @@ async function fetchTopCryptoFresh(): Promise<TierRow[]> {
   return rows;
 }
 
+// Shared lock, 8 Dec 2026: the Top 20 membership is locked once
+// per Lagos calendar day in Supabase (table top20_locks), one row
+// per asset class, so every browser shares the same lock instead
+// of each locking its own list in localStorage. /api/top20 reads
+// today's row, or builds and stores it when no row exists yet.
+// Prices for the locked members are still fetched fresh on every
+// load, by id, so prices stay live. The shared lock is cached in
+// memory for the day, one /api/top20 call per class per day per
+// browser, then the localStorage lock is only the fallback: when
+// the API call fails, or the table is not set up yet, the old
+// localStorage path below runs unchanged.
+const sharedLockCache: Partial<Record<TierKind, { date: string; lock: TierLock }>> = {};
+
+async function fetchSharedLock(kind: TierKind): Promise<TierLock | null> {
+  const cached = sharedLockCache[kind];
+  if (cached && cached.date === lockToday()) return cached.lock;
+  const data = await fetchJson(`/api/top20?asset_class=${kind}`) as {
+    lock_date?: unknown;
+    members?: unknown;
+    prices?: unknown;
+  } | null;
+  if (!data || typeof data !== 'object') return null;
+  if (data.lock_date !== lockToday()) return null;
+  if (!Array.isArray(data.members) || data.members.length !== 20) return null;
+  const members: TierMember[] = [];
+  for (const m of data.members as Array<Record<string, unknown>>) {
+    if (typeof m.id !== 'string' || !m.id) return null;
+    if (typeof m.symbol !== 'string' || !m.symbol) return null;
+    members.push({
+      id: m.id,
+      symbol: m.symbol,
+      name: typeof m.name === 'string' && m.name ? m.name : m.symbol,
+    });
+  }
+  const prices: TierLock['prices'] = {};
+  const stored = (data.prices ?? {}) as Record<string, Record<string, unknown>>;
+  for (const m of members) {
+    const p = stored[m.id] ?? {};
+    prices[m.id] = {
+      priceUsd: typeof p.priceUsd === 'number' ? p.priceUsd : null,
+      change24h: typeof p.change24h === 'number' ? p.change24h : null,
+      marketCapUsd: typeof p.marketCapUsd === 'number' ? p.marketCapUsd : null,
+    };
+  }
+  const lock: TierLock = { date: data.lock_date as string, members, prices };
+  sharedLockCache[kind] = { date: lock.date, lock };
+  return lock;
+}
+
 export async function fetchTopCrypto(): Promise<TierRow[]> {
+  const shared = await fetchSharedLock('crypto');
+  if (shared) {
+    // A lock built before the RWA filter can still hold a
+    // tokenized asset for the rest of the day. Drop such a
+    // lock and fall through to the local path, so the fix
+    // takes effect today.
+    const lockHasRwa = shared.members.some((m) => isExcludedCrypto(m.id, m.symbol, m.name));
+    if (!lockHasRwa) {
+      const fresh = await fetchCryptoPricesByIds(shared.members.map((m) => m.id));
+      const rows = rowsFromLock(shared, fresh);
+      if (fresh.size > 0) writeTierLock('crypto', rows);
+      return rows;
+    }
+  }
   const lock = readTierLock('crypto');
   if (lock) {
     // A lock built before the RWA filter can still hold a
@@ -553,6 +616,13 @@ async function fetchTopStocksFresh(): Promise<TierRow[]> {
 }
 
 export async function fetchTopStocks(): Promise<TierRow[]> {
+  const shared = await fetchSharedLock('stocks');
+  if (shared) {
+    const fresh = await fetchStocksByIds(shared.members.map((m) => m.id));
+    const rows = rowsFromLock(shared, fresh);
+    if (fresh.size > 0) writeTierLock('stocks', rows);
+    return rows;
+  }
   const lock = readTierLock('stocks');
   if (lock) {
     const fresh = await fetchStocksByIds(lock.members.map((m) => m.id));

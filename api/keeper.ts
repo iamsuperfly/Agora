@@ -79,7 +79,7 @@ const SETTLE_WINDOW_SECS = 600;
 const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || '';
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
-const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora.vercel.app';
+const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
 // Whole pass budget, under cron-job.org's 30 second cap.
 const PASS_BUDGET_MS = 25_000;
 // Settle-only mode. A settle pass only handles markets that

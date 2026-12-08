@@ -61,7 +61,7 @@ async function sweep(label, keyFile, fraction = 1n) {
 
 const poolBefore = await tokenBal(POOL);
 console.log('HousePool USDC before:', poolBefore.ui);
-const deploy = await sweep('deploy', '../hidden_files/agora-deploy-wallet.json');
+const deploy = await sweep('deploy', '../hidden_files/agora-wallet.json');
 const bettor = await sweep('bettor', '../hidden_files/agora-bettor-wallet.json', 70n);
 const poolAfter = await tokenBal(POOL);
 console.log('HousePool USDC after:', poolAfter.ui);

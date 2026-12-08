@@ -139,7 +139,7 @@ export async function createMultiShareDetailed(
 
 // Pull a share code out of what a user pastes: a code on its own
 // like VKXBRS, or a full link like
-// https://agora.vercel.app/bet/VKXBRS, or the same link
+// https://agora-alpha-nine.vercel.app/bet/VKXBRS, or the same link
 // without https. Case does not matter, spaces around it do not
 // matter. Returns null when nothing in the text looks like a
 // 6 to 10 char code.

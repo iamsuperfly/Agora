@@ -74,11 +74,11 @@ const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || (() => {
 })();
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
-const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora.vercel.app';
+const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
 const SETTLE_FRESH_SECS = 45;
 const SETTLE_WAIT_POLLS = 10;
 const SETTLE_WAIT_MS = 2000;
-const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'agora-deploy-wallet.json');
+const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'agora-wallet.json');
 
 function log(obj) {
   console.log(JSON.stringify({ at: new Date().toISOString(), ...obj }));

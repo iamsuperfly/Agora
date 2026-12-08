@@ -1,7 +1,7 @@
 // Vercel serverless function for Agora share codes.
 // A share code is a short code for one multi bet slip. A user
 // places a slip, gets a code, shares the link
-// agora.vercel.app/bet/<code>, a friend opens it, sees the
+// agora-alpha-nine.vercel.app/bet/<code>, a friend opens it, sees the
 // same slip, and can copy it: the same picks and stake, at the
 // current odds. The code expires when the last leg closes, after
 // that the link shows the result instead of a live slip.
@@ -57,7 +57,7 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const HELIUS_KEY = process.env.HELIUS_API_KEY;
 const HELIUS_RPC = 'https://devnet.helius-rpc.com/?api-key=';
-const SITE_URL = 'https://agora.vercel.app';
+const SITE_URL = 'https://agora-alpha-nine.vercel.app';
 
 const PAGE_SIZE = 1000;
 const AUTH_WINDOW_SECS = 600;

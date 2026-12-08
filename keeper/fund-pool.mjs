@@ -5,7 +5,7 @@ const RPC='https://devnet.helius-rpc.com/?api-key='+fs.readFileSync('../hidden_f
 const PROGRAM_ID=new PublicKey('8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2');
 const USDC=new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const [house]=PublicKey.findProgramAddressSync([Buffer.from('house')], PROGRAM_ID);
-const kp=Keypair.fromSecretKey(new Uint8Array(JSON.parse(fs.readFileSync('../hidden_files/agora-deploy-wallet.json','utf8'))));
+const kp=Keypair.fromSecretKey(new Uint8Array(JSON.parse(fs.readFileSync('../hidden_files/agora-wallet.json','utf8'))));
 const c=new Connection(RPC,'confirmed');
 const disc=(n)=>{const b=Buffer.alloc(1);b[0]=n;return b;};
 async function send(ixs,label){

@@ -3335,6 +3335,9 @@ export default function App() {
               <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(singleMaxStake.toFixed(2))}>Max</button>
             )}
           </div>
+          {house && selectedOdds !== null && (
+            <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 1000 USDC.</p>
+          )}
           {overSingleMaxStake && (
             <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 1000 USDC.</p>
           )}
@@ -3629,7 +3632,15 @@ export default function App() {
             <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
           )}
         </section>
-      )}              </>
+      )}
+
+      {market !== null && !cashOutPaused && !canCashOut && !canClaim && (
+        <section className="card" id="cashout">
+          <h2>Cash out</h2>
+          <p>No open bets to cash out right now.</p>
+        </section>
+      )}
+              </>
             )}
             {slipTab === 'mybets' && (
               <>
