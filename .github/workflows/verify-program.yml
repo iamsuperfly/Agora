@@ -1,0 +1,40 @@
+# Verify program
+#
+# Runs solana-verify against the deployed devnet program after
+# every push that touches the program, and on manual dispatch.
+# It rebuilds the program from this commit in the official
+# Docker verifiable build image and compares the hash with the
+# program on chain. It does not deploy anything, and it needs
+# no secrets: the repo is public and the program is on devnet.
+name: Verify program
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'program/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/verify-program.yml'
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install solana-verify
+        run: cargo install solana-verify --locked
+      - name: Verify deployed program against this commit
+        run: |
+          solana-verify verify-from-repo \
+            -u https://api.devnet.solana.com \
+            --program-id 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2 \
+            --commit-hash ${{ github.sha }} \
+            --library-name agora \
+            --mount-path program \
+            --base-image solanafoundation/solana-verifiable-build:4.4.2 \
+            https://github.com/iamsuperfly/Agora
