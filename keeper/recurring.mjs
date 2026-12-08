@@ -54,14 +54,22 @@ import { ed25519 } from '@noble/curves/ed25519';
 // can pass 45 seconds, and the 600 second window is the real
 // bound. Same shape as the Vercel api/keeper.ts ?mode=settle
 // pass: fetch one close price per asset, post it, send every
-// Resolve for that asset at once.
+// Resolve for that asset at once. Sharded since 8 Dec 2026:
+// --shard=house, crypto-a, crypto-b, stocks-a or stocks-b
+// settles only that shard, so five separate jobs settle the
+// roll in parallel. Without --shard the pass settles all
+// shards in order, house first, for manual use.
 //
 // Two separate keepers, not one pass doing everything.
 //   Settle keeper: node keeper/recurring.mjs --settle-only.
 //   Runs at :00 and :30, ahead of anything else. It never
 //   creates markets. It settles every market that closed inside
-//   the 600 second program window, in parallel shards, house
-//   first, then Tier crypto, then stocks.
+//   the 600 second program window. Sharded since 8 Dec 2026:
+//   five separate jobs, one per shard (--shard=house,
+//   crypto-a, crypto-b, stocks-a, stocks-b), run in parallel,
+//   each settling only its own markets. Without --shard the
+//   pass still settles all shards in order, house first, then
+//   Tier crypto, then stocks, for manual use.
 //   Create keeper: node keeper/recurring.mjs --create-only.
 //   Runs every 5 minutes, offset 3 minutes after the half
 //   hour, so it never starts on a close. It creates the current
@@ -131,6 +139,10 @@ const SETTLE_WAIT_MS = 2000;
 // they do not conflict; one asset's post plus its resolves stay
 // ordered inside that asset, see settleAsset.
 const SETTLE_CONCURRENCY = 5;
+// Settle shards run up to 10 assets at once, not 5: one shard
+// holds at most 10 assets, so 10 puts the whole shard in one
+// wave instead of two. Creates stay at 5.
+const SETTLE_SHARD_CONCURRENCY = 10;
 // Pre-create the next 30m, 1h and 4h markets when the current
 // epoch closes within this many seconds, so at close the pass
 // only has to settle. 1d is never pre-created: it rolls once a
@@ -291,6 +303,56 @@ function buildTierSeries(lockCrypto, lockStocks) {
     out.push(...tierSeriesForMember(m, 20 + i));
   });
   return out;
+}
+
+// Sharded settle, 8 Dec 2026: one settle call handles one
+// shard only, so five separate processes settle the roll in
+// parallel instead of one process working through house, then
+// Tier crypto, then stocks in order. The 21:00 UTC roll took
+// 3m10s in one process; the shards run at the same time, so
+// the roll finishes when the slowest shard finishes, not when
+// all three add up. House is smallest and fastest, like Gerda:
+// SOL, ETH, BTC only, 3 assets, 12 series. Tier crypto splits
+// in two by lock index, stocks splits in two by lock index.
+// The split is derived from the series base id, never from a
+// fixed list of names: a short series lives at
+// TIER_SHORT_BASE + combinedIndex * 3M + slot * 1M and a 1d
+// series at TIER_BASE + combinedIndex * 1M, so the combined
+// lock index falls out of the base id, and the shard follows
+// the lock. Crypto combined indices 0 to 9 settle as
+// crypto-a, 10 to 19 as crypto-b; stocks 20 to 29 as
+// stocks-a, 30 to 39 as stocks-b. On the 8 Dec lock that is
+// crypto-a 7 assets (BNB, XRP, TRX, HYPE, ZEC, LEO, DOGE),
+// crypto-b 10 assets, stocks-a 10, stocks-b 10. Every series
+// belongs to exactly one shard, none is missed and none is
+// settled twice by two shards. A shard call is
+// node recurring.mjs --once --settle-only --shard=house, and
+// the Vercel keeper takes the same shard as
+// ?mode=settle&shard=house.
+const SHARD_NAMES = ['house', 'crypto-a', 'crypto-b', 'stocks-a', 'stocks-b'];
+
+function shardOfSeries(series) {
+  if (HOUSE_ASSETS.has(series.asset)) return 'house';
+  let combinedIndex = null;
+  if (series.baseId >= TIER_SHORT_BASE) {
+    combinedIndex = Math.floor((series.baseId - TIER_SHORT_BASE) / 3_000_000);
+  } else if (series.baseId >= TIER_BASE) {
+    combinedIndex = Math.floor((series.baseId - TIER_BASE) / 1_000_000);
+  }
+  if (combinedIndex === null || combinedIndex < 0 || combinedIndex > 39) {
+    // Unknown layout: fall back to asset class so the series
+    // still lands in exactly one shard, never dropped.
+    return series.assetClass === 'stocks' ? 'stocks-b' : 'crypto-b';
+  }
+  if (combinedIndex < 20) return combinedIndex < 10 ? 'crypto-a' : 'crypto-b';
+  return combinedIndex < 30 ? 'stocks-a' : 'stocks-b';
+}
+
+function parseShardArg(argv) {
+  for (const arg of argv) {
+    if (arg.startsWith('--shard=')) return arg.slice('--shard='.length);
+  }
+  return '';
 }
 
 // The Top 20 lock, from the site endpoint, crypto then stocks.
@@ -833,7 +895,7 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache) {
 // The candidate list is read in two batched calls instead of
 // 160 sequential reads. Returns the settled, failed and
 // skipped lists, so the caller can report exact market ids.
-async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun) {
+async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardFilter = '') {
   const result = { settled: [], failed: [], skipped: [] };
   const candidates = [];
   for (const s of allSeries) {
@@ -843,23 +905,28 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun) 
     if (now - closeTs > SETTLE_WINDOW_SECS) continue;
     candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
   }
-  if (candidates.length === 0) {
-    log({ action: 'settle phase, no closing markets in window' });
+  // Shard filter: one call settles only its own shard. No
+  // shard means the old behaviour, all shards in order.
+  const shardCandidates = shardFilter
+    ? candidates.filter((c) => shardOfSeries(c.series) === shardFilter)
+    : candidates;
+  if (shardCandidates.length === 0) {
+    log({ action: 'settle phase, no closing markets in window', shard: shardFilter || 'all' });
     return result;
   }
   let infos;
   try {
     infos = await getMultipleAccountsSafe(
       connection,
-      candidates.map((c) => marketPda(keeper.publicKey, c.marketId)[0]),
+      shardCandidates.map((c) => marketPda(keeper.publicKey, c.marketId)[0]),
     );
   } catch (e) {
     log({ action: 'settle phase, market read failed', error: String(e && e.message ? e.message : e) });
-    for (const c of candidates) result.failed.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'market read failed' });
+    for (const c of shardCandidates) result.failed.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'market read failed' });
     return result;
   }
   const open = [];
-  candidates.forEach((c, i) => {
+  shardCandidates.forEach((c, i) => {
     const info = infos[i];
     if (!info) {
       result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
@@ -898,17 +965,21 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun) 
   });
   const closeCache = new Map();
   const shardNames = ['house', 'tier crypto', 'stocks'];
+  const orderedInShard = shardFilter
+    ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
+    : ordered;
   for (let shard = 0; shard < 3; shard++) {
-    const shardGroups = ordered.filter((g) => rankOf(g) === shard);
+    const shardGroups = orderedInShard.filter((g) => rankOf(g) === shard);
     if (shardGroups.length === 0) continue;
-    log({ action: 'settle shard start', shard: shardNames[shard], assets: shardGroups.length, markets: shardGroups.reduce((n, g) => n + g.list.length, 0) });
-    const shardResults = await runSharded(shardGroups, SETTLE_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache));
+    const shardName = shardFilter || shardNames[shard];
+    log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length, markets: shardGroups.reduce((n, g) => n + g.list.length, 0) });
+    const shardResults = await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache));
     for (const r of shardResults) {
       result.settled.push(...r.settled);
       result.failed.push(...r.failed);
       result.skipped.push(...r.skipped);
     }
-    log({ action: 'settle shard done', shard: shardNames[shard], settled: shardResults.reduce((n, r) => n + r.settled.length, 0), failed: shardResults.reduce((n, r) => n + r.failed.length, 0) });
+    log({ action: 'settle shard done', shard: shardName, settled: shardResults.reduce((n, r) => n + r.settled.length, 0), failed: shardResults.reduce((n, r) => n + r.failed.length, 0) });
   }
   return result;
 }
@@ -959,7 +1030,7 @@ async function refreshSupabaseMultis(keeper, marketAddress) {
   }
 }
 
-async function settleOnlyPass(connection, keeper, dryRun, allSeries) {
+async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter = '') {
   const now = Math.floor(Date.now() / 1000);
   await ensureConfig(connection, keeper, dryRun);
   let settleNow = now;
@@ -970,7 +1041,12 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries) {
       const close = (epoch + 1) * s.seconds;
       if (close < nextClose) nextClose = close;
     }
-    if (nextClose - now < 10 && nextClose - now > 0) {
+    // Wait for the next close when it is less than 5 minutes
+    // away, not just 10 seconds: an interval cron can fire up
+    // to 5 minutes early, and a pass that starts before the
+    // close would otherwise settle nothing and exit. Sleeping
+    // until 2 seconds after close makes the early fire harmless.
+    if (nextClose - now <= 300 && nextClose - now > 0) {
       await sleep((nextClose - now + 2) * 1000);
       settleNow = Math.floor(Date.now() / 1000);
     }
@@ -978,8 +1054,8 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries) {
   // No fresh-only gate: the pass settles every market inside
   // the 600 second program window, so a late start still
   // settles the rollover it was scheduled for.
-  const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun);
-  log({ action: 'settle-only pass done', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
+  const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun, shardFilter);
+  log({ action: 'settle-only pass done', shard: shardFilter || 'all', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
 }
 
 // The full series for this pass: the old 12 plus four series
@@ -1176,12 +1252,17 @@ async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const settleOnly = process.argv.includes('--settle-only');
   const createOnly = process.argv.includes('--create-only');
+  const shardArg = parseShardArg(process.argv);
+  if (shardArg && !SHARD_NAMES.includes(shardArg)) {
+    log({ error: `unknown shard ${shardArg}, use one of ${SHARD_NAMES.join(', ')}` });
+    process.exit(1);
+  }
   const now = Math.floor(Date.now() / 1000);
   const connection = new Connection(RPC_URL, 'confirmed');
   const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
   const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
   const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
-  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, now });
+  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, shard: shardArg || 'all', now });
 
   // Two separate keepers, two separate processes, two separate
   // crons. The settle keeper only settles, the create keeper
@@ -1192,7 +1273,7 @@ async function main() {
   // for manual use, but no cron runs it.
   if (settleOnly) {
     const { allSeries } = await loadAllSeries();
-    await settleOnlyPass(connection, keeper, dryRun, allSeries);
+    await settleOnlyPass(connection, keeper, dryRun, allSeries, shardArg);
     return;
   }
 
@@ -1202,7 +1283,7 @@ async function main() {
   if (!createOnly) {
     // Settle phase, only in the full pass. The settle keeper
     // does this on its own schedule instead.
-    const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun);
+    const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardArg);
     log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
   }
 

@@ -5,12 +5,17 @@
 // 401, so nobody on the internet can trigger market creation,
 // which costs SOL rent.
 //
-// Agora does NOT use cron-job.org. Gerda did; for Agora the
-// browser route to cron-job.org failed, so the schedules are
-// Muse built-in crons driving the local keeper instead. This
-// Vercel keeper is the fallback for the local keepers, invoked
-// manually, never on a schedule, unless Superfly says yes to a
-// schedule. Do not add a cron-job.org job for it without his yes.
+// Cron-job.org is the primary for Agora since Superfly decided
+// 8 Dec 2026 21:43 WAT: separate cron-job.org jobs call this
+// endpoint with ?mode=settle&shard=house (and the other shards)
+// and ?mode=create, with CRON_SECRET, and the local Muse crons
+// stay as backup. BLOCKED until CRON_SECRET and
+// DEPLOY_WALLET_SECRET are set in Vercel Production for
+// agora-app: without them this endpoint returns 500 and cannot
+// sign anything. Both secrets must be entered in the same
+// browser session that creates the cron-job.org jobs, never
+// printed, never in chat, memory or a file. Do not create the
+// cron-job.org jobs until both secrets are set.
 // Modes: ?mode=settle (settle only), ?mode=create (create and
 // post live prices only), default full (settle, then create,
 // then post). The local keeper is split the same way, in
@@ -130,6 +135,10 @@ const SETTLE_WAIT_MS = 2_000;
 // they do not conflict; one asset's post plus its resolves stay
 // ordered inside that asset, see settleAsset.
 const SETTLE_CONCURRENCY = 5;
+// Settle shards run up to 10 assets at once, not 5: one shard
+// holds at most 10 assets, so 10 puts the whole shard in one
+// wave instead of two. Creates stay at 5.
+const SETTLE_SHARD_CONCURRENCY = 10;
 // Pre-create the next 30m, 1h and 4h markets when the current
 // epoch closes within this many seconds, so at close the pass
 // only has to settle. 1d is never pre-created.
@@ -264,6 +273,32 @@ function buildTierSeries(
     out.push(...tierSeriesForMember(m, 20 + i));
   });
   return out;
+}
+
+// Sharded settle, 8 Dec 2026: one settle call handles one
+// shard only, so five separate cron-job.org jobs settle the
+// roll in parallel instead of one call working through house,
+// then Tier crypto, then stocks in order. Same split as
+// keeper/recurring.mjs, derived from the series base id, never
+// from a fixed list of names. House is SOL, ETH, BTC only.
+// Crypto combined indices 0 to 9 settle as crypto-a, 10 to 19
+// as crypto-b; stocks 20 to 29 as stocks-a, 30 to 39 as
+// stocks-b. Every series belongs to exactly one shard.
+const SHARD_NAMES = ['house', 'crypto-a', 'crypto-b', 'stocks-a', 'stocks-b'];
+
+function shardOfSeries(series: (typeof SERIES)[number]): string {
+  if (HOUSE_ASSETS.has(series.asset)) return 'house';
+  let combinedIndex: number | null = null;
+  if (series.baseId >= TIER_SHORT_BASE) {
+    combinedIndex = Math.floor((series.baseId - TIER_SHORT_BASE) / 3_000_000);
+  } else if (series.baseId >= TIER_BASE) {
+    combinedIndex = Math.floor((series.baseId - TIER_BASE) / 1_000_000);
+  }
+  if (combinedIndex === null || combinedIndex < 0 || combinedIndex > 39) {
+    return series.assetClass === 'stocks' ? 'stocks-b' : 'crypto-b';
+  }
+  if (combinedIndex < 20) return combinedIndex < 10 ? 'crypto-a' : 'crypto-b';
+  return combinedIndex < 30 ? 'stocks-a' : 'stocks-b';
 }
 
 async function fetchTop20Lock(): Promise<{ crypto: { symbol: string; id: string }[]; stocks: { symbol: string; id: string }[] } | null> {
@@ -754,6 +789,26 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   const mode = reqMode === 'settle' ? 'settle' : reqMode === 'create' ? 'create' : 'full';
 
+  // Shard: ?shard=house, or POST JSON body {"shard":"house"}.
+  // Same five shards as keeper/recurring.mjs. An unknown shard
+  // is a 400, so a mistyped cron-job.org job fails loud
+  // instead of silently settling nothing.
+  let reqShard = '';
+  try {
+    if (req.query && typeof req.query.shard === 'string') reqShard = req.query.shard;
+    if (!reqShard && req.body) {
+      const b = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      if (b && typeof b.shard === 'string') reqShard = b.shard;
+    }
+  } catch {
+    reqShard = '';
+  }
+  if (reqShard && !SHARD_NAMES.includes(reqShard)) {
+    json(res, 400, { error: `unknown shard ${reqShard}, use one of ${SHARD_NAMES.join(', ')}` });
+    return;
+  }
+  const shard = reqShard;
+
   const logs: any[] = [];
   const created: any[] = [];
   const resolved: any[] = [];
@@ -921,6 +976,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     keeper: Keypair,
     allSeries: (typeof SERIES)[number][],
     now: number,
+    shardFilter = '',
   ): Promise<void> {
     const candidates: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
     for (const s of allSeries) {
@@ -930,14 +986,19 @@ export default async function handler(req: any, res: any): Promise<void> {
       if (now - closeTs > SETTLE_WINDOW_SECS) continue;
       candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
     }
-    if (candidates.length === 0) {
-      log({ action: 'settle phase, no closing markets in window' });
+    // Shard filter: one call settles only its own shard. No
+    // shard means the old behaviour, all shards in order.
+    const shardCandidates = shardFilter
+      ? candidates.filter((c) => shardOfSeries(c.series) === shardFilter)
+      : candidates;
+    if (shardCandidates.length === 0) {
+      log({ action: 'settle phase, no closing markets in window', shard: shardFilter || 'all' });
       return;
     }
     let infos: (any | null)[] = [];
     try {
-      for (let start = 0; start < candidates.length; start += 100) {
-        const batch = candidates.slice(start, start + 100);
+      for (let start = 0; start < shardCandidates.length; start += 100) {
+        const batch = shardCandidates.slice(start, start + 100);
         const part = await withRpcRetry(
           () => connection.getMultipleAccountsInfo(batch.map((c) => marketPda(keeper.publicKey, c.marketId)[0])),
           'getMultipleAccountsInfo',
@@ -946,11 +1007,11 @@ export default async function handler(req: any, res: any): Promise<void> {
       }
     } catch (e: any) {
       log({ action: 'settle phase, market read failed', error: String(e && e.message ? e.message : e) });
-      for (const c of candidates) errors.push(`settle read failed for ${c.series.asset} ${c.marketId}`);
+      for (const c of shardCandidates) errors.push(`settle read failed for ${c.series.asset} ${c.marketId}`);
       return;
     }
     const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
-    candidates.forEach((c, i) => {
+    shardCandidates.forEach((c, i) => {
       const info = infos[i];
       if (!info) {
         skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
@@ -987,13 +1048,17 @@ export default async function handler(req: any, res: any): Promise<void> {
     });
     const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
     const shardNames = ['house', 'tier crypto', 'stocks'];
+    const orderedInShard = shardFilter
+      ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
+      : ordered;
     for (let shard = 0; shard < 3; shard++) {
-      const shardGroups = ordered.filter((g) => rankOf(g) === shard);
+      const shardGroups = orderedInShard.filter((g) => rankOf(g) === shard);
       if (shardGroups.length === 0) continue;
       if (timeLeft() < 5000) break;
-      log({ action: 'settle shard start', shard: shardNames[shard], assets: shardGroups.length });
-      await runSharded(shardGroups, SETTLE_CONCURRENCY, (g) => settleAsset(connection, keeper, g, closeCache));
-      log({ action: 'settle shard done', shard: shardNames[shard] });
+      const shardName = shardFilter || shardNames[shard];
+      log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length });
+      await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, closeCache));
+      log({ action: 'settle shard done', shard: shardName });
     }
   }
 
@@ -1112,7 +1177,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         }
       }
       await ensureConfig(connection, keeper);
-      await settleClosingMarkets(connection, keeper, allSeries, settleNow);
+      await settleClosingMarkets(connection, keeper, allSeries, settleNow, shard);
     } else {
       // Full pass, 8 Dec 2026, and create-only pass: settle
       // first, create second, post live prices last, except
@@ -1125,7 +1190,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       // the same invocation.
       await ensureConfig(connection, keeper);
       if (mode !== 'create') {
-        await settleClosingMarkets(connection, keeper, allSeries, now);
+        await settleClosingMarkets(connection, keeper, allSeries, now, shard);
       }
       const livePrices = await fetchLivePricesForSeries(allSeries);
       // Existence check for every current market and every next
@@ -1232,5 +1297,5 @@ export default async function handler(req: any, res: any): Promise<void> {
     errors.push(String(e && e.message ? e.message : e));
   }
 
-  json(res, 200, { ok: errors.length === 0, mode, created, resolved, skipped, errors, pending, logs });
+  json(res, 200, { ok: errors.length === 0, mode, shard: shard || 'all', created, resolved, skipped, errors, pending, logs });
 }
