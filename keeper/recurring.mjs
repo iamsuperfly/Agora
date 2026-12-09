@@ -1075,7 +1075,26 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
     if (shardGroups.length === 0) continue;
     const shardName = shardFilter || shardNames[shard];
     log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length, markets: shardGroups.reduce((n, g) => n + g.list.length, 0) });
-    const shardResults = await runSharded(shardGroups, SETTLE_SHARD_CONCURRENCY, (g) => settleAsset(connection, keeper, g, dryRun, closeCache, shared));
+    // Groups for one asset share a single posted-price account,
+    // so two groups for the same asset must never run at the same
+    // time: the later post overwrites the earlier close price and
+    // the earlier group's resolves fail PostedPriceTooOld 0x8, or
+    // the earlier post makes the later group's resolves fail
+    // SettlementPriceNotFirst 0x21. Proved by the first live
+    // late-settle pass, 9 Dec 2026: 231 x 0x8, 10 x 0x21. Run
+    // each asset's groups in order, newest close first, and run
+    // assets in parallel.
+    const byAsset = new Map();
+    for (const g of shardGroups) {
+      if (!byAsset.has(g.asset)) byAsset.set(g.asset, []);
+      byAsset.get(g.asset).push(g);
+    }
+    const assetTasks = [...byAsset.values()].map((groups) => async () => {
+      const out = [];
+      for (const g of groups) out.push(await settleAsset(connection, keeper, g, dryRun, closeCache, shared));
+      return out;
+    });
+    const shardResults = (await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task())).flat();
     for (const r of shardResults) {
       result.settled.push(...r.settled);
       result.failed.push(...r.failed);
