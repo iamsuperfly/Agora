@@ -3125,6 +3125,16 @@ export default function App() {
                             run(
                               'Cash out multi',
                               async () => {
+                                // Cash out fix, 9 Dec 2026, same
+                                // as a single: refresh the keeper
+                                // posted price for every leg asset
+                                // in the transaction right before
+                                // this cash out, or a leg reads a
+                                // stale price. Throws on failure,
+                                // so no cash out happens.
+                                for (const legAsset of [...new Set(row.legs.map((l) => l.asset ?? 'SOL'))]) {
+                                  await refreshLivePrice(legAsset);
+                                }
                                 const siblings = siblingMarketPdasForLegs(
                                   legs
                                     .filter(({ market: legMarket }) => legMarket !== null)
@@ -3785,6 +3795,14 @@ export default function App() {
                 disabled={!publicKey || !!busy}
                 onClick={() =>
                   run('Cash out', async () => {
+                    // Cash out fix, 9 Dec 2026, same pattern as
+                    // the bet path fix: refresh the keeper posted
+                    // price in the transaction right before this
+                    // cash out, or it reads a stale price, up to
+                    // 300 seconds old, or a close price left by
+                    // a settle. Throws on failure, so run() shows
+                    // the plain error and no cash out happens.
+                    await refreshLivePrice(marketAsset);
                     const tx = new Transaction().add(
                       await cashOutIx(publicKey!, liveMarket!.address, marketAsset, siblingMarketPdas(liveMarket!.creator, Number(marketId), nowSecs)),
                     );
