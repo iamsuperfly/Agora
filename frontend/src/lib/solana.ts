@@ -797,6 +797,32 @@ export function postPriceIx(
   });
 }
 
+// Refresh the keeper posted price for one asset before a bet,
+// through POST /api/price, so the bet that follows never fails
+// with PostedPriceTooOld 0x8. Bet path fix, settlement item 2,
+// 8 Dec 2026: after a settle the price account holds the close
+// price, so a bet placed later fails even though the keeper
+// posts live prices every 5 minutes. The browser cannot post a
+// price itself, only the keeper signs PostPrice, and a bettor
+// cannot post in the same transaction as the bet, so this call
+// is the transaction right before the bet, made by the server
+// keeper. It only posts when the price on chain is stale, older
+// than 120 seconds, otherwise it returns the fresh price it
+// found. Throws a plain message when the refresh fails, and the
+// caller must not place the bet then. On localhost there is no
+// /api/price, so it does nothing, dev only.
+export async function refreshLivePrice(asset: string): Promise<void> {
+  if (!isRealHost()) return;
+  const res = await fetch('/api/price', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ asset: sourceIdForAsset(asset) }),
+  });
+  if (!res.ok) throw new Error('The live price could not be refreshed, try again.');
+  const data = await res.json().catch(() => null);
+  if (!data?.ok) throw new Error('The live price could not be refreshed, try again.');
+}
+
 export function cancelStaleIx(
   caller: PublicKey,
   market: PublicKey,

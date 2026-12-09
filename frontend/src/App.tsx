@@ -30,6 +30,7 @@ import {
   placeBetIx,
   placeMultiBetIx,
   positionPda,
+  refreshLivePrice,
   siblingMarketPdas,
   siblingMarketPdasForLegs,
   usdcToBaseUnits,
@@ -3494,6 +3495,13 @@ export default function App() {
             disabled={!publicKey || !!busy || overSingleMaxStake || aggCapBlocked || (betSide === SIDE_YES ? sideStale.yes : sideStale.no)}
             onClick={() =>
               run('Place bet', async () => {
+                // Bet path fix, settlement item 2: refresh the
+                // keeper posted price in the transaction right
+                // before this bet, or the bet fails with
+                // PostedPriceTooOld when the account still holds
+                // a close price. Throws on failure, so run()
+                // shows the plain error and no bet is placed.
+                await refreshLivePrice(marketAsset);
                 const tx = new Transaction().add(
                   await placeBetIx(
                     publicKey!,
@@ -3689,6 +3697,15 @@ export default function App() {
                     const confirmLegs = liveSlipLegs.length;
                     const confirmStake = multiStakeNum;
                     run('Place multi bet', async () => {
+                      // Bet path fix, settlement item 2, same as
+                      // a single: refresh the keeper posted price
+                      // for every leg asset in the transaction
+                      // right before this slip, or a leg fails
+                      // with PostedPriceTooOld. Throws on failure,
+                      // so no slip is placed on a stale price.
+                      for (const legAsset of [...new Set(liveSlipLegs.map((l) => l.asset ?? 'SOL'))]) {
+                        await refreshLivePrice(legAsset);
+                      }
                       const tx = new Transaction().add(
                         await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs, siblings),
                       );

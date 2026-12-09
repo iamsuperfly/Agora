@@ -4,6 +4,9 @@
   "functions": {
     "api/keeper.ts": {
       "maxDuration": 30
+    },
+    "api/price.ts": {
+      "maxDuration": 30
     }
   },
   "outputDirectory": "frontend/dist",
