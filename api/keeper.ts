@@ -60,9 +60,12 @@
 // Settle-only mode: POST /api/keeper?mode=settle, or POST with
 // JSON body {"mode":"settle"}, same Bearer <redacted> The settle pass runs in
 // the first seconds after a close. It never creates markets,
-// and it settles every market inside the 600 second program
-// window, not only just-closed ones: the caller can start late,
-// and the window is the real bound.
+// and it settles every still-open market that closed inside
+// the 6 hour late window, not only just-closed ones: the
+// caller can start late, and since the program change of
+// 9 Dec 2026 settlement is judged by price time, the late
+// window is the real bound. A missed roll is retried on the
+// next passes until it settles or ages out.
 //
 // Create-only mode: POST /api/keeper?mode=create, or POST with
 // JSON body {"mode":"create"}. It never settles. It creates the
@@ -110,21 +113,38 @@ const RPC_URL = HELIUS_API_KEY
 const PROGRAM_ID = new PublicKey('8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2');
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const SETTLE_WINDOW_SECS = 600;
+// Late settlement, 9 Dec 2026: the program now judges
+// settlement by price time, not wall clock (commit 83e45255).
+// A close price with price_ts in [close, close+300] settles
+// even hours after close: PostPrice only checks price_ts is
+// not in the future, and Resolve checks price_ts against the
+// close, never against the clock. So the settle pass retries
+// every still-open market that closed within this window, not
+// only the last 600 seconds. Six hours: long enough to cover
+// a CoinGecko outage and repeated misses (the 04:00 UTC roll
+// settled 56 to 59 minutes after close), short enough that
+// the pass is not re-reading ancient markets forever. Past
+// the window a market waits for CancelStale, 7 days after
+// close. The 600 second constant stays for the poll decision
+// in settleAsset: a fresh close is still polled while
+// CoinGecko indexes it, a late close is tried once.
+const LATE_SETTLE_WINDOW_SECS = 21600;
 const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || '';
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
 // Whole pass budget, under the 30 second Vercel cap.
 const PASS_BUDGET_MS = 25_000;
-// Settle-only mode. A settle pass only handles markets that
-// closed in the last 45 seconds. 45, not 30: the job fires at
-// :00 or :30 and the request usually lands 2 to 5 seconds after
-// the minute, so 45 tolerates up to about 15 seconds of firing
-// latency and still only catches the market that just closed.
-// The close price fetch itself decides ready versus not ready,
-// the gate only stops the settle job from re-trying markets
-// that closed a minute or more ago, those belong to the 5
-// minute pass. A side effect worth knowing: at :30 the :00
+// Settle-only mode. The settle pass settles every still-open
+// market that closed inside the 6 hour late window, not only
+// just-closed ones: the caller can start late, and since the
+// program change of 9 Dec 2026 settlement is judged by price
+// time, the late window is the real bound. A missed roll is
+// retried on the next passes until it settles or ages out.
+// The close price fetch itself decides ready versus not
+// ready, the gate only stops the settle job from re-trying
+// markets older than the late window, those wait for
+// CancelStale. A side effect worth knowing: at :30 the :00
 // closes are 30 seconds old, still inside the gate, so a :30
 // run gets a second chance at a :00 close whose first price
 // CoinGecko had not indexed yet at :00.
@@ -738,11 +758,14 @@ async function fetchClosePrice(
 
 // Pick the first point at or after close out of one chart
 // response, or null when it has none in [close, close+300].
+// Crypto charts return the points under `prices`; the RWA
+// chart returns them under `tokenized_prices`, same shape.
 function firstClosePoint(
   data: any,
   closeTs: number,
 ): { priceUsd: number; priceTs: number } | null {
-  const prices = Array.isArray(data?.prices) ? data.prices : [];
+  const prices = Array.isArray(data?.prices) ? data.prices
+    : Array.isArray(data?.tokenized_prices) ? data.tokenized_prices : [];
   for (const point of prices) {
     const tsMs = Number(point?.[0]);
     const price = Number(point?.[1]);
@@ -753,11 +776,35 @@ function firstClosePoint(
   return null;
 }
 
+// Close price for a tokenized stock from the RWA chart.
+// /coins/{id}/market_chart does not exist for RWA ids
+// ("coin not found" on the public API, 9 Dec 2026), but
+// /rwas/{id}/market_chart?vs_currency=usd&days=1 returns the
+// tokenized price history as tokenized_prices, 5 minute
+// points, with a point exactly at each close (verified for
+// NVDA and AAPL at the 04:00 UTC close, 9 Dec 2026). The
+// endpoint needs a paid CoinGecko plan: the public API
+// answers 401, so the local keeper (no key) gets null here
+// and cannot late-settle stocks. This keeper has the Pro key
+// and can. days=1 covers the last 24 hours, so the 6 hour
+// late window sits well inside it.
+async function fetchClosePriceStockChart(
+  coingeckoId: string,
+  closeTs: number,
+): Promise<{ priceUsd: number; priceTs: number } | null> {
+  const data = await coingeckoFetch(`/rwas/${coingeckoId}/market_chart?vs_currency=usd&days=1`);
+  return firstClosePoint(data, closeTs);
+}
+
 // Close price for a tokenized stock. /coins/{id}/market_chart
 // does not exist for RWA ids, so the close price is the live
 // RWA price read at or just after close, with price_ts set to
 // the read time. The program accepts a price whose price_ts is
 // at close and no more than 300 seconds after it.
+// Past close+300 the live price is no longer the close price,
+// so a late close is read off the RWA chart instead, same
+// rule as crypto: the first point at or after close,
+// price_ts in [close, close+300].
 // Shared RWA price cache for one pass: all stock assets read
 // the same /rwas/markets list, so one fetch per poll round
 // serves every stock asset instead of one fetch per asset per
@@ -772,9 +819,14 @@ async function fetchClosePriceStock(
   symbol: string,
   closeTs: number,
   shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+  coingeckoId?: string,
 ): Promise<{ priceUsd: number; priceTs: number } | null> {
   const now = Math.floor(Date.now() / 1000);
-  if (now < closeTs || now > closeTs + 300) return null;
+  if (now < closeTs) return null;
+  if (now > closeTs + 300) {
+    if (!coingeckoId) return null;
+    return fetchClosePriceStockChart(coingeckoId, closeTs);
+  }
   let prices: Map<string, number> | null = null;
   if (shared.rwa && Date.now() - shared.rwa.atMs < 30000) {
     prices = shared.rwa.map;
@@ -939,7 +991,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     const hit = cache.get(key);
     if (hit) return hit;
     const close = series.assetClass === 'stocks'
-      ? await fetchClosePriceStock(series.asset, closeTs, shared)
+      ? await fetchClosePriceStock(series.asset, closeTs, shared, series.coingeckoId)
       : await fetchClosePrice(series.coingeckoId, closeTs);
     if (close) cache.set(key, close);
     return close;
@@ -967,7 +1019,11 @@ export default async function handler(req: any, res: any): Promise<void> {
     const { asset, closeTs, list } = group;
     const series = list[0].series;
     let close: { priceUsd: number; priceTs: number } | null = null;
-    for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
+    // A late close is historical: the chart either has the
+    // point or it never will, so one try, no 10 poll loop. A
+    // fresh close polls while CoinGecko indexes it.
+    const maxPolls = closeTs < Math.floor(Date.now() / 1000) - SETTLE_WINDOW_SECS ? 1 : SETTLE_WAIT_POLLS;
+    for (let i = 0; i < maxPolls; i++) {
       if (timeLeft() < 5000) break;
       close = await fetchClosePriceCached(closeCache, series, closeTs, shared);
       if (close) break;
@@ -1006,12 +1062,17 @@ export default async function handler(req: any, res: any): Promise<void> {
     }));
   }
 
-  // Settle every market that closed inside the 600 second
-  // program window, in parallel shards: house first, then Tier
-  // crypto, then stocks. The candidate list is read in batched
-  // calls instead of sequential reads, and a failed read never
-  // kills the pass: the candidates are reported and the next
-  // pass retries inside the window.
+  // Settle every still-open market that closed inside the
+  // 6 hour late window, in parallel shards: house first, then
+  // Tier crypto, then stocks. Since the program change of
+  // 9 Dec 2026 settlement is judged by price time, so a market
+  // that missed its 600 second window is retried on every
+  // pass until it settles or ages out. The candidate list is
+  // read in batched calls instead of sequential reads, and a
+  // failed read never kills the pass: the candidates are
+  // reported and the next pass retries inside the window. A
+  // market already status 1 is skipped, never settled twice:
+  // the re-read below is what makes a retry safe.
   async function settleClosingMarkets(
     connection: Connection,
     keeper: Keypair,
@@ -1021,11 +1082,15 @@ export default async function handler(req: any, res: any): Promise<void> {
   ): Promise<void> {
     const candidates: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
     for (const s of allSeries) {
-      const epoch = Math.floor(now / s.seconds);
-      const closeTs = epoch * s.seconds;
-      if (now < closeTs) continue;
-      if (now - closeTs > SETTLE_WINDOW_SECS) continue;
-      candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
+      // Every close inside the late window, not only the
+      // latest epoch. The latest close is floor(now / seconds)
+      // * seconds; older closes step back one duration at a
+      // time while still inside the window.
+      const latestClose = Math.floor(now / s.seconds) * s.seconds;
+      for (let closeTs = latestClose; closeTs > now - LATE_SETTLE_WINDOW_SECS; closeTs -= s.seconds) {
+        const epoch = closeTs / s.seconds;
+        candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
+      }
     }
     // Shard filter: one call settles only its own shard. No
     // shard means the old behaviour, all shards in order.
@@ -1198,11 +1263,14 @@ export default async function handler(req: any, res: any): Promise<void> {
 
     if (mode === 'settle') {
       // Settle-only pass. No creation, no live price fetch beyond
-      // the close price. It settles every market inside the 600
-      // second program window, not only just-closed ones: the
-      // caller can start late, and the window is the real bound.
-      // The caller may start a few seconds early: if the next
-      // close is less than 10 seconds away, wait until 2
+      // the close price. It settles every still-open market
+      // inside the 6 hour late window, not only just-closed
+      // ones: the caller can start late, and since the program
+      // change of 9 Dec 2026 settlement is judged by price
+      // time, the late window is the real bound. A missed roll
+      // is retried on the next passes until it settles or ages
+      // out. The caller may start a few seconds early: if the
+      // next close is less than 10 seconds away, wait until 2
       // seconds after it, so the pass settles the market that
       // just closed instead of no-op-ing on the previous one.
       let settleNow = now;

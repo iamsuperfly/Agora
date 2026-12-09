@@ -48,23 +48,27 @@ import { ed25519 } from '@noble/curves/ed25519';
 //
 // Settle-only mode: node keeper/recurring.mjs --settle-only [--dry-run].
 // A dedicated pass that runs in the first seconds after a close.
-// It never creates markets, and it settles every market that
-// closed inside the 600 second program window, not only the
-// ones that closed in the last 45 seconds: agent start latency
-// can pass 45 seconds, and the 600 second window is the real
-// bound. Same shape as the Vercel api/keeper.ts ?mode=settle
-// pass: fetch one close price per asset, post it, send every
-// Resolve for that asset at once. Sharded since 8 Dec 2026:
-// --shard=house, crypto-a, crypto-b, stocks-a or stocks-b
-// settles only that shard, so five separate jobs settle the
-// roll in parallel. Without --shard the pass settles all
-// shards in order, house first, for manual use.
+// It never creates markets, and it settles every still-open
+// market that closed inside the 6 hour late window, not only
+// the ones that closed in the last 45 seconds: agent start
+// latency can pass 45 seconds, and since the program change of
+// 9 Dec 2026 settlement is judged by price time, so the late
+// window is the real bound. Same shape as the Vercel
+// api/keeper.ts ?mode=settle pass: fetch one close price per
+// asset, post it, send every Resolve for that asset at once.
+// Sharded since 8 Dec 2026: --shard=house, crypto-a, crypto-b,
+// stocks-a or stocks-b settles only that shard, so five
+// separate jobs settle the roll in parallel. Without --shard
+// the pass settles all shards in order, house first, for
+// manual use.
 //
 // Two separate keepers, not one pass doing everything.
 //   Settle keeper: node keeper/recurring.mjs --settle-only.
 //   Runs at :00 and :30, ahead of anything else. It never
-//   creates markets. It settles every market that closed inside
-//   the 600 second program window. Sharded since 8 Dec 2026:
+//   creates markets. It settles every still-open market that
+//   closed inside the 6 hour late window, not only the last
+//   600 seconds, so a missed roll is retried on the next
+//   passes until it settles or ages out. Sharded since 8 Dec 2026:
 //   five separate jobs, one per shard (--shard=house,
 //   crypto-a, crypto-b, stocks-a, stocks-b), run in parallel,
 //   each settling only its own markets. Without --shard the
@@ -118,6 +122,23 @@ const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
 const PROGRAM_ID = new PublicKey('8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2');
 const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const SETTLE_WINDOW_SECS = 600;
+// Late settlement, 9 Dec 2026: the program now judges
+// settlement by price time, not wall clock (commit 83e45255,
+// deploy tx 2vxGZE5qzqHxRGMTWPoQ3LxtMTGaGrEVcKKWody58BQfRgZTSKgvvL9ThuJ86tE3ryiWkn7Zet7MX6Wfh3915efQ).
+// A close price with price_ts in [close, close+300] settles
+// even hours after close: PostPrice only checks price_ts is
+// not in the future, and Resolve checks price_ts against the
+// close, never against the clock. So the settle pass retries
+// every still-open market that closed within this window, not
+// only the last 600 seconds. Six hours: long enough to cover
+// a CoinGecko outage and repeated misses (the 04:00 UTC roll
+// settled 56 to 59 minutes after close), short enough that
+// the pass is not re-reading ancient markets forever. Past
+// the window a market waits for CancelStale, 7 days after
+// close. The 600 second constant stays for the poll decision
+// in settleAsset: a fresh close is still polled while
+// CoinGecko indexes it, a late close is tried once.
+const LATE_SETTLE_WINDOW_SECS = 21600;
 // The CoinGecko key comes from COINGECKO_API_KEY in the
 // environment, or from hidden_files/coingecko-api-key.txt, same
 // pattern as the Helius key, mode 600, never in GitHub, never
@@ -713,8 +734,11 @@ async function fetchLivePricesForSeries(allSeries) {
 
 // Pick the first point at or after close out of one chart
 // response, or null when it has none in [close, close+300].
+// Crypto charts return the points under `prices`; the RWA
+// chart returns them under `tokenized_prices`, same shape.
 function firstClosePoint(data, closeTs) {
-  const prices = Array.isArray(data?.prices) ? data.prices : [];
+  const prices = Array.isArray(data?.prices) ? data.prices
+    : Array.isArray(data?.tokenized_prices) ? data.tokenized_prices : [];
   for (const point of prices) {
     const tsMs = Number(point?.[0]);
     const price = Number(point?.[1]);
@@ -756,16 +780,40 @@ async function fetchClosePrice(coingeckoId, closeTs) {
   return firstClosePoint(wide, closeTs);
 }
 
+// Close price for a tokenized stock from the RWA chart.
+// /coins/{id}/market_chart does not exist for RWA ids
+// ("coin not found" on the public API, 9 Dec 2026), but
+// /rwas/{id}/market_chart?vs_currency=usd&days=1 returns the
+// tokenized price history as tokenized_prices, 5 minute
+// points, with a point exactly at each close (verified for
+// NVDA and AAPL at the 04:00 UTC close, 9 Dec 2026). The
+// endpoint needs a paid CoinGecko plan: the public API
+// answers 401, so the local keeper (no key) gets null here
+// and cannot late-settle stocks. The Vercel keeper has the
+// Pro key and can. days=1 covers the last 24 hours, so the
+// 6 hour late window sits well inside it.
+async function fetchClosePriceStockChart(coingeckoId, closeTs) {
+  const data = await coingeckoFetch(`/rwas/${coingeckoId}/market_chart?vs_currency=usd&days=1`);
+  return firstClosePoint(data, closeTs);
+}
+
 // Close price for a tokenized stock. /coins/{id}/market_chart
 // does not exist for RWA ids, so the close price is the live
 // RWA price read at or just after close, with price_ts set to
 // the read time. The program accepts a price whose price_ts is
 // at close and no more than 300 seconds after it, so a read in
 // the first seconds after close settles the market, same as
-// the chart route does for crypto.
-async function fetchClosePriceStock(symbol, closeTs, shared) {
+// the chart route does for crypto. Past close+300 the live
+// price is no longer the close price, so a late close is read
+// off the RWA chart instead, same rule as crypto: the first
+// point at or after close, price_ts in [close, close+300].
+async function fetchClosePriceStock(symbol, closeTs, shared, coingeckoId) {
   const now = Math.floor(Date.now() / 1000);
-  if (now < closeTs || now > closeTs + 300) return null;
+  if (now < closeTs) return null;
+  if (now > closeTs + 300) {
+    if (!coingeckoId) return null;
+    return fetchClosePriceStockChart(coingeckoId, closeTs);
+  }
   let prices = null;
   if (shared && shared.rwa && Date.now() - shared.rwa.atMs < 30000) {
     prices = shared.rwa.map;
@@ -841,7 +889,7 @@ async function fetchClosePriceCached(cache, series, closeTs, shared) {
   const key = `${series.asset}:${closeTs}`;
   if (cache.has(key)) return cache.get(key);
   const close = series.assetClass === 'stocks'
-    ? await fetchClosePriceStock(series.asset, closeTs, shared)
+    ? await fetchClosePriceStock(series.asset, closeTs, shared, series.coingeckoId)
     : await fetchClosePrice(series.coingeckoId, closeTs);
   if (close) cache.set(key, close);
   return close;
@@ -860,7 +908,11 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache, shared
   const failed = [];
   const skipped = [];
   let close = null;
-  for (let i = 0; i < SETTLE_WAIT_POLLS; i++) {
+  // A late close is historical: the chart either has the
+  // point or it never will, so one try, no 10 poll loop. A
+  // fresh close polls while CoinGecko indexes it.
+  const maxPolls = closeTs < Math.floor(Date.now() / 1000) - SETTLE_WINDOW_SECS ? 1 : SETTLE_WAIT_POLLS;
+  for (let i = 0; i < maxPolls; i++) {
     close = await fetchClosePriceCached(closeCache, series, closeTs, shared);
     if (close) break;
     await sleep(SETTLE_WAIT_MS);
@@ -882,9 +934,12 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache, shared
   const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
   // A failed post or resolve must never kill the pass: log it
   // and move on, matching api/keeper.ts. The pass runs again in
-  // 5 minutes, and a market whose 600 second window has passed
-  // cannot be settled at all (see the note where settleCatchUp
-  // used to be), so retrying it forever would only burn fees.
+  // 5 minutes, and a market past the late window cannot be
+  // settled at all, so retrying it forever would only burn
+  // fees. Inside the window a retry is the point: a live price
+  // post from the create keeper landing between this post and
+  // the resolves below fails the resolves, and the next pass
+  // posts the close price again and retries.
   try {
     const postTx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
     await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${asset}`);
@@ -923,23 +978,33 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache, shared
   return { settled, failed, skipped };
 }
 
-// Settle every market that closed inside the 600 second
-// program window, in parallel shards: house first, then Tier
-// crypto, then stocks. Each shard runs up to
-// SETTLE_CONCURRENCY assets at once; inside one asset the
-// close price is posted once and its resolves run together.
-// The candidate list is read in two batched calls instead of
-// 160 sequential reads. Returns the settled, failed and
-// skipped lists, so the caller can report exact market ids.
+// Settle every still-open market that closed inside the late
+// window (LATE_SETTLE_WINDOW_SECS, 6 hours), not only the
+// markets that closed in the last 600 seconds: since the
+// program change of 9 Dec 2026 settlement is judged by price
+// time, so a market that missed its window is retried on
+// every pass until it settles or ages out. In parallel shards:
+// house first, then Tier crypto, then stocks. Each shard runs
+// up to SETTLE_CONCURRENCY assets at once; inside one asset
+// the close price is posted once and its resolves run
+// together. The candidate list is read in batched calls
+// instead of sequential reads. Returns the settled, failed
+// and skipped lists, so the caller can report exact market
+// ids. A market already status 1 is skipped, never settled
+// twice: the re-read below is what makes a retry safe.
 async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardFilter = '') {
   const result = { settled: [], failed: [], skipped: [] };
   const candidates = [];
   for (const s of allSeries) {
-    const epoch = Math.floor(now / s.seconds);
-    const closeTs = epoch * s.seconds;
-    if (now < closeTs) continue;
-    if (now - closeTs > SETTLE_WINDOW_SECS) continue;
-    candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
+    // Every close inside the late window, not only the latest
+    // epoch. The latest close is floor(now / seconds) *
+    // seconds; older closes step back one duration at a time
+    // while still inside the window.
+    const latestClose = Math.floor(now / s.seconds) * s.seconds;
+    for (let closeTs = latestClose; closeTs > now - LATE_SETTLE_WINDOW_SECS; closeTs -= s.seconds) {
+      const epoch = closeTs / s.seconds;
+      candidates.push({ series: s, marketId: s.baseId + epoch - 1, closeTs });
+    }
   }
   // Shard filter: one call settles only its own shard. No
   // shard means the old behaviour, all shards in order.
@@ -1088,9 +1153,11 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter
       settleNow = Math.floor(Date.now() / 1000);
     }
   }
-  // No fresh-only gate: the pass settles every market inside
-  // the 600 second program window, so a late start still
-  // settles the rollover it was scheduled for.
+  // No fresh-only gate: the pass settles every still-open
+  // market inside the 6 hour late window, so a late start
+  // still settles the rollover it was scheduled for, and a
+  // missed roll is retried on the next passes until it settles
+  // or ages out.
   const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun, shardFilter);
   log({ action: 'settle-only pass done', shard: shardFilter || 'all', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
 }
@@ -1116,29 +1183,23 @@ async function loadAllSeries() {
   return { allSeries: [...SERIES, ...tier], lockSource, tierCount: tier.length };
 }
 
-// Settle catch-up REMOVED 8 Dec 2026, same day it was added:
-// it cannot work. The comment below used to say the program
-// accepts any CoinGecko price with price_ts in [close, close+300]
-// and the chart still has it hours later, which is true for the
-// Resolve check alone. But settle posts that price first through
-// PostPrice, and PostPrice rejects any price older than
-// MAX_POSTED_PRICE_AGE_SECS (600 seconds) against the clock
-// (oracle.rs validate_posted_price, state.rs). A close price more
-// than 10 minutes old can never be posted, so no market can be
-// settled more than 600 seconds after close with the current
-// program. The live run at 19:52 UTC proved it: the first
-// catch-up settle threw PostedPriceTooOld (0x8) and, uncaught,
-// killed the whole pass with exit 1. The main loop already
-// settles the previous epoch inside the 600 second window, which
-// is the only settlement the program allows. A market that misses
-// its window stays open until CancelStale, 7 days after close,
-// which refunds bettors. Fixing late settlement needs a program
-// change plus redeploy, not a keeper change: either PostPrice
-// must accept a close price posted late, or Resolve must take
-// the price as an argument instead of reading the posted price
-// account. Until then there is no catch-up, and a failed settle
-// must never kill the pass, so settleAsset catches its own
-// post/resolve errors and logs them, matching api/keeper.ts.
+// Late settlement, live since the program change of 9 Dec
+// 2026 (commit 83e45255). The note below used to say catch-up
+// cannot work, because PostPrice rejected any price older than
+// MAX_POSTED_PRICE_AGE_SECS (600 seconds) against the clock.
+// That was true until the redeploy: PostPrice now only checks
+// the price is not in the future, and Resolve judges the
+// price by price time, price_ts in [close, close+300], never
+// by the clock (oracle.rs posted_price_from_account_for_
+// settlement and validate_settlement_price). A close price
+// posted hours late settles, proven the same day on all 60
+// missed 04:00 UTC crypto markets, resolved 56 to 59 minutes
+// after close. So the catch-up is settleClosingMarkets
+// itself, with LATE_SETTLE_WINDOW_SECS as its bound, and
+// there is no separate catch-up pass. A market that misses
+// its window now waits for the next pass, not for CancelStale.
+// The 600 second clock check stays only for live prices used
+// by betting and cash out, untouched by this change.
 
 // True in the first two minutes after a 30 minute boundary,
 // while the settle keeper may still be posting close prices.
@@ -1327,10 +1388,11 @@ async function main() {
   const { prices } = await createPhase(connection, keeper, allSeries, now, dryRun);
   await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
 
-  // No catch-up here: the program cannot settle a market more
-  // than 600 seconds after close (see the note where
-  // settleCatchUp used to be), so there is nothing to catch up.
-  // A market that misses its window waits for CancelStale.
+  // Late settlement lives in the settle phase above: the
+  // program now judges settlement by price time, so a market
+  // that missed its 600 second window is retried inside the
+  // 6 hour late window on the next settle pass. Past the
+  // window a market waits for CancelStale.
 }
 
 main().catch((e) => {
