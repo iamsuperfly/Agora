@@ -209,7 +209,21 @@ export default async function handler(req: any, res: any): Promise<void> {
     json(res, 500, { error: 'Keeper wallet not configured' });
     return;
   }
-  const priceTs = Math.floor(Date.now() / 1000);
+  // Chain clock, not wall clock: the program rejects a price_ts
+  // ahead of the chain clock with 0xe, and the Vercel wall clock
+  // runs ahead of devnet often enough that live posts failed
+  // twice on 9 Dec 2026. Take the latest block time and step 5
+  // seconds back, so price_ts is always behind the chain clock
+  // when the transaction executes. Fall back to the wall clock
+  // stepped back 10 seconds when the block time is unavailable.
+  let priceTs = Math.floor(Date.now() / 1000) - 10;
+  try {
+    const slot = await connection.getSlot('confirmed');
+    const bt = await connection.getBlockTime(slot);
+    if (typeof bt === 'number' && bt > 0) priceTs = bt - 5;
+  } catch {
+    // Fall back to the wall clock value above.
+  }
   const tx = new Transaction().add(
     postPriceIx(keeper.publicKey, asset, Math.round(livePrice * 1_000_000), priceTs),
   );
