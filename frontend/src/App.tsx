@@ -2043,7 +2043,7 @@ export default function App() {
   async function saveUsername(): Promise<void> {
     const name = usernameInput.trim();
     if (name && (name.length < 3 || name.length > 30 || !/^[A-Za-z0-9_]+$/.test(name))) {
-      setNotice('Pick a username, 3 to 30 letters, digits or underscores.');
+      setNotice('Pick a name, 3 to 30 letters, numbers or underscores.');
       return;
     }
     setUsernameBusy(true);
@@ -2058,7 +2058,7 @@ export default function App() {
           return;
         }
       }
-      setNotice(name ? 'Username saved on this device.' : 'Username cleared.');
+      setNotice(name ? 'Username saved.' : 'Username cleared.');
       setEditingUsername(false);
     } finally {
       setUsernameBusy(false);
@@ -2849,11 +2849,11 @@ export default function App() {
             )}
             {editingUsername ? (
               <>
-                <label>Username for shared slips</label>
+                <label>Your username</label>
                 <input
                   value={usernameInput}
                   onChange={(e) => setUsernameInput(e.target.value)}
-                  placeholder="Your username, 3 to 30 letters, digits or underscores"
+                  placeholder="Pick a username"
                 />
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, textTransform: 'none', letterSpacing: 0 }}>
                   <input
@@ -2862,11 +2862,11 @@ export default function App() {
                     onChange={(e) => setShowUsernameOnSlip(e.target.checked)}
                     style={{ width: 'auto' }}
                   />
-                  Show my username on shared slip images
+                  Show my username on shared slips
                 </label>
-                <p>Your username is what a shared slip image shows, instead of your wallet address. Turn it off and the image shows no name at all. The image is made in your browser, it is never uploaded or saved.</p>
+                <p>Your shared slips show your username instead of your wallet. Turn this off and shared slips show no name at all.</p>
                 <button className="btn" type="button" disabled={usernameBusy} onClick={() => void saveUsername()}>
-                  {usernameBusy ? 'Working' : 'Save username'}
+                  {usernameBusy ? 'Saving...' : 'Save username'}
                 </button>{' '}
                 <button className="btn" type="button" disabled={usernameBusy} onClick={() => {
                   const saved = loadLocalUsername();
