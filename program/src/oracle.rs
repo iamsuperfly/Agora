@@ -22,8 +22,7 @@
 
 use crate::errors::PredictionMarketError;
 use crate::state::{
-    sigma_hourly_bps_for_source, PostedPriceAccount, MAX_CASHOUT_PRICE_AGE_SECS,
-    MAX_POSTED_PRICE_AGE_SECS, POSTED_PRICE_LEN,
+    sigma_hourly_bps_for_source, PostedPriceAccount, MAX_CASHOUT_PRICE_AGE_SECS, POSTED_PRICE_LEN,
 };
 
 /// Load and validate a posted price account: right discriminator,
@@ -49,6 +48,44 @@ pub fn posted_price_from_account(
         return Err(PredictionMarketError::PostedPriceSourceMismatch);
     }
     validate_posted_price(account.price_micro_usd, account.price_ts, clock_unix, max_age_secs)
+}
+
+/// Load a posted price account for settlement: right
+/// discriminator, right source id for the market being settled,
+/// positive price, timestamp not in the future. No wall clock
+/// age check here: settlement is judged by price time in
+/// validate_settlement_price, price_ts in [close, close+300],
+/// so a close price posted late still settles. The 600 second
+/// clock check stays in validate_posted_price, used for live
+/// prices by betting and cash out, never for settlement.
+pub fn posted_price_from_account_for_settlement(
+    data: &[u8],
+    expected_source_id: &[u8; 32],
+    clock_unix: i64,
+) -> Result<PostedPrice, PredictionMarketError> {
+    use borsh::BorshDeserialize;
+    if data.len() < POSTED_PRICE_LEN {
+        return Err(PredictionMarketError::PostedPriceInvalid);
+    }
+    let account = PostedPriceAccount::try_from_slice(&data[..POSTED_PRICE_LEN])
+        .map_err(|_| PredictionMarketError::PostedPriceInvalid)?;
+    if account.discriminator != PostedPriceAccount::DISCRIMINATOR {
+        return Err(PredictionMarketError::PostedPriceInvalid);
+    }
+    if account.source_id != *expected_source_id {
+        return Err(PredictionMarketError::PostedPriceSourceMismatch);
+    }
+    if account.price_micro_usd <= 0 {
+        return Err(PredictionMarketError::PostedPriceNonPositive);
+    }
+    if account.price_ts <= 0 || account.price_ts > clock_unix {
+        return Err(PredictionMarketError::PostedPriceTimestampOutOfRange);
+    }
+    Ok(PostedPrice::new(
+        account.price_micro_usd,
+        account.price_ts,
+        account.posted_at,
+    ))
 }
 
 /// A validated keeper posted price, in micro USD.
@@ -117,29 +154,28 @@ pub fn validate_posted_price_with_max_age(
 /// Settlement pinning, first price at or after close. Resolve
 /// accepts exactly one price per market: the CoinGecko price at
 /// close, that is, a price whose price_ts is at or after close
-/// and no more than 300 seconds after close, posted within
-/// MAX_POSTED_PRICE_AGE_SECS of the clock. The keeper fetches
-/// the CoinGecko close price and posts it, and the program
-/// enforces the rule here, so no keeper, and no one else, can
-/// pick a later, more favourable price: any later price has a
-/// price_ts more than 300 seconds after close, so it fails.
-/// A price from before close fails with PostedPriceTooOld.
-/// This check lives here and in resolve(), NOT in
-/// validate_posted_price: PlaceBet and CashOut price on any
-/// fresh price, only Resolve pins to the close price.
+/// and no more than 300 seconds after close. The settlement
+/// price is judged by price time, not wall clock: a price_ts in
+/// [close, close+300] is accepted even if it was posted later,
+/// long past the old 600 second window, because no later price
+/// can be picked, any price with a price_ts more than 300
+/// seconds after close fails. A price from before close fails
+/// with PostedPriceTooOld. The 600 second clock check lives
+/// only in validate_posted_price, for live prices used by
+/// betting and cash out. This check lives here and in
+/// resolve(), NOT in validate_posted_price: PlaceBet and
+/// CashOut price on any fresh price, only Resolve pins to the
+/// close price.
 pub fn validate_settlement_price(
     price: &PostedPrice,
     close_ts: i64,
-    clock_unix: i64,
+    _clock_unix: i64,
 ) -> Result<(), PredictionMarketError> {
     if price.price_ts < close_ts {
         return Err(PredictionMarketError::PostedPriceTooOld);
     }
     if price.price_ts > close_ts + 300 {
         return Err(PredictionMarketError::SettlementPriceNotFirst);
-    }
-    if clock_unix - price.posted_at > MAX_POSTED_PRICE_AGE_SECS {
-        return Err(PredictionMarketError::PostedPriceTooOld);
     }
     Ok(())
 }
@@ -551,6 +587,12 @@ mod tests {
             validate_settlement_price(&late, close, now),
             Err(PredictionMarketError::SettlementPriceNotFirst)
         );
+        // Late settlement, item 3, 9 Dec 2026: a price_ts in
+        // [close, close+300] is accepted even when it was posted
+        // long past the old 600 second window. The clock here is
+        // an hour after close, the price is the close price.
+        let late_posted = PostedPrice::new(66_000_000, close + 60, close + 3600);
+        assert!(validate_settlement_price(&late_posted, close, close + 3600).is_ok());
     }
 
     #[test]

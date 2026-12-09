@@ -30,8 +30,8 @@ use crate::errors::PredictionMarketError;
 use crate::oracle::{
     cashout_payout, combined_odds_milli, combined_odds_raw_milli, house_claim_payout,
     house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
-    multi_claim_outcome, posted_price_from_account, validate_settlement_price,
-    MultiClaimOutcome,
+    multi_claim_outcome, posted_price_from_account,
+    posted_price_from_account_for_settlement, validate_settlement_price, MultiClaimOutcome,
 };
 use crate::state::{
     sibling_market_ids, source_id_for_market_id, Config, Market, MultiBet, MultiLeg,
@@ -1157,23 +1157,25 @@ fn resolve(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     // Settlement pinning: only the CoinGecko price at close
     // settles the market, price_ts at or after close and no more
-    // than 300 seconds after it, posted fresh. The keeper posts
-    // that close price, so the price account here is the posted
-    // price account for the market asset, not an oracle account.
-    // A price from before close fails PostedPriceTooOld, a later
-    // price fails SettlementPriceNotFirst. If the close price is
-    // missed, the market stays open until the grace period ends,
-    // then it can be cancelled.
+    // than 300 seconds after it. Late settlement, item 3, 9 Dec
+    // 2026: the price is judged by price time, not wall clock,
+    // so the load here uses the settlement loader with no 600
+    // second clock check, a close price posted late still
+    // settles. The 600 second check stays on the live price
+    // paths, betting and cash out. A price from before close
+    // fails PostedPriceTooOld, a later price fails
+    // SettlementPriceNotFirst. If the close price is missed,
+    // the market stays open until the grace period ends, then
+    // it can be cancelled.
     let (price_pda, _bump) = PostedPriceAccount::posted_price_pda(program_id, &market.source_id);
     if *price_account.key != price_pda {
         return Err(PredictionMarketError::PostedPriceInvalid.into());
     }
     let price_data = price_account.try_borrow_data()?;
-    let price = posted_price_from_account(
+    let price = posted_price_from_account_for_settlement(
         &price_data,
         &market.source_id,
         clock.unix_timestamp,
-        MAX_POSTED_PRICE_AGE_SECS,
     )?;
     validate_settlement_price(&price, market.close_ts, clock.unix_timestamp)?;
 
