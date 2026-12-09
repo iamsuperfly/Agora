@@ -799,6 +799,16 @@ async function fetchClosePriceStockChart(
   return firstClosePoint(data, closeTs);
 }
 
+// Shared live-price caches for one settle pass: the RWA list
+// for stocks and the bulk /simple/price map for crypto, each
+// refetched at most once per 30 seconds, plus the crypto id
+// list the bulk call needs.
+type SharedPrices = {
+  rwa: { atMs: number; map: Map<string, number> } | null;
+  crypto: { atMs: number; map: Map<string, number> } | null;
+  cryptoIds: string[];
+};
+
 // Close price for a tokenized stock. /coins/{id}/market_chart
 // does not exist for RWA ids, so the close price is the live
 // RWA price read at or just after close, with price_ts set to
@@ -821,7 +831,7 @@ async function fetchClosePriceStockChart(
 async function fetchClosePriceStock(
   symbol: string,
   closeTs: number,
-  shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+  shared: SharedPrices,
   coingeckoId?: string,
 ): Promise<{ priceUsd: number; priceTs: number } | null> {
   const now = Math.floor(Date.now() / 1000);
@@ -838,6 +848,46 @@ async function fetchClosePriceStock(
     shared.rwa = { atMs: Date.now(), map: prices };
   }
   const priceUsd = prices.get(symbol);
+  if (priceUsd === undefined) return null;
+  return { priceUsd, priceTs: now };
+}
+
+// Close price for a crypto asset, same pattern as stocks: the
+// live price read at or just after close, with price_ts set to
+// the read time. The program accepts a price whose price_ts is
+// at close and no more than 300 seconds after it, so a read in
+// the first seconds after close settles the market instead of
+// waiting minutes for the chart history to index. Past
+// close+300 the live price is no longer the close price, so a
+// late close is read off the chart instead, same rule as
+// before: the first point at or after close, price_ts in
+// [close, close+300]. The chart path stays as the fallback
+// for missed closes inside the 6 hour late window.
+// Shared crypto price cache for one pass: all crypto assets
+// read the same bulk /simple/price call, so one fetch per poll
+// round serves every crypto asset instead of one fetch per
+// asset per poll. The cache lives 30 seconds, same as the RWA
+// cache, so a poll round reuses the last fetch and the next
+// round refetches.
+async function fetchClosePriceCrypto(
+  coingeckoId: string,
+  closeTs: number,
+  shared: SharedPrices,
+): Promise<{ priceUsd: number; priceTs: number } | null> {
+  const now = Math.floor(Date.now() / 1000);
+  if (now < closeTs) return null;
+  if (now > closeTs + 300) {
+    return fetchClosePrice(coingeckoId, closeTs);
+  }
+  let prices: Map<string, number>;
+  if (shared.crypto && Date.now() - shared.crypto.atMs < 30000) {
+    prices = shared.crypto.map;
+  } else {
+    const ids = shared.cryptoIds.length > 0 ? shared.cryptoIds : [coingeckoId];
+    prices = await fetchLivePricesCrypto(ids);
+    shared.crypto = { atMs: Date.now(), map: prices };
+  }
+  const priceUsd = prices.get(coingeckoId);
   if (priceUsd === undefined) return null;
   return { priceUsd, priceTs: now };
 }
@@ -988,14 +1038,14 @@ export default async function handler(req: any, res: any): Promise<void> {
     cache: Map<string, { priceUsd: number; priceTs: number }>,
     series: (typeof SERIES)[number],
     closeTs: number,
-    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+    shared: SharedPrices,
   ): Promise<{ priceUsd: number; priceTs: number } | null> {
     const key = `${series.asset}:${closeTs}`;
     const hit = cache.get(key);
     if (hit) return hit;
     const close = series.assetClass === 'stocks'
       ? await fetchClosePriceStock(series.asset, closeTs, shared, series.coingeckoId)
-      : await fetchClosePrice(series.coingeckoId, closeTs);
+      : await fetchClosePriceCrypto(series.coingeckoId, closeTs, shared);
     if (close) cache.set(key, close);
     return close;
   }
@@ -1027,7 +1077,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     keeper: Keypair,
     group: SettleGroup,
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
-    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+    shared: SharedPrices,
     seriesByAsset: Map<string, (typeof SERIES)[number]>,
   ): Promise<void> {
     const { asset, closeTs, list } = group;
@@ -1049,7 +1099,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     part: { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] },
     closeTs: number,
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
-    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+    shared: SharedPrices,
   ): Promise<void> {
     const { asset, series, list } = part;
     let close: { priceUsd: number; priceTs: number } | null = null;
@@ -1188,7 +1238,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     });
     const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
     const seriesByAsset = new Map<string, (typeof SERIES)[number]>(allSeries.map((s) => [s.asset, s] as [string, (typeof SERIES)[number]]));
-    const shared: { rwa: { atMs: number; map: Map<string, number> } | null } = { rwa: null };
+    const shared: SharedPrices = { rwa: null, crypto: null, cryptoIds: [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
     const shardNames = ['house', 'tier crypto', 'stocks'];
     const orderedInShard = shardFilter
       ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)

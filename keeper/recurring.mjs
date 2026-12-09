@@ -829,6 +829,45 @@ async function fetchClosePriceStock(symbol, closeTs, shared, coingeckoId) {
   return { priceUsd, priceTs: now };
 }
 
+// Close price for a crypto asset, same pattern as stocks: the
+// live price read at or just after close, with price_ts set to
+// the read time. The program accepts a price whose price_ts is
+// at close and no more than 300 seconds after it, so a read in
+// the first seconds after close settles the market instead of
+// waiting minutes for the chart history to index. Past
+// close+300 the live price is no longer the close price, so a
+// late close is read off the chart instead, same rule as
+// before: the first point at or after close, price_ts in
+// [close, close+300]. The chart path stays as the fallback
+// for missed closes inside the 6 hour late window.
+// Shared crypto price cache for one pass: all crypto assets
+// read the same bulk /simple/price call, so one fetch per poll
+// round serves every crypto asset instead of one fetch per
+// asset per poll. The cache lives 30 seconds, same as the RWA
+// cache, so a poll round reuses the last fetch and the next
+// round refetches.
+async function fetchClosePriceCrypto(coingeckoId, closeTs, shared) {
+  const now = Math.floor(Date.now() / 1000);
+  if (now < closeTs) return null;
+  if (now > closeTs + 300) {
+    if (!coingeckoId) return null;
+    return fetchClosePrice(coingeckoId, closeTs);
+  }
+  let prices = null;
+  if (shared && shared.crypto && Date.now() - shared.crypto.atMs < 30000) {
+    prices = shared.crypto.map;
+  } else {
+    const ids = (shared && Array.isArray(shared.cryptoIds) && shared.cryptoIds.length > 0)
+      ? shared.cryptoIds
+      : (coingeckoId ? [coingeckoId] : []);
+    prices = await fetchLivePricesCrypto(ids);
+    if (shared) shared.crypto = { atMs: Date.now(), map: prices };
+  }
+  const priceUsd = prices.get(coingeckoId);
+  if (priceUsd === undefined) return null;
+  return { priceUsd, priceTs: now };
+}
+
 async function sendAndConfirmHttps(connection, tx, signers, label) {
   // A send that hits a 429 is retried: Solana dedups a
   // re-sent identical transaction, so a retry is safe.
@@ -893,7 +932,7 @@ async function fetchClosePriceCached(cache, series, closeTs, shared) {
   if (cache.has(key)) return cache.get(key);
   const close = series.assetClass === 'stocks'
     ? await fetchClosePriceStock(series.asset, closeTs, shared, series.coingeckoId)
-    : await fetchClosePrice(series.coingeckoId, closeTs);
+    : await fetchClosePriceCrypto(series.coingeckoId, closeTs, shared);
   if (close) cache.set(key, close);
   return close;
 }
@@ -1105,7 +1144,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
   });
   const closeCache = new Map();
   const seriesByAsset = new Map(allSeries.map((s) => [s.asset, s]));
-  const shared = { rwa: null };
+  const shared = { rwa: null, crypto: null, cryptoIds: [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
   const shardNames = ['house', 'tier crypto', 'stocks'];
   const orderedInShard = shardFilter
     ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
