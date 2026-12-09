@@ -1194,6 +1194,25 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
     await Promise.all(list.map(async (c) => {
       const [market] = marketPda(keeper.publicKey, c.marketId);
+      // Race guard: the local keeper settles the same markets
+      // on the same schedule, and the close price fetch above
+      // takes seconds, so the other keeper may have resolved
+      // this market since the candidate read. Re-check status
+      // right before sending: a market already status 1 is
+      // settled, not failed. If the re-check read itself fails,
+      // proceed with the resolve; the catch below re-reads and
+      // sorts the race from a real failure.
+      try {
+        const already = await withRpcRetry(() => connection.getAccountInfo(market), `re-check settle ${asset} ${c.marketId}`);
+        const alreadyDecoded = already ? decodeMarket(already.data) : null;
+        if (alreadyDecoded && alreadyDecoded.status === 1) {
+          resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: alreadyDecoded.winningSide, alreadySettled: true });
+          log({ action: 'already settled by the other keeper', asset, id: c.marketId, winningSide: alreadyDecoded.winningSide });
+          return;
+        }
+      } catch (recheckErr: any) {
+        log({ action: 'settle re-check failed, proceeding with resolve', asset, id: c.marketId, error: String(recheckErr && recheckErr.message ? recheckErr.message : recheckErr) });
+      }
       try {
         const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, asset));
         const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${asset}`);
@@ -1208,7 +1227,26 @@ export default async function handler(req: any, res: any): Promise<void> {
         await refreshSupabaseBets(keeper, market);
         await refreshSupabaseMultis(keeper, market);
       } catch (e: any) {
-        errors.push(`settle failed for ${asset} ${c.marketId}: ${String(e && e.message ? e.message : e)}`);
+        // The other keeper may have resolved the market between
+        // the re-check and the send. A 0x3 AlreadyResolved means
+        // exactly that: re-read the market, and if it is status
+        // 1 now this was the race, not a failure. Only count a
+        // real failure when the market is still open.
+        const msg = String(e && e.message ? e.message : e);
+        if (msg.includes('custom program error: 0x3')) {
+          try {
+            const verifyInfo = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle failure ${asset} ${c.marketId}`);
+            const verifyDecoded = verifyInfo ? decodeMarket(verifyInfo.data) : null;
+            if (verifyDecoded && verifyDecoded.status === 1) {
+              resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: verifyDecoded.winningSide, alreadySettled: true });
+              log({ action: 'already settled by the other keeper', asset, id: c.marketId, error: msg, winningSide: verifyDecoded.winningSide });
+              return;
+            }
+          } catch (verifyErr: any) {
+            log({ action: 'settle failed, verification read failed', asset, id: c.marketId, error: msg });
+          }
+        }
+        errors.push(`settle failed for ${asset} ${c.marketId}: ${msg}`);
       }
     }));
   }
