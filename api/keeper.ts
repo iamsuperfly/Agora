@@ -1649,5 +1649,17 @@ export default async function handler(req: any, res: any): Promise<void> {
     errors.push(String(e && e.message ? e.message : e));
   }
 
+  // Vercel runtime logs carry no keeper output unless we
+  // console.log: one line per pass, counts only, no secrets,
+  // so the Vercel side of a pass can be proven from Vercel.
+  const pricesPosted = logs.filter((l) => l.action === 'price posted').length;
+  const errorCodes: Record<string, number> = {};
+  for (const err of errors) {
+    const m = err.match(/0x[0-9a-fA-F]+/);
+    const code = m ? m[0] : 'other';
+    errorCodes[code] = (errorCodes[code] || 0) + 1;
+  }
+  console.log(`[keeper] mode=${mode} shard=${shard || 'all'} created=${created.length} resolved=${resolved.length} skipped=${skipped.length} prices=${pricesPosted}/40 errors=${errors.length} errorCodes=${JSON.stringify(errorCodes)}`);
+
   json(res, 200, { ok: errors.length === 0, mode, shard: shard || 'all', created, resolved, skipped, errors, pending, logs });
 }
