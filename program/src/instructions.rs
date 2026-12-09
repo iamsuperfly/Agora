@@ -1,8 +1,8 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Fourteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Fifteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
 //! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
-//! WithdrawPool, CreateConfig, UpdateConfig, PostPrice. Account order
+//! WithdrawPool, CreateConfig, UpdateConfig, PostPrice, ResolvePyth. Account order
 //! for each instruction is
 //! documented in SPEC.md and in the frontend
 //! (`frontend/src/lib/solana.ts` builds the same order).
@@ -33,16 +33,16 @@ use crate::oracle::{
     multi_claim_outcome, posted_price_from_account,
     posted_price_from_account_for_settlement, validate_settlement_price, MultiClaimOutcome,
 };
+use crate::pyth::{validate_price_update, validate_pyth_settlement_price};
 use crate::state::{
-    sibling_market_ids, source_id_for_market_id, Config, Market, MultiBet, MultiLeg,
-    Position, PostedPriceAccount, CONFIG_LEN, CONFIG_SEED, HOUSE_LAST_MIN_SECS,
-    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_SEED, MARKET_LEN,
-    MARKET_SEED, MAX_CASHOUT_PRICE_AGE_SECS, MAX_POSTED_PRICE_AGE_SECS,
-    MAX_QUESTION_LEN, MODE_HOUSE, MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID,
-    MULTI_LEG_WON, MULTI_MAX_LEGS, MULTI_MIN_LEGS,
-    MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT, MULTI_STATUS_CLAIMED,
-    MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED, POSITION_LEN,
-    POSITION_SEED, POSTED_PRICE_LEN, POSTED_PRICE_SEED, SIDE_NO, SIDE_YES,
+    feed_id_for_source_id, sibling_market_ids, source_id_for_market_id, Config, Market, MultiBet,
+    MultiLeg, Position, PostedPriceAccount, CONFIG_LEN, CONFIG_SEED, HOUSE_LAST_MIN_SECS,
+    HOUSE_MAX_BET_LAST_MIN_BASE, HOUSE_SEED, MARKET_LEN, MARKET_SEED,
+    MAX_CASHOUT_PRICE_AGE_SECS, MAX_POSTED_PRICE_AGE_SECS, MAX_QUESTION_LEN, MODE_HOUSE,
+    MULTI_BET_LEN, MULTI_LEG_LOST, MULTI_LEG_VOID, MULTI_LEG_WON, MULTI_MAX_LEGS,
+    MULTI_MIN_LEGS, MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT,
+    MULTI_STATUS_CLAIMED, MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED,
+    POSITION_LEN, POSITION_SEED, POSTED_PRICE_LEN, POSTED_PRICE_SEED, SIDE_NO, SIDE_YES,
     STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
 };
 
@@ -189,6 +189,16 @@ pub enum PredictionMarketInstruction {
         price_ts: i64,
         source_id: [u8; 32],
     },
+    /// Resolve on a Pyth price update, first-crossing at close.
+    /// No args. Accounts: resolver (any signer, the trust root
+    /// is the verified Pyth update, not the keeper), market,
+    /// Pyth PriceUpdateV2 account for the market asset, posted
+    /// by the keeper through the Pyth receiver program from a
+    /// Hermes signed update. The feed id is derived from the
+    /// market's stored source id, so only the 8 assets with a
+    /// feed the Agora trial key can read resolve this way; the
+    /// other 32 stay on the CoinGecko Resolve path.
+    ResolvePyth,
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -264,6 +274,7 @@ pub fn process_instruction(
             price_ts,
             source_id,
         } => post_price(program_id, accounts, price_micro_usd, price_ts, source_id),
+        PredictionMarketInstruction::ResolvePyth => resolve_pyth(program_id, accounts),
     }
 }
 
@@ -1190,6 +1201,68 @@ fn resolve(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     save_market(market_account, &market)?;
     msg!(
         "Market resolved: price {} micro USD, threshold {}, winner {}",
+        price.price_micro_usd,
+        market.threshold_micro_usd,
+        market.winning_side
+    );
+    Ok(())
+}
+
+/// Resolve on a Pyth price update, first-crossing at close, the
+/// Gerda-fast path (Gerda proved it 6 Dec 2026, 7 seconds after
+/// close). Any signer may call it: the trust root is the
+/// verified Pyth update, not the keeper, so no keeper check
+/// here. The keeper fetches the first signed update at or after
+/// close from Hermes, posts it through the Pyth receiver
+/// program, and passes the posted account here. The feed id is
+/// derived from the market's stored source id, so a market whose
+/// source id has no feed (32 of 40 assets) is rejected with
+/// OracleFeedNotAvailable and settles through the CoinGecko
+/// Resolve path. The first-crossing rule is enforced in
+/// validate_pyth_settlement_price, so no one can pick a later,
+/// more favourable price.
+fn resolve_pyth(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let _ = program_id;
+    let iter = &mut accounts.iter();
+    let resolver = next_account_info(iter)?;
+    let market_account = next_account_info(iter)?;
+    let price_account = next_account_info(iter)?;
+
+    if !resolver.is_signer {
+        return Err(PredictionMarketError::Unauthorized.into());
+    }
+    let mut market = load_market(market_account)?;
+    match market.status {
+        STATUS_RESOLVED => return Err(PredictionMarketError::AlreadyResolved.into()),
+        STATUS_CANCELLED => return Err(PredictionMarketError::MarketNotOpen.into()),
+        _ => {}
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp < market.close_ts {
+        return Err(PredictionMarketError::TooEarlyToResolve.into());
+    }
+    let feed_id = feed_id_for_source_id(&market.source_id)
+        .ok_or(PredictionMarketError::OracleFeedNotAvailable)?;
+    let price_data = price_account.try_borrow_data()?;
+    let price = validate_price_update(
+        price_account.owner,
+        &price_data,
+        clock.unix_timestamp,
+        &feed_id,
+    )?;
+    validate_pyth_settlement_price(&price, market.close_ts)?;
+
+    market.winning_side = if price.price_micro_usd > market.threshold_micro_usd as i64 {
+        SIDE_YES
+    } else {
+        SIDE_NO
+    };
+    market.resolved_price_micro = price.price_micro_usd;
+    market.resolved_at = clock.unix_timestamp;
+    market.status = STATUS_RESOLVED;
+    save_market(market_account, &market)?;
+    msg!(
+        "Market resolved via Pyth: price {} micro USD, threshold {}, winner {}",
         price.price_micro_usd,
         market.threshold_micro_usd,
         market.winning_side

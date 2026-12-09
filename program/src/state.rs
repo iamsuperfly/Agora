@@ -85,6 +85,110 @@ pub fn keeper_pubkey() -> Pubkey {
     Pubkey::from_str(KEEPER_PUBKEY_STR).expect("keeper pubkey is a valid pubkey")
 }
 
+/// Pyth price feed ids (from the Hermes price feed catalog,
+/// read 9 Dec 2026), for the 8 of Agora's 40 assets the Agora
+/// trial key can read. The other 32 assets have no feed here:
+/// the trial key is not entitled to them (Hermes answers 403),
+/// so those markets stay on the CoinGecko path. The feed id is
+/// derived from the market's stored source id, never a fixed
+/// value: ResolvePyth looks the market's source id up here, so
+/// a market whose source id is not one of these 8 cannot resolve
+/// through Pyth at all.
+pub const BTC_USD_FEED_ID_HEX: &str =
+    "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43";
+pub const ETH_USD_FEED_ID_HEX: &str =
+    "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace";
+pub const SOL_USD_FEED_ID_HEX: &str =
+    "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+pub const DOGE_USD_FEED_ID_HEX: &str =
+    "dcef50dd0a4cd2dcc17e45df1676dcb336a11a61c69df7a0299b0150c672d25c";
+pub const XRP_USD_FEED_ID_HEX: &str =
+    "ec5d399846a9209f3fe5881d70aae9268c94339ff9817e8d18ff19fa05eea1c8";
+pub const BNB_USD_FEED_ID_HEX: &str =
+    "2f95862b045670cd22bee3114c39763a4a08beeb663b145d283c31d7d1101c4f";
+pub const HYPE_USD_FEED_ID_HEX: &str =
+    "4279e31cc369bbcc2faf022b382b080e32a8e689ff20fbc530d2a603eb6cd98b";
+pub const TSLA_USD_FEED_ID_HEX: &str =
+    "16dad506d7db8da01c87581c87ca897a012a153557d4d578c3b9c9e1bc0632f1";
+
+/// The Pyth Solana Receiver program id, the owner of every
+/// PriceUpdateV2 account. The program checks the price account's
+/// owner against this, so a fake account owned by anyone else is
+/// rejected before its bytes are read.
+pub const PYTH_RECEIVER_PROGRAM_ID_STR: &str = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ";
+
+pub fn pyth_receiver_program_id() -> Pubkey {
+    Pubkey::from_str(PYTH_RECEIVER_PROGRAM_ID_STR).expect("pyth receiver pubkey is a valid pubkey")
+}
+
+/// A Pyth price update is only accepted when its confidence is
+/// at most this many basis points of the price (100 = 1 percent).
+pub const MAX_PYTH_CONF_BPS: u64 = 100;
+/// A Pyth price update must not be older than this many seconds
+/// versus the clock when ResolvePyth is called. This bounds how
+/// late a Pyth resolve may land after the update published, so
+/// the Pyth path is for fresh closes; missed closes settle
+/// through the CoinGecko late path.
+pub const MAX_PYTH_PRICE_AGE_SECS: i64 = 600;
+
+fn feed_id_from_hex(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = (bytes[2 * i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (bytes[2 * i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+pub fn btc_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(BTC_USD_FEED_ID_HEX)
+}
+pub fn eth_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(ETH_USD_FEED_ID_HEX)
+}
+pub fn sol_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(SOL_USD_FEED_ID_HEX)
+}
+pub fn doge_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(DOGE_USD_FEED_ID_HEX)
+}
+pub fn xrp_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(XRP_USD_FEED_ID_HEX)
+}
+pub fn bnb_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(BNB_USD_FEED_ID_HEX)
+}
+pub fn hype_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(HYPE_USD_FEED_ID_HEX)
+}
+pub fn tsla_usd_feed_id() -> [u8; 32] {
+    feed_id_from_hex(TSLA_USD_FEED_ID_HEX)
+}
+
+/// The Pyth feed id for a market's stored source id, or None
+/// when the asset has no feed the Agora trial key can read.
+/// The stored source id is the market's own identity (see item
+/// 3): a swapped market stores the other asset's id, so it
+/// resolves through the other asset's feed, or through no feed
+/// at all when the stored id is not one of the 8.
+pub fn feed_id_for_source_id(source_id: &[u8; 32]) -> Option<[u8; 32]> {
+    match source_id_str(source_id) {
+        "BTC" | "bitcoin" => Some(btc_usd_feed_id()),
+        "ETH" | "ethereum" => Some(eth_usd_feed_id()),
+        "SOL" | "solana" => Some(sol_usd_feed_id()),
+        "DOGE" | "dogecoin" => Some(doge_usd_feed_id()),
+        "XRP" | "ripple" => Some(xrp_usd_feed_id()),
+        "BNB" | "binancecoin" => Some(bnb_usd_feed_id()),
+        "HYPE" | "hyperliquid" => Some(hype_usd_feed_id()),
+        "TSLA" | "tesla-tokenized-stock" => Some(tsla_usd_feed_id()),
+        _ => None,
+    }
+}
+
 /// Config account seed and size. The config holds the limits, so
 /// they can change without a redeploy. 8 discriminator + 32 admin
 /// + 32 keeper + 8 max payout + 8 max single stake + 1 max multi
@@ -771,6 +875,70 @@ mod tests {
         assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("BTC")), 80);
         assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("ETH")), 100);
         assert_eq!(sigma_hourly_bps_for_source(&source_id_from_str("SOL")), 300);
+    }
+
+    #[test]
+    fn pyth_feed_map_covers_eight_assets_only() {
+        // The 8 assets the Agora trial key can read, verified per
+        // feed 9 Dec 2026. Each maps to its catalog feed id.
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("BTC")),
+            Some(btc_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("ETH")),
+            Some(eth_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("SOL")),
+            Some(sol_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("DOGE")),
+            Some(doge_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("XRP")),
+            Some(xrp_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("BNB")),
+            Some(bnb_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("HYPE")),
+            Some(hype_usd_feed_id())
+        );
+        assert_eq!(
+            feed_id_for_source_id(&source_id_from_str("TSLA")),
+            Some(tsla_usd_feed_id())
+        );
+        // The other 32 assets have no feed: LINK, LTC, ADA,
+        // AVAX, NVDA, AAPL and the rest return None, so their
+        // markets stay on the CoinGecko path.
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("LINK")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("LTC")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("ADA")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("AVAX")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("NVDA")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("AAPL")), None);
+        assert_eq!(feed_id_for_source_id(&source_id_from_str("CC")), None);
+        // The 8 feed ids are all distinct.
+        let ids = [
+            btc_usd_feed_id(),
+            eth_usd_feed_id(),
+            sol_usd_feed_id(),
+            doge_usd_feed_id(),
+            xrp_usd_feed_id(),
+            bnb_usd_feed_id(),
+            hype_usd_feed_id(),
+            tsla_usd_feed_id(),
+        ];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j]);
+            }
+        }
     }
 }
 

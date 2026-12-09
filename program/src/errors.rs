@@ -115,6 +115,31 @@ pub enum PredictionMarketError {
     /// live yet: bundle with the next program redeploy, do not
     /// redeploy alone for this. Previously PostedPriceInvalid (9).
     InvalidSourceId = 37,
+    /// ResolvePyth, 9 Dec 2026: the price update account is not
+    /// a PriceUpdateV2 account, is too short, or its feed id
+    /// does not match the feed id derived from the market's
+    /// stored source id.
+    OracleFeedMismatch = 38,
+    /// ResolvePyth: the price update is only partially verified,
+    /// settlement needs a fully verified update.
+    OracleNotFullyVerified = 39,
+    /// ResolvePyth: the price in the update is zero or negative.
+    OraclePriceNonPositive = 40,
+    /// ResolvePyth: the price exponent is outside [-18, 0].
+    OracleExponentOutOfRange = 41,
+    /// ResolvePyth: the price confidence is over 1 percent of
+    /// the price.
+    OracleConfidenceTooHigh = 42,
+    /// ResolvePyth: the price update account is not owned by
+    /// the Pyth Solana Receiver program.
+    OracleOwnerMismatch = 43,
+    /// ResolvePyth: the price update is too old versus the
+    /// clock, or its publish time is before the market close.
+    OraclePriceTooOld = 44,
+    /// ResolvePyth: the market's stored source id has no Pyth
+    /// feed the Agora trial key can read, so the market cannot
+    /// resolve through Pyth. It settles through CoinGecko.
+    OracleFeedNotAvailable = 45,
 }
 
 impl From<PredictionMarketError> for ProgramError {

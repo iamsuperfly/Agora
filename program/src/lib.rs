@@ -8,9 +8,10 @@
 //! `hidden_files/program-keypair.json`, local only, never in the repo):
 //! 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
 //!
-//! Thirteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
+//! Fourteen instructions: CreateMarket, PlaceBet, Resolve, CancelStale,
 //! Claim, CashOut, FundPool, PlaceMultiBet, ClaimMulti, CashOutMulti,
-//! WithdrawPool, CreateConfig, UpdateConfig.
+//! WithdrawPool, CreateConfig, UpdateConfig, plus ResolvePyth, the
+//! Pyth first-crossing settle path, 9 Dec 2026.
 //! Full spec, account layouts, seeds and deploy steps: SPEC.md and README.md.
 
 #![allow(unexpected_cfgs)]
@@ -18,6 +19,7 @@
 pub mod errors;
 pub mod instructions;
 pub mod oracle;
+pub mod pyth;
 pub mod state;
 
 use solana_program::{
