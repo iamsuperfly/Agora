@@ -186,6 +186,73 @@ async function withRpcRetry<T>(fn: () => Promise<T>, label: string, attempts = 5
   throw new Error(`unreachable retry ${label}`);
 }
 
+// Chain clock: the program rejects a price whose price_ts is
+// ahead of the chain clock (0xe PostedPriceTimestampOutOfRange),
+// and the keeper wall clock drifts ahead of the chain clock by
+// a few seconds, so a few live price posts fail every pass. The
+// chain time is read once per pass from the latest block, and
+// the offset against the wall clock is applied to every price
+// stamp in the pass. A pass takes seconds and the offset drifts
+// slowly, so one read per pass is enough. If the read fails,
+// the offset resets to 0 and the pass stamps with the wall
+// clock as before. The measured offset is biased a couple of
+// seconds toward the past (the block was produced before it was
+// read), which is the safe direction: a stamp can never be
+// ahead. Module level, same as the local keeper: a warm
+// serverless instance re-measures on every pass, so a stale
+// offset never survives a pass.
+// The offset alone is not enough: a live pass on 9 Dec 2026
+// measured offset 0 and still lost 6 posts to 0xe in one
+// second, because the bank the RPC simulates against can sit
+// a few seconds behind the tip. So every stamp also sits 10
+// seconds in the past, inside the 300 and 600 second freshness
+// windows, so a stale simulation bank never sees a future
+// timestamp. Probed 9 Dec 2026: the chain clock itself tracks
+// the wall clock within 1 second, the failures come from the
+// simulation bank lagging the tip.
+let chainOffsetSecs = 0;
+async function measureChainOffset(connection: Connection): Promise<number> {
+  chainOffsetSecs = 0;
+  try {
+    const slot = await withRpcRetry(() => connection.getSlot('confirmed'), 'getSlot chain clock', 3);
+    for (let s = slot; s > slot - 5; s -= 1) {
+      const t = await withRpcRetry(() => connection.getBlockTime(s), 'getBlockTime chain clock', 3);
+      if (t !== null && t !== undefined) {
+        chainOffsetSecs = t - Math.floor(Date.now() / 1000);
+        return chainOffsetSecs;
+      }
+    }
+  } catch {
+    // Read failed: offset stays 0, the pass stamps with the
+    // wall clock as before.
+  }
+  return chainOffsetSecs;
+}
+// Chain now: the wall clock shifted by the measured offset.
+// When the keeper clock runs ahead of the chain, this is the
+// chain time; when it runs behind, the wall time is already in
+// the past, so the stamp is the wall time.
+function chainNowSecs(): number {
+  return Math.floor(Date.now() / 1000) + chainOffsetSecs;
+}
+// Price stamp: the chain now, 10 seconds back, so the bank
+// the RPC simulates against never sees a future timestamp even
+// when it lags the tip by a few seconds. Still fresh: live
+// prices are good for 300 seconds for cash out and 600 for
+// betting, so 10 seconds costs nothing.
+const CHAIN_CLOCK_MARGIN_SECS = 10;
+function priceStampSecs(): number {
+  return chainNowSecs() - CHAIN_CLOCK_MARGIN_SECS;
+}
+// Close price stamp: the chain time of the read, kept inside
+// the settlement window [close, close+300] the program
+// accepts. A read in the first seconds after close stamps at
+// the chain time of the read, never before close and never
+// past close+300.
+function closePriceTs(closeTs: number): number {
+  return Math.max(closeTs, Math.min(priceStampSecs(), closeTs + 300));
+}
+
 // Run items through fn with at most concurrency workers in
 // flight. Workers take the next item when they finish, so a
 // slow asset never blocks the rest of its shard.
@@ -849,7 +916,7 @@ async function fetchClosePriceStock(
   }
   const priceUsd = prices.get(symbol);
   if (priceUsd === undefined) return null;
-  return { priceUsd, priceTs: now };
+  return { priceUsd, priceTs: closePriceTs(closeTs) };
 }
 
 // Close price for a crypto asset, same pattern as stocks: the
@@ -889,7 +956,7 @@ async function fetchClosePriceCrypto(
   }
   const priceUsd = prices.get(coingeckoId);
   if (priceUsd === undefined) return null;
-  return { priceUsd, priceTs: now };
+  return { priceUsd, priceTs: closePriceTs(closeTs) };
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
@@ -1020,11 +1087,11 @@ export default async function handler(req: any, res: any): Promise<void> {
     priceUsd: number,
   ): Promise<number | null> {
     const priceMicroUsd = Math.round(priceUsd * 1_000_000);
-    const priceTs = Math.floor(Date.now() / 1000);
+    const priceTs = priceStampSecs();
     try {
       const tx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, priceTs));
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], `post price ${asset}`);
-      log({ action: 'price posted', asset, priceUsd, signature: sig });
+      log({ action: 'price posted', asset, priceUsd, priceTs, signature: sig });
     } catch (e: any) {
       errors.push(`post price failed for ${asset}: ${String(e && e.message ? e.message : e)}`);
       return null;
@@ -1334,6 +1401,8 @@ export default async function handler(req: any, res: any): Promise<void> {
     const keeper = Keypair.fromSecretKey(secretBytes);
     const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
     log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, now });
+    const chainOffset = await measureChainOffset(connection);
+    log({ action: 'chain clock measured', offsetSecs: chainOffset });
 
     // The full series for this pass: the old 12 plus four
     // series per Top 20 member that is not SOL, ETH or BTC,
