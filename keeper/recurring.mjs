@@ -1396,6 +1396,23 @@ async function createPhase(connection, keeper, allSeries, now, dryRun) {
       log({ series: series.label, id: c.marketId, mode: series.mode, action: c.kind === 'precreate' ? 'would pre-create' : 'would create', question, closeTs: c.closeTs });
       return;
     }
+    // Race guard: the Vercel keeper creates the same markets
+    // on the same schedule. Re-check existence right before
+    // sending, so a market the other keeper just made is
+    // skipped instead of failing with 0xf. If the re-check
+    // read itself fails, proceed with the create; the failure
+    // path below re-reads and sorts the race from a real
+    // failure.
+    try {
+      const already = await withRpcRetry(() => connection.getAccountInfo(c.address), `re-check ${series.asset} ${c.marketId}`);
+      if (already) {
+        log({ series: series.label, id: c.marketId, action: 'already created by the other keeper' });
+        created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: null, threshold: thresholdUsd, precreated: c.kind === 'precreate', alreadyCreated: true });
+        return;
+      }
+    } catch (recheckErr) {
+      log({ series: series.label, id: c.marketId, action: 'existence re-check failed, proceeding with create', error: String(recheckErr && recheckErr.message ? recheckErr.message : recheckErr) });
+    }
     try {
       const tx = new Transaction().add(
         createMarketIx(keeper.publicKey, c.marketId, question, BigInt(Math.round(thresholdUsd * 1000000)), c.closeTs, series.mode, series.sigmaBps ?? 0, series.asset),
@@ -1404,6 +1421,22 @@ async function createPhase(connection, keeper, allSeries, now, dryRun) {
       log({ series: series.label, id: c.marketId, action: c.kind === 'precreate' ? 'pre-created' : 'created', question, closeTs: c.closeTs, signature: sig });
       created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: sig, threshold: thresholdUsd, precreated: c.kind === 'precreate' });
     } catch (e) {
+      // The other keeper may have created the market between
+      // the re-check and the send. Re-read the market PDA: if
+      // it exists now this was the race, not a failure. Only
+      // count a real failure when the market still does not
+      // exist.
+      let existsNow = null;
+      try {
+        existsNow = await withRpcRetry(() => connection.getAccountInfo(c.address), `verify create failure ${series.asset} ${c.marketId}`);
+      } catch (verifyErr) {
+        log({ series: series.label, asset: series.asset, id: c.marketId, action: 'create failed, verification read failed', error: String(e && e.message ? e.message : e) });
+      }
+      if (existsNow) {
+        log({ series: series.label, id: c.marketId, action: 'already created by the other keeper', error: String(e && e.message ? e.message : e) });
+        created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: null, threshold: thresholdUsd, precreated: c.kind === 'precreate', alreadyCreated: true });
+        return;
+      }
       log({ series: series.label, asset: series.asset, id: c.marketId, action: 'create failed', error: String(e && e.message ? e.message : e) });
       createFailed.push({ series: series.label, asset: series.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
     }

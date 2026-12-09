@@ -1468,6 +1468,23 @@ export default async function handler(req: any, res: any): Promise<void> {
           const threshold = thresholdForAsset(s.asset, priceUsd);
           const thresholdMicroUsd = BigInt(Math.round(threshold * 1_000_000));
           const question = `Will ${s.asset} close above $${thresholdTextForAsset(s.asset, threshold)} in ${s.label}?`;
+          // Race guard: the local keeper creates the same
+          // markets on the same schedule. Re-check existence
+          // right before sending, so a market the other keeper
+          // just made is skipped instead of failing with 0xf.
+          // If the re-check read itself fails, proceed with the
+          // create; the failure path below re-reads and sorts
+          // the race from a real failure.
+          try {
+            const already = await withRpcRetry(() => connection.getAccountInfo(c.address), `re-check ${s.asset} ${c.marketId}`);
+            if (already) {
+              created.push({ series: s.label, asset: s.asset, id: c.marketId, signature: null, threshold, precreated: c.kind === 'precreate', alreadyCreated: true });
+              log({ action: 'already created by the other keeper', asset: s.asset, id: c.marketId });
+              return;
+            }
+          } catch (recheckErr: any) {
+            log({ action: 'existence re-check failed, proceeding with create', asset: s.asset, id: c.marketId, error: String(recheckErr && recheckErr.message ? recheckErr.message : recheckErr) });
+          }
           try {
             const tx = new Transaction().add(
               createMarketIx(keeper.publicKey, c.marketId, question, thresholdMicroUsd, c.closeTs, s.mode, s.sigmaBps ?? 0, s.asset),
@@ -1476,6 +1493,22 @@ export default async function handler(req: any, res: any): Promise<void> {
             created.push({ series: s.label, asset: s.asset, id: c.marketId, signature: sig, threshold, precreated: c.kind === 'precreate' });
             log({ action: c.kind === 'precreate' ? 'market pre-created' : 'market created', asset: s.asset, id: c.marketId, threshold, signature: sig });
           } catch (e: any) {
+            // The other keeper may have created the market
+            // between the re-check and the send. Re-read the
+            // market PDA: if it exists now this was the race,
+            // not a failure. Only count a real failure when the
+            // market still does not exist.
+            let existsNow = null;
+            try {
+              existsNow = await withRpcRetry(() => connection.getAccountInfo(c.address), `verify create failure ${s.asset} ${c.marketId}`);
+            } catch (verifyErr: any) {
+              log({ action: 'create failed, verification read failed', asset: s.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
+            }
+            if (existsNow) {
+              created.push({ series: s.label, asset: s.asset, id: c.marketId, signature: null, threshold, precreated: c.kind === 'precreate', alreadyCreated: true });
+              log({ action: 'already created by the other keeper', asset: s.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
+              return;
+            }
             errors.push(`create failed for ${s.asset} ${s.label}: ${String(e && e.message ? e.message : e)}`);
           }
         });
