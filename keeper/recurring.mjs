@@ -631,11 +631,14 @@ function resolveIx(resolver, market, asset) {
 
 function decodeMarket(data) {
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const srcBytes = data.slice(208, 240);
+  const end = srcBytes.indexOf(0);
   return {
     thresholdMicroUsd: d.getBigUint64(200, true),
     closeTs: d.getBigInt64(240, true),
     status: data[288],
     winningSide: data[289],
+    sourceId: new TextDecoder().decode(srcBytes.slice(0, end === -1 ? 32 : end)),
   };
 }
 
@@ -901,9 +904,45 @@ async function fetchClosePriceCached(cache, series, closeTs, shared) {
 // price account and write different market accounts, so they
 // do not conflict. A resolve is only counted as settled after
 // an on-chain re-read shows status 1.
-async function settleAsset(connection, keeper, group, dryRun, closeCache, shared) {
+// Settle every closing market of one asset at one close, but
+// partitioned by the source id stored on each market, not the
+// slot asset: LTC and CC markets were created with each other's
+// source id (proved on chain 9 Dec 2026: LTC 1h slot id
+// 255499103 stores "CC", CC 1h slot id 252499103 stores "LTC"),
+// and a market only resolves against the price account for its
+// stored source. Each partition fetches its own stored asset's
+// close price, posts it, then resolves that partition's
+// markets. Markets with no stored source fall back to the slot
+// asset.
+async function settleAsset(connection, keeper, group, dryRun, closeCache, shared, seriesByAsset) {
   const { asset, closeTs, list } = group;
-  const series = list[0].series;
+  const settled = [];
+  const failed = [];
+  const skipped = [];
+  const partitions = new Map();
+  for (const c of list) {
+    const stored = (c.storedSourceId || '').trim() || asset;
+    const series = (seriesByAsset && seriesByAsset.get(stored)) || c.series;
+    if (!partitions.has(stored)) partitions.set(stored, { asset: stored, series, list: [] });
+    partitions.get(stored).list.push(c);
+  }
+  for (const part of partitions.values()) {
+    const r = await settlePartition(connection, keeper, part, closeTs, dryRun, closeCache, shared);
+    settled.push(...r.settled);
+    failed.push(...r.failed);
+    skipped.push(...r.skipped);
+  }
+  return { settled, failed, skipped };
+}
+
+// One partition: one stored source at one close. One close
+// price is fetched and posted once, then that partition's
+// resolves go out in parallel: resolves only read the price
+// account and write different market accounts, so they do not
+// conflict. A resolve is only counted as settled after an
+// on-chain re-read shows status 1.
+async function settlePartition(connection, keeper, part, closeTs, dryRun, closeCache, shared) {
+  const { asset, series, list } = part;
   const settled = [];
   const failed = [];
   const skipped = [];
@@ -1038,7 +1077,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
       result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
       return;
     }
-    open.push(c);
+    open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
   });
   if (open.length === 0) {
     log({ action: 'settle phase, no open closing markets' });
@@ -1065,6 +1104,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
     return 0;
   });
   const closeCache = new Map();
+  const seriesByAsset = new Map(allSeries.map((s) => [s.asset, s]));
   const shared = { rwa: null };
   const shardNames = ['house', 'tier crypto', 'stocks'];
   const orderedInShard = shardFilter
@@ -1091,7 +1131,7 @@ async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, 
     }
     const assetTasks = [...byAsset.values()].map((groups) => async () => {
       const out = [];
-      for (const g of groups) out.push(await settleAsset(connection, keeper, g, dryRun, closeCache, shared));
+      for (const g of groups) out.push(await settleAsset(connection, keeper, g, dryRun, closeCache, shared, seriesByAsset));
       return out;
     });
     const shardResults = (await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task())).flat();

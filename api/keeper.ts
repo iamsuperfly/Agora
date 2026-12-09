@@ -628,11 +628,14 @@ function resolveIx(resolver: PublicKey, market: PublicKey, asset: string): Trans
 
 function decodeMarket(data: Uint8Array): any {
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const srcBytes = data.slice(208, 240);
+  const end = srcBytes.indexOf(0);
   return {
     thresholdMicroUsd: d.getBigUint64(200, true),
     closeTs: d.getBigInt64(240, true),
     status: data[288],
     winningSide: data[289],
+    sourceId: new TextDecoder().decode(srcBytes.slice(0, end === -1 ? 32 : end)),
   };
 }
 
@@ -1000,7 +1003,7 @@ export default async function handler(req: any, res: any): Promise<void> {
   type SettleGroup = {
     asset: string;
     closeTs: number;
-    list: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[];
+    list: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId?: string }[];
   };
 
   // Settle every closing market of one asset at one close. One
@@ -1009,15 +1012,46 @@ export default async function handler(req: any, res: any): Promise<void> {
   // account and write different market accounts, so they do not
   // conflict. A resolve is only counted as settled after an
   // on-chain re-read shows status 1.
+  // Settle every closing market of one asset at one close, but
+  // partitioned by the source id stored on each market, not the
+  // slot asset: LTC and CC markets were created with each other's
+  // source id (proved on chain 9 Dec 2026: LTC 1h slot id
+  // 255499103 stores "CC", CC 1h slot id 252499103 stores "LTC"),
+  // and a market only resolves against the price account for its
+  // stored source. Each partition fetches its own stored asset's
+  // close price, posts it, then resolves that partition's
+  // markets. Markets with no stored source fall back to the slot
+  // asset.
   async function settleAsset(
     connection: Connection,
     keeper: Keypair,
     group: SettleGroup,
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
     shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+    seriesByAsset: Map<string, (typeof SERIES)[number]>,
   ): Promise<void> {
     const { asset, closeTs, list } = group;
-    const series = list[0].series;
+    const partitions = new Map<string, { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] }>();
+    for (const c of list) {
+      const stored = (c.storedSourceId || '').trim() || asset;
+      const series = seriesByAsset.get(stored) || c.series;
+      if (!partitions.has(stored)) partitions.set(stored, { asset: stored, series, list: [] });
+      partitions.get(stored)!.list.push(c);
+    }
+    for (const part of partitions.values()) {
+      await settlePartition(connection, keeper, part, closeTs, closeCache, shared);
+    }
+  }
+
+  async function settlePartition(
+    connection: Connection,
+    keeper: Keypair,
+    part: { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] },
+    closeTs: number,
+    closeCache: Map<string, { priceUsd: number; priceTs: number }>,
+    shared: { rwa: { atMs: number; map: Map<string, number> } | null },
+  ): Promise<void> {
+    const { asset, series, list } = part;
     let close: { priceUsd: number; priceTs: number } | null = null;
     // A late close is historical: the chart either has the
     // point or it never will, so one try, no 10 poll loop. A
@@ -1116,7 +1150,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       for (const c of shardCandidates) errors.push(`settle read failed for ${c.series.asset} ${c.marketId}`);
       return;
     }
-    const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
+    const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string }[] = [];
     shardCandidates.forEach((c, i) => {
       const info = infos[i];
       if (!info) {
@@ -1128,7 +1162,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
         return;
       }
-      open.push(c);
+      open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
     });
     if (open.length === 0) {
       log({ action: 'settle phase, no open closing markets' });
@@ -1153,6 +1187,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       return 0;
     });
     const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
+    const seriesByAsset = new Map<string, (typeof SERIES)[number]>(allSeries.map((s) => [s.asset, s] as [string, (typeof SERIES)[number]]));
     const shared: { rwa: { atMs: number; map: Map<string, number> } | null } = { rwa: null };
     const shardNames = ['house', 'tier crypto', 'stocks'];
     const orderedInShard = shardFilter
@@ -1179,7 +1214,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         byAsset.get(g.asset)!.push(g);
       }
       const assetTasks = [...byAsset.values()].map((groups) => async () => {
-        for (const g of groups) await settleAsset(connection, keeper, g, closeCache, shared);
+        for (const g of groups) await settleAsset(connection, keeper, g, closeCache, shared, seriesByAsset);
       });
       await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task());
       log({ action: 'settle shard done', shard: shardName });
