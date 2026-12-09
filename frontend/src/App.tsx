@@ -527,6 +527,7 @@ export default function App() {
   const [usernameInput, setUsernameInput] = useState(() => loadLocalUsername().username);
   const [showUsernameOnSlip, setShowUsernameOnSlip] = useState(() => loadLocalUsername().showUsername);
   const [usernameBusy, setUsernameBusy] = useState(false);
+  const [editingUsername, setEditingUsername] = useState(false);
   const [slipImageBusy, setSlipImageBusy] = useState<string | null>(null);
   // Cash out v3, 5 Dec 2026: the age in seconds of the keeper
   // posted CoinGecko price per asset, read from the chain, not
@@ -658,7 +659,7 @@ export default function App() {
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market load failed', marketAddress.toBase58(), reason);
         setMarket(null);
-        setMarketError(`Could not load this market from the chain (${reason}), retrying.`);
+        setMarketError(`Could not load this market, retrying.`);
         return;
       }
       if (!info) {
@@ -676,7 +677,7 @@ export default function App() {
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market decode failed', marketAddress.toBase58(), reason);
         setMarket(null);
-        setMarketError(`Could not read this market from the chain (${reason}), retrying.`);
+        setMarketError(`Could not read this market, retrying.`);
         return;
       }
       if (!stillCurrent()) return;
@@ -2053,10 +2054,12 @@ export default function App() {
         const saved = await updateUsername(session, name, showUsernameOnSlip);
         if (saved) {
           setNotice('Username saved.');
+          setEditingUsername(false);
           return;
         }
       }
-      setNotice(name ? 'Username saved on this device, it will sync when Supabase is set up.' : 'Username cleared.');
+      setNotice(name ? 'Username saved on this device.' : 'Username cleared.');
+      setEditingUsername(false);
     } finally {
       setUsernameBusy(false);
     }
@@ -2844,25 +2847,44 @@ export default function App() {
             {signedIn.profile.referred_by && (
               <p>Signed up with a referral code.</p>
             )}
-            <label>Username for shared slips</label>
-            <input
-              value={usernameInput}
-              onChange={(e) => setUsernameInput(e.target.value)}
-              placeholder="Your username, 3 to 30 letters, digits or underscores"
-            />
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, textTransform: 'none', letterSpacing: 0 }}>
-              <input
-                type="checkbox"
-                checked={showUsernameOnSlip}
-                onChange={(e) => setShowUsernameOnSlip(e.target.checked)}
-                style={{ width: 'auto' }}
-              />
-              Show my username on shared slip images
-            </label>
-            <p>Your username is what a shared slip image shows, instead of your wallet address. Turn it off and the image shows no name at all. The image is made in your browser, it is never uploaded or saved.</p>
-            <button className="btn" type="button" disabled={usernameBusy} onClick={() => void saveUsername()}>
-              {usernameBusy ? 'Working' : 'Save username'}
-            </button>{' '}
+            {editingUsername ? (
+              <>
+                <label>Username for shared slips</label>
+                <input
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value)}
+                  placeholder="Your username, 3 to 30 letters, digits or underscores"
+                />
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, textTransform: 'none', letterSpacing: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={showUsernameOnSlip}
+                    onChange={(e) => setShowUsernameOnSlip(e.target.checked)}
+                    style={{ width: 'auto' }}
+                  />
+                  Show my username on shared slip images
+                </label>
+                <p>Your username is what a shared slip image shows, instead of your wallet address. Turn it off and the image shows no name at all. The image is made in your browser, it is never uploaded or saved.</p>
+                <button className="btn" type="button" disabled={usernameBusy} onClick={() => void saveUsername()}>
+                  {usernameBusy ? 'Working' : 'Save username'}
+                </button>{' '}
+                <button className="btn" type="button" disabled={usernameBusy} onClick={() => {
+                  const saved = loadLocalUsername();
+                  setUsernameInput(saved.username);
+                  setShowUsernameOnSlip(saved.showUsername);
+                  setEditingUsername(false);
+                }}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <p>
+                {usernameInput.trim() !== '' && <>Username: {usernameInput.trim()}{' '}</>}
+                <button className="btn" type="button" onClick={() => setEditingUsername(true)}>
+                  {usernameInput.trim() ? 'Edit' : 'Set username'}
+                </button>
+              </p>
+            )}
             <button className="btn" type="button" onClick={refreshProfile}>Refresh</button>{' '}
             <button className="btn" type="button" onClick={signOutNow}>Sign out</button>
           </div>
@@ -3384,9 +3406,9 @@ export default function App() {
             </div>
           );
         })}
-        <p className="market-note">Data by CoinGecko API. All 40 top assets are live on chain now, each with 30m, 1h, 4h and 1d markets. The list itself refreshes once a day, the durations are the market lengths, not the list refresh.</p>
+        <p className="market-note">Data by CoinGecko API. All 40 top assets have a market here, each with 30m, 1h, 4h and 1d markets. The list itself refreshes once a day, the durations are the market lengths, not the list refresh.</p>
         {tierRows.length > 0 && tierLockDate && (
-          <p className="market-note">Top 20 locked for {formatLockDate(tierLockDate)}, updates tomorrow.</p>
+          <p className="market-note">These are the top 20 for {formatLockDate(tierLockDate)}. A new list comes tomorrow.</p>
         )}
         {tierPriceStale && tierRows.length > 0 && (
           <p className="market-note">Prices are unavailable right now, showing last known prices.</p>
@@ -3402,12 +3424,12 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
                 <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
             )}
-            <p>{marketError || 'Showing the live preview. The market details from the chain will replace this as soon as they load.'}</p>
+            <p>{marketError || 'Showing a live preview. The market details will replace this as soon as they load.'}</p>
             {marketError && (
               <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
             )}
@@ -3421,7 +3443,7 @@ export default function App() {
             <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
             {infoOpen('odds') && (
               <div className="info-panel">
-                <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+                <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
                 <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
                 <p>Your odds are locked when you bet.</p>
               </div>
@@ -3551,7 +3573,7 @@ export default function App() {
         <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={infoOpen('lastTen')} onClick={() => toggleInfo('lastTen')}>i</button></h2>
         {infoOpen('lastTen') && (
           <div className="info-panel">
-            <p>Results are read from the market accounts on chain. The odds offered come from the earliest bet recorded for each market, a market nobody bet on has no odds to show.</p>
+            <p>Results come from the settled markets. The odds shown come from the first bet placed on each market, a market nobody bet on has no odds to show.</p>
           </div>
         )}
         {settledError && <p>{settledError}</p>}
@@ -3566,8 +3588,7 @@ export default function App() {
                   {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
                   {o && (o.yes !== null || o.no !== null)
                     ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
-                    : ' · no bets recorded, no odds offered'}
-                  {' · '}<a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer">Market</a>
+                    : ''}
                 </p>
               );
             })}
@@ -3610,7 +3631,7 @@ export default function App() {
             <button className="btn" type="button" onClick={() => { setConfirmedMulti(null); setConfirmedMultiLegs(null); }}>Start a new slip</button>
           </div>
         )}
-        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, {AGGREGATE_MAX_LIABILITY_USDC} USDC per asset per side.</p>
+        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, no more than {AGGREGATE_MAX_LIABILITY_USDC} USDC on one asset on one side.</p>
         {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
           <div className="info-panel">
             {displaySlipLegs.length === 0 && (
@@ -3782,11 +3803,11 @@ export default function App() {
       {market !== null && canClaim && (
         <section className="card">
           <h2>Claim winnings</h2>
-          <p>Settlement uses the CoinGecko price at close, posted by the keeper. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
+          <p>Settlement uses the CoinGecko price at close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
           {infoOpen('settleClaim') && (
             <div className="info-panel">
               <p>When the market closes, Agora settles it, then winners can claim their winnings.</p>
-              <p>Settlement: the CoinGecko price at close, posted by the keeper, settles it. If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and bettors claim a full refund.</p>
+              <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
               <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
             </div>
           )}

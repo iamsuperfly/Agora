@@ -102,6 +102,14 @@ input, select { font-family: inherit; }
 .bets-filter-option:last-child { border-bottom: 0; }
 .bets-filter-option.selected { background: #ffd400; color: #000; }
 footer { background: #050505; color: #f5f5f0; margin: 32px -16px 0; padding: 20px 16px; }
+@media (min-width: 1024px) {
+  /* The footer sits under the main content column, not the full
+     page width: the market, bet and settled boxes above it end
+     at the left grid column, so a full-width footer sticks out
+     to the right of them. The left column is 7 of the 12 grid
+     parts, minus the 20px gap, of the page content width. */
+  footer { max-width: calc((100% - 20px) * 7 / 12); margin: 32px 0 0; }
+}
 .footer-inner { max-width: 1240px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
 .footer-signature { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .footer-signature img { display: block; width: 28px; height: 28px; }
