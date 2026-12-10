@@ -927,7 +927,7 @@ export function fundPoolIx(funder: PublicKey): TransactionInstruction {
 
 export const MULTI_BET_LEN = 518;
 export const MULTI_MIN_LEGS = 2;
-export const MULTI_MAX_LEGS = 12;
+export const MULTI_MAX_LEGS = 7;
 export const MULTI_MIN_STAKE_USDC = 1;
 export const MULTI_MAX_STAKE_USDC = 50;
 export const MULTI_MAX_PAYOUT_USDC = 1000;

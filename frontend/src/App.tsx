@@ -1810,7 +1810,7 @@ export default function App() {
     };
     // A tap on a pick already in the slip removes it or swaps its
     // side, so it never counts as a new pick and never hits the
-    // limit. A tap on a new pick when the slip already holds 6
+    // limit. A tap on a new pick when the slip already holds 7
     // picks shows the warning and adds nothing.
     const existingLeg = slipLegs.find((l) => l.marketAddress === leg.marketAddress);
     if (!existingLeg && slipLegs.length >= MULTI_MAX_LEGS) {
@@ -3662,7 +3662,7 @@ export default function App() {
           <p>A pick closed while you were building this slip, so it was removed.</p>
         )}
         {slipFull && (
-          <p className="notice">You can only add 12 picks to one slip. Place this slip first, or remove a pick to add another.</p>
+          <p className="notice">You can only add 7 picks to one slip. Place this slip first, or remove a pick to add another.</p>
         )}
         {displaySlipLegs.map((l) => (
           <div key={l.marketAddress} style={{ borderTop: '1px solid #333', paddingTop: 8, marginTop: 8 }}>
