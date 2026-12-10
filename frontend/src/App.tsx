@@ -30,6 +30,7 @@ import {
   placeMultiBetIx,
   positionPda,
   refreshLivePrice,
+  RPC_ENDPOINTS,
   siblingMarketPdas,
   siblingMarketPdasForLegs,
   usdcToBaseUnits,
@@ -50,7 +51,7 @@ import {
   type Series,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -391,6 +392,16 @@ export default function App() {
   // the program still takes their PDAs, so the aggregate the
   // page shows is the aggregate the program reads.
   const [siblingMarkets, setSiblingMarkets] = useState<ReturnType<typeof decodeMarket>[]>([]);
+  // Row markets for the market list, real odds fix, 10 Dec 2026:
+  // the market account for every row on the current tab, keyed
+  // by symbol, so each row shows the real threshold and the real
+  // odds. The old preview used the current price as the
+  // threshold, so every non-featured row read 1.90x on both
+  // sides. A row whose market has not been read yet has no entry
+  // here, and rowOdds shows no odds for it, never the preview
+  // as if it were real.
+  const [rowMarkets, setRowMarkets] = useState<Record<string, ReturnType<typeof decodeMarket>>>({});
+  const rowMarketsInFlight = useRef(false);
   // Last ten settled markets, public results, fix 4, 5 Dec 2026:
   // read from the market accounts on chain, previous epochs of
   // the twelve house series plus the Tier 1d series from the
@@ -1881,17 +1892,23 @@ export default function App() {
   // Add a pick for a market row straight to the slip. The market
   // address comes from the row itself, so the pick is for the row
   // tapped, the right asset, the right duration, and the right
-  // side. The odds and threshold shown are previews from the live
-  // price; the reprice before placement reads the real market from
-  // chain, so the pick is priced right when it is placed. Nothing
-  // is selected by the tap, the row is not tappable, only its Yes
-  // and No buttons do anything.
+  // side. The odds and threshold are real now, 10 Dec 2026, from
+  // that row's market on chain; the reprice before placement
+  // still reads the real market from chain, so the pick is priced
+  // right when it is placed. Nothing is selected by the tap, the
+  // row is not tappable, only its Yes and No buttons do anything.
   function addRowToSlip(symbol: string, side: number): void {
     const odds = rowOdds(symbol);
     const lp = liveByAsset[symbol];
     const rm = rowMarket(symbol);
     if (!odds || !lp || lp.priceUsd === null || !rm) return;
-    const thresholdUsd = roundThresholdUsd(lp.priceUsd, symbol);
+    // Real threshold, 10 Dec 2026: from this row's market on
+    // chain, or the featured market when this is the featured
+    // asset. Only while neither has loaded yet does it fall back
+    // to the current price rounded, the old preview, so a tap in
+    // the first second still adds a pick.
+    const rowM = rowMarkets[symbol] ?? (symbol === asset ? market : null);
+    const thresholdUsd = rowM ? Number(rowM.thresholdMicroUsd) / 1000000 : roundThresholdUsd(lp.priceUsd, symbol);
     const leg: SlipLeg = {
       marketAddress: rm.marketAddress,
       marketId: rm.marketId,
@@ -3553,31 +3570,123 @@ export default function App() {
     );
   }
 
-  // Tier 1 rows for the market list, and preview odds for every
-  // asset on chain. The preview uses an empty book, so it is the
-  // odds before any money on this market, and the bet card below
-  // shows the live odds with the real book. The old three take
-  // their live price from the price tick, a Tier asset from its
-  // Top 20 row, refreshed every 10 seconds, so every row has a
-  // live price and live odds, never a faked market.
+  // Row market addresses for the current tab, real odds fix,
+  // 10 Dec 2026: the market address for every row on the tab,
+  // current duration, from the same rowMarket helper the slip
+  // uses. The key is the joined symbols, not the row objects,
+  // because the Top 20 rows get fresh prices every 10 seconds
+  // and a new array identity each tick, while the addresses only
+  // change when the list membership, the duration, the asset
+  // class, or the epoch changes. marketId changes exactly when
+  // the epoch rolls, so it is the epoch signal here.
+  const rowSymbolsKey = (assetClass === 'crypto' ? tierCrypto : tierStocks).map((r) => r.symbol).join(',');
+  const rowMarketAddrs = useMemo(() => {
+    const out: { symbol: string; addr: PublicKey }[] = [];
+    for (const symbol of rowSymbolsKey.split(',').filter(Boolean)) {
+      const rm = rowMarket(symbol);
+      if (!rm) continue;
+      try {
+        out.push({ symbol, addr: new PublicKey(rm.marketAddress) });
+      } catch {
+        // Skip an unparseable address, that row shows no odds.
+      }
+    }
+    return out;
+  }, [rowSymbolsKey, duration, marketId]);
+
+  // Load every row market on the current tab in one batched
+  // getMultipleAccountsInfo call, real odds fix, 10 Dec 2026.
+  // One call for up to 20 accounts, never 20 sequential reads.
+  // Refreshes on the same 10 second poll as loadMarket. A row
+  // whose read fails or comes back empty keeps its last known
+  // market, so a transient RPC error does not blank the rows.
+  // A whole-call failure keeps every last known market, and the
+  // next tick retries. Same endpoint fallback as the single
+  // account read: the proxy first, the public devnet RPC second.
+  // Rows that left the tab or the duration are dropped, so a
+  // switch never shows the old duration's market as odds.
+  const loadRowMarkets = useCallback(async () => {
+    if (rowMarketAddrs.length === 0) return;
+    if (rowMarketsInFlight.current) return;
+    rowMarketsInFlight.current = true;
+    try {
+      let infos: ({ data: Uint8Array } | null)[] | null = null;
+      for (const url of RPC_ENDPOINTS) {
+        try {
+          const endpointConn = makeConnection(url);
+          const res = await Promise.race([
+            endpointConn.getMultipleAccountsInfo(rowMarketAddrs.map((a) => a.addr)),
+            new Promise<never>((_resolve, reject) =>
+              setTimeout(() => reject(new Error('request timed out')), 8_000),
+            ),
+          ]);
+          infos = res;
+          break;
+        } catch {
+          // Try the next endpoint.
+        }
+      }
+      if (!infos) return;
+      const fresh = infos;
+      setRowMarkets((prev) => {
+        const next: Record<string, ReturnType<typeof decodeMarket>> = {};
+        for (const { symbol } of rowMarketAddrs) {
+          if (prev[symbol]) next[symbol] = prev[symbol];
+        }
+        rowMarketAddrs.forEach(({ symbol, addr }, i) => {
+          const info = fresh[i];
+          if (!info) return;
+          try {
+            next[symbol] = decodeMarket(addr, info.data);
+          } catch {
+            // Keep the last known market on a decode failure.
+          }
+        });
+        return next;
+      });
+    } finally {
+      rowMarketsInFlight.current = false;
+    }
+  }, [rowMarketAddrs]);
+
+  useEffect(() => {
+    loadRowMarkets();
+    const t = setInterval(loadRowMarkets, 10_000);
+    return () => clearInterval(t);
+  }, [loadRowMarkets]);
+
+  // Tier 1 rows for the market list, and real odds for every
+  // asset on chain, 10 Dec 2026. Each row's market is read in
+  // one batched call above, so the odds use the real threshold
+  // from the market, the real book, and the stored sigma. The old
+  // preview used the current price as the threshold and always
+  // read 1.90x. The featured asset still uses the house odds
+  // above, which already read its real market.
   const tierRows = assetClass === 'crypto' ? tierCrypto : tierStocks;
   const rowOdds = (symbol: string): { yes: number; no: number } | null => {
     const lp = liveByAsset[symbol];
     if (!lp) return null;
     if (symbol === asset && house) return { yes: house.yesOdds, no: house.noOdds };
-    // Every row has all four durations now, 8 Dec 2026, so the
-    // preview odds use the selected duration's close for every
-    // asset. seriesClose is that close: the duration is the
-    // same for all assets, only the asset differs per row.
-    const rowClose = seriesClose;
-    const timeLeftRow = rowClose - nowSecs;
+    // Real odds, 10 Dec 2026: the threshold comes from this
+    // row's market on chain, not from the current price. No
+    // market loaded yet means no odds, never the preview as if
+    // it were real. A resolved market shows no odds either.
+    const rm = rowMarkets[symbol];
+    if (!rm || rm.status !== 0) return null;
+    const timeLeftRow = Number(rm.closeTs) - nowSecs;
     if (timeLeftRow <= 0) return null;
     const isStock = tierStocks.some((r) => r.symbol === symbol);
+    // Skew from this market's own book only. The aggregate book
+    // across all four durations would need 160 reads per poll,
+    // so rows do not load it. The slip reprice at confirm reads
+    // the aggregate, so the locked odds stay correct.
     const o = houseOdds({
       livePriceUsd: lp.priceUsd,
-      thresholdUsd: roundThresholdUsd(lp.priceUsd, symbol),
+      thresholdUsd: Number(rm.thresholdMicroUsd) / 1000000,
       timeLeftSecs: timeLeftRow,
-      sigmaUsd: sigmaForAsset(symbol, isStock),
+      yesLiabilityUsdc: Number(rm.yesLiability) / 1000000,
+      noLiabilityUsdc: Number(rm.noLiability) / 1000000,
+      sigmaUsd: sigmaUsdForMarket(rm.sigmaBps, symbol, isStock),
     });
     return { yes: o.yesOdds, no: o.noOdds };
   };
