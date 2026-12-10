@@ -48,6 +48,7 @@ import {
   seriesForAsset,
   tierSeriesForIndex,
   tierSiblingIds,
+  type Series,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
@@ -587,6 +588,12 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [slipFull, setSlipFull] = useState(false);
+  // The market row open in place, by symbol, showing Add Yes
+  // and Add No to slip under it. Tapping the row opens it,
+  // tapping it again closes it. The pick goes on the slip for
+  // the duration selected at the top, and the row never scrolls
+  // the page.
+  const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlightAddr = useRef<string | null>(null);
 
@@ -1791,7 +1798,7 @@ export default function App() {
 
   // Add the current market to the slip, at the live house odds
   // shown now. Tapping the same pick again removes it, tapping
-  // the opposite side swaps it. One pick per market, at most 6
+  // the opposite side swaps it. One pick per market, at most 7
   // picks per slip. Multi bets are house only.
   function addToSlip(side: number): void {
     if (!market || !house) return;
@@ -1808,10 +1815,16 @@ export default function App() {
       closeTs: Number(market.closeTs),
       question: market.question,
     };
-    // A tap on a pick already in the slip removes it or swaps its
-    // side, so it never counts as a new pick and never hits the
-    // limit. A tap on a new pick when the slip already holds 7
-    // picks shows the warning and adds nothing.
+    toggleSlipLeg(leg);
+  }
+
+  // Put a leg on the slip, or take it off, or swap its side.
+  // A tap on a pick already in the slip removes it, a tap on
+  // the opposite side swaps it, so neither counts as a new pick
+  // and neither hits the limit. A tap on a new pick when the
+  // slip already holds 7 picks shows the warning and adds nothing.
+  function toggleSlipLeg(leg: SlipLeg): void {
+    setConfirmedMulti(null);
     const existingLeg = slipLegs.find((l) => l.marketAddress === leg.marketAddress);
     if (!existingLeg && slipLegs.length >= MULTI_MAX_LEGS) {
       setSlipFull(true);
@@ -1822,7 +1835,7 @@ export default function App() {
     setSlipFull(false);
     setSlipLegs((prev) => {
       const existing = prev.find((l) => l.marketAddress === leg.marketAddress);
-      if (existing && existing.side === side) {
+      if (existing && existing.side === leg.side) {
         return prev.filter((l) => l.marketAddress !== leg.marketAddress);
       }
       if (existing) {
@@ -1834,6 +1847,58 @@ export default function App() {
     setMultiConfirm(false);
     setSlipReprice(null);
     setStakeAdjustedNote(null);
+  }
+
+  // The market for a list row: the series for that asset at the
+  // duration selected at the top, the market id for the current
+  // epoch, and the market address, derived the same way as the
+  // keeper derives it, so the leg lands on the exact market for
+  // that asset and duration. Null when the asset has no series yet.
+  function rowMarket(symbol: string): { marketId: number; marketAddress: string; series: Series; closeTs: number } | null {
+    const ci = tierCrypto.findIndex((r) => r.symbol === symbol);
+    const si = tierStocks.findIndex((r) => r.symbol === symbol);
+    const idx = ci >= 0 ? ci : si >= 0 ? 20 + si : undefined;
+    const list = seriesForAsset(symbol, idx);
+    const s = list[duration] ?? list[0];
+    if (!s) return null;
+    const id = marketIdFor(s, nowSecs);
+    let addr: PublicKey;
+    try {
+      addr = marketPda(KEEPER_CREATOR, id)[0];
+    } catch {
+      return null;
+    }
+    return { marketId: Number(id), marketAddress: addr.toBase58(), series: s, closeTs: closeTsFor(s, nowSecs) };
+  }
+
+  // Add a pick for a market row straight to the slip, without
+  // selecting the row first. The market address comes from the
+  // row itself, so the pick is for the row tapped, the right
+  // asset, the right duration, and the right side. The odds and
+  // threshold shown are previews from the live price; the
+  // reprice before placement reads the real market from chain,
+  // so the pick is priced right when it is placed. The detail
+  // follows the tap, but the page never scrolls.
+  function addRowToSlip(symbol: string, side: number): void {
+    const odds = rowOdds(symbol);
+    const lp = liveByAsset[symbol];
+    const rm = rowMarket(symbol);
+    if (!odds || !lp || lp.priceUsd === null || !rm) return;
+    const thresholdUsd = roundThresholdUsd(lp.priceUsd, symbol);
+    const leg: SlipLeg = {
+      marketAddress: rm.marketAddress,
+      marketId: rm.marketId,
+      series: rm.series.label,
+      side,
+      asset: symbol,
+      odds: side === SIDE_YES ? odds.yes : odds.no,
+      thresholdUsd,
+      closeTs: rm.closeTs,
+      question: questionFor(rm.series, thresholdUsd),
+    };
+    toggleSlipLeg(leg);
+    setAsset(symbol);
+    setBetSide(side);
   }
 
   function removeSlipLeg(marketAddress: string): void {
@@ -2747,10 +2812,9 @@ export default function App() {
       ? kind === 'single' ? 'No single bets yet.' : 'No multi bets yet.'
       : `No ${statusFilter === 'cashed_out' ? 'cashed out' : statusFilter} ${kind} bets yet.`;
 
-  // Your profile and My bets, kept together. They live only on
-  // /profile, a whole different page, never on the home page.
-  // On /profile they show always, with the connect prompt when
-  // no wallet is there.
+  // Your profile and My bets, split apart. The profile lives only
+  // on /profile, a whole different page. My bets lives on /profile
+  // and in the My Bets tab on the home page.
   const profileSection = (
     <>
       {(isProfilePage || publicKey) && (
@@ -3259,16 +3323,6 @@ export default function App() {
     });
     return { yes: o.yesOdds, no: o.noOdds };
   };
-  const selectMarketRow = (symbol: string, side: number): void => {
-    setAsset(symbol);
-    // Every asset has all four durations now, 8 Dec 2026, so
-    // the picked duration stays when the asset changes. Before
-    // this a Tier asset had 1d only and the duration was reset
-    // to 0 on every row tap.
-    setBetSide(side);
-    const el = document.getElementById('bet');
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
 
   return (
     <div className="page">
@@ -3402,8 +3456,14 @@ export default function App() {
           // and unpickable, with plain text, no numbers.
           const rowStaleYes = row.symbol === marketAsset && sideStale.yes;
           const rowStaleNo = row.symbol === marketAsset && sideStale.no;
+          // The market address for this row, only when it is
+          // open, so the dropdown can say Remove when the pick
+          // is already on the slip. Derived, not loaded.
+          const rowRm = expandedRow === row.symbol ? rowMarket(row.symbol) : null;
+          const rowInSlipYes = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_YES) : false;
+          const rowInSlipNo = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_NO) : false;
           return (
-            <div key={row.id} className={`market-row${row.symbol === asset ? ' selected' : ''}`}>
+            <div key={row.id} className={`market-row${row.symbol === asset ? ' selected' : ''}${expandedRow === row.symbol ? ' expanded' : ''}`} role="button" tabIndex={0} aria-expanded={expandedRow === row.symbol} onClick={() => { if (odds) setExpandedRow(expandedRow === row.symbol ? null : row.symbol); }} onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && odds) { e.preventDefault(); setExpandedRow(expandedRow === row.symbol ? null : row.symbol); } }}>
               <div className="market-name">
                 <strong>{row.symbol}</strong>
                 <span>{row.name}</span>
@@ -3412,11 +3472,17 @@ export default function App() {
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
               {odds ? (
                 <>
-                  <button type="button" disabled={rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol, SIDE_YES)}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" disabled={rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={() => selectMarketRow(row.symbol, SIDE_NO)}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
+                  <button type="button" disabled={!publicKey || !!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" disabled={!publicKey || !!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
+              )}
+              {expandedRow === row.symbol && odds && (
+                <div className="market-row-dropdown" onClick={(e) => e.stopPropagation()}>
+                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes from slip' : `Add Yes to slip · ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No from slip' : `Add No to slip · ${formatOdds(odds.no)}`}</button>
+                </div>
               )}
             </div>
           );

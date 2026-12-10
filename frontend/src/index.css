@@ -30,9 +30,12 @@ input, select { font-family: inherit; }
 .slip-panel { border: 1px solid #050505; border-top: 0; background: #fff; padding: 12px; position: sticky; top: 12px; }
 .market-list { background: #fff; border: 1px solid #050505; margin-bottom: 16px; }
 .market-list h2, .featured h2, .card h2 { margin: 0; padding: 12px; font-size: 15px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #050505; }
-.market-row { display: grid; grid-template-columns: minmax(0, 1.4fr) auto auto auto auto; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid #ddd; font-size: 14px; }
+.market-row { display: grid; grid-template-columns: minmax(0, 1.4fr) auto auto auto auto; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid #ddd; font-size: 14px; cursor: pointer; }
 .market-row:last-child { border-bottom: 0; }
 .market-row.selected { background: #fff8d6; }
+.market-row.expanded { background: #fff8d6; }
+.market-row-dropdown { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.market-row-dropdown .btn { flex: 1; min-width: 140px; }
 .market-name { min-width: 0; }
 .market-name strong { display: block; font-size: 14px; }
 .market-name span { font-size: 12px; color: #666; }
