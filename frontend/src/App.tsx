@@ -2751,7 +2751,7 @@ export default function App() {
   // /profile, a whole different page, never on the home page.
   // On /profile they show always, with the connect prompt when
   // no wallet is there.
-  const profileGroup = (
+  const profileSection = (
     <>
       {(isProfilePage || publicKey) && (
       <section className="card" id="profile">
@@ -2891,6 +2891,11 @@ export default function App() {
         )}
       </section>
       )}
+    </>
+  );
+
+  const myBetsSection = (
+    <>
       {publicKey && (
         <section className="card" id="mybets">
           <h2>My bets <button className="info-btn" type="button" aria-label="How My bets works" aria-expanded={infoOpen('myBets')} onClick={() => toggleInfo('myBets')}>i</button></h2>
@@ -3221,7 +3226,7 @@ export default function App() {
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
-        {profileGroup}
+        {profileSection}{myBetsSection}
       </div>
     );
   }
@@ -3845,7 +3850,7 @@ export default function App() {
             )}
             {slipTab === 'mybets' && (
               <>
-                {publicKey ? profileGroup : (<p>Connect a wallet to see your bets.</p>)}
+                {publicKey ? myBetsSection : (<p>Connect a wallet to see your bets.</p>)}
               </>
             )}
           </div>
