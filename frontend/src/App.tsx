@@ -460,6 +460,19 @@ export default function App() {
   // match the Agora theme instead of the phone system menu.
   const [betsFilterOpen, setBetsFilterOpen] = useState(false);
   const [statusFilterOpen, setStatusFilterOpen] = useState(false);
+  // The one info panel left, the multi rule on the slip confirm.
+  // It opens only from the "i" button on the "Place this slip?"
+  // paragraph, which only shows for a multi, so the rule is
+  // never shown for a single pick.
+  const [openInfo, setOpenInfo] = useState<Set<string>>(new Set());
+  const toggleInfo = (key: string) =>
+    setOpenInfo((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const infoOpen = (key: string) => openInfo.has(key);
   // True while My bets or My multi bets are loading, so the
   // section can say Loading instead of "No bets yet" while the
   // first load is still running.
@@ -3933,7 +3946,12 @@ export default function App() {
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win.</p>
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. <button className="info-btn" type="button" aria-label="How a multi bet slip wins" aria-expanded={infoOpen('slipConfirm')} onClick={() => toggleInfo('slipConfirm')}>i</button></p>
+                {infoOpen('slipConfirm') && (
+                  <div className="info-panel">
+                    <p>All picks must win, one loss ends the slip.</p>
+                  </div>
+                )}
                 <button
                   className="btn green"
                   disabled={!canPlaceMulti || slipReprice?.tooBig || slipReprice?.aggBlocked || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
