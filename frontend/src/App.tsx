@@ -50,7 +50,7 @@ import {
   tierSiblingIds,
   type Series,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
@@ -339,7 +339,6 @@ export default function App() {
   const [tierStocks, setTierStocks] = useState<TierRow[]>([]);
   const [tierLoading, setTierLoading] = useState(false);
   const [tierError, setTierError] = useState('');
-  const [tierLockDate, setTierLockDate] = useState('');
   const [tierPriceStale, setTierPriceStale] = useState(false);
   const [liveSolPrice, setLiveSolPrice] = useState<LivePrice | null>(null);
   const [liveEthPrice, setLiveEthPrice] = useState<LivePrice | null>(null);
@@ -461,18 +460,6 @@ export default function App() {
   // match the Agora theme instead of the phone system menu.
   const [betsFilterOpen, setBetsFilterOpen] = useState(false);
   const [statusFilterOpen, setStatusFilterOpen] = useState(false);
-  // Each info icon opens only its own panel. One shared boolean
-  // used to open every panel at once, so each panel now has its
-  // own key in this set.
-  const [openInfo, setOpenInfo] = useState<ReadonlySet<string>>(new Set());
-  const toggleInfo = (key: string) =>
-    setOpenInfo((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  const infoOpen = (key: string) => openInfo.has(key);
   // True while My bets or My multi bets are loading, so the
   // section can say Loading instead of "No bets yet" while the
   // first load is still running.
@@ -831,7 +818,6 @@ export default function App() {
           const rows = await fetchTopCrypto();
           if (!stop) {
             setTierCrypto(rows);
-            setTierLockDate(getTop20LockDate('crypto') ?? '');
             setTierPriceStale(rows.some((r) => r.priceStale));
             if (rows.length === 0) setTierError('Top crypto list is unavailable right now, retrying.');
             else setTierError('');
@@ -840,7 +826,6 @@ export default function App() {
           const rows = await fetchTopStocks();
           if (!stop) {
             setTierStocks(rows);
-            setTierLockDate(getTop20LockDate('stocks') ?? '');
             setTierPriceStale(rows.some((r) => r.priceStale));
             if (rows.length === 0) setTierError('Top stocks list is unavailable right now, retrying.');
             else setTierError('');
@@ -2984,20 +2969,7 @@ export default function App() {
     <>
       {(isProfilePage || publicKey) && (
       <section className="card" id="profile">
-        <h2>Your profile <button className="info-btn" type="button" aria-label="How your profile works" aria-expanded={infoOpen('profile')} onClick={() => toggleInfo('profile')}>i</button></h2>
-        {infoOpen('profile') && !signedIn && (
-          <div className="info-panel">
-            {!publicKey && (
-              <p>Your profile shows your bets, wins, and USDC balance. Connect to view them.</p>
-            )}
-            {publicKey && !signedIn && (
-              <>
-                <p>Sign in to Agora to save your bets and get your referral code. Sign a message to show this wallet is yours. No password, no email, no gas, nothing to pay.</p>
-                <p>Your referral code is given at sign-up, once, and it stays yours. It is not a share code, and there is no reward on it for now.</p>
-              </>
-            )}
-          </div>
-        )}
+        <h2>Your profile</h2>
         {!publicKey && (
           <div>
             <p>Connect your wallet to see your profile.</p>
@@ -3093,7 +3065,6 @@ export default function App() {
                   />
                   Show my username on shared slips
                 </label>
-                <p>Your shared slips show your username instead of your wallet. Turn this off and shared slips show no name at all.</p>
                 <button className="btn" type="button" disabled={usernameBusy} onClick={() => void saveUsername()}>
                   {usernameBusy ? 'Saving...' : 'Save username'}
                 </button>{' '}
@@ -3127,12 +3098,7 @@ export default function App() {
     <>
       {publicKey && (
         <section className="card" id="mybets">
-          <h2>My bets <button className="info-btn" type="button" aria-label="How My bets works" aria-expanded={infoOpen('myBets')} onClick={() => toggleInfo('myBets')}>i</button></h2>
-          {infoOpen('myBets') && (
-            <div className="info-panel">
-              <p>All your bets, newest first. Claim your winnings here, even after the next market has started.</p>
-            </div>
-          )}
+          <h2>My bets</h2>
           {(myBetsLoading || myMultisLoading) && myBets.length === 0 && visibleMultis.length === 0 && (
             <p>Loading your bets...</p>
           )}
@@ -3752,12 +3718,7 @@ export default function App() {
                 <div>
                   <button className="btn green" disabled={!!busy} onClick={copySharedMulti}>
                     Copy this slip
-                  </button>{' '}<button className="info-btn" type="button" aria-label="How copying a slip works" aria-expanded={infoOpen('copySlip')} onClick={() => toggleInfo('copySlip')}>i</button>
-                  {infoOpen('copySlip') && (
-                    <div className="info-panel">
-                      <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds.{sharedBet.legs.length === 1 ? '' : ' All picks must win.'}</p>
-                    </div>
-                  )}
+                  </button>
                   {copiedShared && (
                     <p>Copied. Your bet slip is filled in with the same picks and stake, at the current odds.</p>
                   )}
@@ -3774,24 +3735,14 @@ export default function App() {
         }
         return (
           <section className="card" id="shared">
-            <h2>Shared bet <button className="info-btn" type="button" aria-label="How sharing works" aria-expanded={infoOpen('sharedBet')} onClick={() => toggleInfo('sharedBet')}>i</button></h2>
-            {infoOpen('sharedBet') && (
-              <div className="info-panel">
-                <p>Share codes only work for slips.</p>
-              </div>
-            )}
+            <h2>Shared bet</h2>
             <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
           </section>
         );
       })()}
 
       <section className="card" id="paste-code">
-        <h2>Paste a code <button className="info-btn" type="button" aria-label="How pasting a code works" aria-expanded={infoOpen('pasteCode')} onClick={() => toggleInfo('pasteCode')}>i</button></h2>
-        {infoOpen('pasteCode') && (
-          <div className="info-panel">
-            <p>Got a shared slip? Paste the code, or the whole link, and the slip loads here.</p>
-          </div>
-        )}
+        <h2>Paste a code</h2>
         <input
           value={pasteInput}
           onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
@@ -3850,16 +3801,10 @@ export default function App() {
                   <button type="button" disabled={!!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
                   <button type="button" disabled={!!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
-              ) : (
-                <span className="coming-soon">Coming soon on chain</span>
-              )}
+              ) : null}
             </div>
           );
         })}
-        <p className="market-note">Data by CoinGecko API. All 40 top assets have a market here, each with 30m, 1h, 4h and 1d markets. The list itself refreshes once a day, the durations are the market lengths, not the list refresh.</p>
-        {tierRows.length > 0 && tierLockDate && (
-          <p className="market-note">These are the top 20 for {formatLockDate(tierLockDate)}. A new list comes tomorrow.</p>
-        )}
         {tierPriceStale && tierRows.length > 0 && (
           <p className="market-note">Prices are unavailable right now, showing last known prices.</p>
         )}
@@ -3869,12 +3814,7 @@ export default function App() {
 
 
       <section className="card" id="settled">
-        <h2>Last ten settled markets <button className="info-btn" type="button" aria-label="Where settled results come from" aria-expanded={infoOpen('lastTen')} onClick={() => toggleInfo('lastTen')}>i</button></h2>
-        {infoOpen('lastTen') && (
-          <div className="info-panel">
-            <p>Results come from the settled markets. The odds shown come from the first bet placed on each market, a market nobody bet on has no odds to show.</p>
-          </div>
-        )}
+        <h2>Last ten settled markets</h2>
         {settledError && <p>{settledError}</p>}
         {settledMarkets.length === 0 ? (
           <p>No settled markets found yet, check back after the next close.</p>
@@ -3899,7 +3839,7 @@ export default function App() {
         </div>
         <aside className="slip-col">
       <section className="card" id="slip">
-        <h2>Bet slip <button className="info-btn" type="button" aria-label="How the bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
+        <h2>Bet slip</h2>
         {confirmedMulti && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
@@ -3938,22 +3878,6 @@ export default function App() {
           </div>
         )}
         <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, no more than {AGGREGATE_MAX_LIABILITY_USDC} USDC on one asset on one side.</p>
-        {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
-          <div className="info-panel">
-            {displaySlipLegs.length === 0 && (
-              <p>No picks yet. Tap Yes or No on any market to start your slip.</p>
-            )}
-            {displaySlipLegs.length === 1 && (
-              <p>One pick. This places as a single bet.</p>
-            )}
-            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && (
-              <p>Max stake for these picks: {slipMaxStakeForCount.toFixed(2)} USDC.</p>
-            )}
-            {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && !slipStakeOk && (
-              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC for these picks.</p>
-            )}
-          </div>
-        )}
         {prunedSlipCount > 0 && (
           <p>A pick closed while you were building this slip, so it was removed.</p>
         )}
@@ -3990,7 +3914,6 @@ export default function App() {
             }}>
               {slipImageBusy === 'live-slip' ? 'Making image...' : 'Share slip image'}
             </button>
-            <p>The image is made in your browser, with your picks, odds, stake and potential payout. It is never uploaded or saved.</p>
             {slipReprice?.stale && (
               <p>Price is updating, try again in a moment.</p>
             )}
@@ -4010,12 +3933,7 @@ export default function App() {
               </button>
             ) : (
               <div>
-                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win. <button className="info-btn" type="button" aria-label="How a multi bet slip wins" aria-expanded={infoOpen('slipConfirm')} onClick={() => toggleInfo('slipConfirm')}>i</button></p>
-                {infoOpen('slipConfirm') && (
-                  <div className="info-panel">
-                    <p>All picks must win, one loss ends the slip.</p>
-                  </div>
-                )}
+                <p>Place this slip? {displaySlipLegs.length} picks · Total odds {formatOdds(slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined)} · Stake {multiStakeNum.toFixed(2)} USDC · You could win {Math.min(multiStakeNum * (slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined), MULTI_MAX_PAYOUT_USDC).toFixed(2)} USDC if all picks win.</p>
                 <button
                   className="btn green"
                   disabled={!canPlaceMulti || slipReprice?.tooBig || slipReprice?.aggBlocked || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
@@ -4134,14 +4052,6 @@ export default function App() {
       {market !== null && canClaim && (
         <section className="card">
           <h2>Claim winnings</h2>
-          <p>Settlement uses the CoinGecko price at close. <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('settleClaim')} onClick={() => toggleInfo('settleClaim')}>i</button></p>
-          {infoOpen('settleClaim') && (
-            <div className="info-panel">
-              <p>When the market closes, Agora settles it, then winners can claim their winnings.</p>
-              <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
-              <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
-            </div>
-          )}
           {canClaim && (
             <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!canClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, market.address)); }, market); }}>Claim winnings</button>
           )}
