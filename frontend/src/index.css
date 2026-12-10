@@ -160,3 +160,36 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
   .coming-soon { grid-area: soon; grid-column: 1 / -1; text-align: left; }
 }
 .logo { background: #050505; color: #ffd400; padding: 10px 14px; font-size: 18px; font-weight: 800; letter-spacing: 0.02em; }
+
+/* Floating slip button, bottom right, shows the pick count and total odds. */
+.slip-fab {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #22c55e;
+  color: #000;
+  border: 1px solid #050505;
+  border-radius: 999px;
+  padding: 12px 18px;
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.slip-fab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #050505;
+  color: #ffd400;
+  font-size: 13px;
+  font-weight: 800;
+}

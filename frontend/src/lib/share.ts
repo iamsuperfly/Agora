@@ -118,6 +118,44 @@ export async function createMultiShare(
   return data.share as ShareRow;
 }
 
+// Book Bet, 10 Dec 2026: a code for the current unplaced slip,
+// so a friend can load the same picks onto their slip and place
+// it themselves. Unlike a multi share, nothing is on chain yet,
+// so there is no multi address and no transaction, only the
+// picks, the stake and the preview odds. The server saves it as
+// a booking, multi_address null, and the friend loads it through
+// the same shared bet view and the same Copy this slip.
+export interface BookingBetInput {
+  stake_usdc: number;
+  combined_odds_milli: number | null;
+  legs: {
+    market_address: string;
+    market_id: number;
+    asset?: string;
+    series: string;
+    side: number;
+    locked_odds_milli: number | null;
+    threshold_usd: number;
+    close_ts: number;
+  }[];
+}
+
+export async function createBookingShareDetailed(
+  auth: ServerAuth,
+  bet: BookingBetInput,
+): Promise<{ share: ShareRow | null; error: string | null }> {
+  const { data, error } = await callShareDetailed({
+    action: 'create',
+    ...auth,
+    bet_kind: 'booking',
+    bet,
+    tx_signature: null,
+    position_address: null,
+  });
+  if (!data || !data.share) return { share: null, error: error ?? 'Share failed.' };
+  return { share: data.share as ShareRow, error: null };
+}
+
 // Multi share with the server reason kept, so the page can say
 // why it failed instead of only "Could not make a share link".
 export async function createMultiShareDetailed(

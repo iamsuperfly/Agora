@@ -365,6 +365,86 @@ async function findByCode(code: string): Promise<any | null> {
 }
 
 async function createShare(wallet: string, bet: any, txSignature: unknown, positionAddress: unknown, betKind?: unknown): Promise<any> {
+  // Book Bet, 10 Dec 2026: a code for the current unplaced slip,
+  // so a friend can load the same picks onto their slip and place
+  // it themselves. Nothing is on chain yet, so there is no chain
+  // check and no multi address. The slip can hold 1 to 7 picks,
+  // one side per market, one stake. The code expires when the
+  // last leg closes. A fresh code every time, no dedupe. The
+  // single bet columns hold the first leg as a summary, the full
+  // slip is in legs, multi_address stays null until the slip is
+  // placed, which is how a booking is told apart from a placed
+  // slip. The friend loads it through the same shared bet view
+  // and the same Copy this slip, which needs no change.
+  if (betKind === 'booking') {
+    if (!bet || typeof bet !== 'object') throw new Error('Missing bet');
+    const stake = Number(bet.stake_usdc);
+    const legs = Array.isArray(bet.legs) ? bet.legs : [];
+    if (!Number.isFinite(stake) || stake <= 0) throw new Error('Bad bet');
+    if (legs.length < 1 || legs.length > 7) throw new Error('Bad bet');
+    for (const leg of legs) {
+      if (typeof leg.market_address !== 'string' || !leg.market_address) throw new Error('Bad bet');
+      if (Number(leg.side) !== 1 && Number(leg.side) !== 2) throw new Error('Bad bet');
+      if (!Number.isFinite(Number(leg.threshold_usd)) || !Number.isFinite(Number(leg.close_ts))) {
+        throw new Error('Bad bet');
+      }
+    }
+    const seen = new Set(legs.map((l: any) => l.market_address));
+    if (seen.size !== legs.length) throw new Error('Bad bet');
+    const legsWithOdds = legs.map((leg: any) => ({
+      market_address: leg.market_address,
+      market_id: Number(leg.market_id),
+      asset: typeof leg.asset === 'string' && leg.asset ? leg.asset : 'SOL',
+      series: typeof leg.series === 'string' ? leg.series : '',
+      side: Number(leg.side),
+      locked_odds_milli: Number.isFinite(Number(leg.locked_odds_milli)) ? Math.round(Number(leg.locked_odds_milli)) : null,
+      threshold_usd: Number(leg.threshold_usd),
+      close_ts: Number(leg.close_ts),
+    }));
+    // Users row first, the share_codes table references it.
+    await sb('users?on_conflict=wallet_address', 'POST', { wallet_address: wallet }, 'resolution=merge-duplicates');
+    const first = legsWithOdds[0];
+    const lastClose = Math.max(...legsWithOdds.map((l: any) => l.close_ts));
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const code = makeCode();
+      if (await findByCode(code)) continue;
+      const row = {
+        code,
+        wallet_address: wallet,
+        market_address: first.market_address,
+        market_id: first.market_id,
+        asset: first.asset ?? 'SOL',
+        side: first.side,
+        stake_usdc: stake,
+        locked_odds_milli: first.locked_odds_milli,
+        threshold_usd: first.threshold_usd,
+        close_ts: first.close_ts,
+        expires_at: new Date(lastClose * 1000).toISOString(),
+        copied_count: 0,
+        is_multi: true,
+        multi_address: null,
+        combined_odds_milli: Number.isFinite(Number(bet.combined_odds_milli)) ? Math.round(Number(bet.combined_odds_milli)) : null,
+        capped_payout_usdc: null,
+        legs: legsWithOdds,
+      };
+      // The asset column needs the migration. Before it runs,
+      // retry without it, so booking never breaks between the
+      // push and the migration run. The legs JSONB already
+      // carries each leg asset either way.
+      let saved;
+      try {
+        saved = await sb('share_codes', 'POST', row);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '';
+        if (!msg.includes('asset')) throw e;
+        const { asset: _asset, ...withoutAsset } = row;
+        saved = await sb('share_codes', 'POST', withoutAsset);
+      }
+      const savedRow = Array.isArray(saved) ? saved[0] ?? row : row;
+      return publicShare(savedRow);
+    }
+    throw new Error('Could not make a share code, try again');
+  }
   // Multi bet share: one code for a whole slip. The slip must
   // have landed on chain, checked through Helius, same as a
   // single bet. One code per wallet and slip, making one twice

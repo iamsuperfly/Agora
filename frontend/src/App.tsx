@@ -55,7 +55,6 @@ import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities,
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
-  MULTI_MAX_STAKE_USDC,
   MULTI_MIN_LEGS,
   MULTI_MIN_STAKE_USDC,
   cappedPayoutUsdc,
@@ -97,9 +96,11 @@ import {
 } from './lib/mybets';
 import {
   copyShare,
+  createBookingShareDetailed,
   createMultiShareDetailed,
   extractShareCode,
   resolveShare,
+  type BookingBetInput,
   type ShareRow,
 } from './lib/share';
 import {
@@ -322,9 +323,12 @@ export default function App() {
   const [asset, setAsset] = useState<string>('SOL');
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
-  // bet slip on the right with Bet Slip, Cash Out and My Bets tabs.
+  // bet slip on the right, with Cash Out and My Bets tabs below it.
   const [assetClass, setAssetClass] = useState<'crypto' | 'stocks'>('crypto');
-  const [slipTab, setSlipTab] = useState<'slip' | 'cashout' | 'mybets'>('slip');
+  // The slip is one panel now, always visible, so the tabs below
+  // it only switch Cash Out and My Bets. One pick on the slip
+  // places as a single bet, two or more place as one slip.
+  const [slipTab, setSlipTab] = useState<'cashout' | 'mybets'>('cashout');
   const [tierCrypto, setTierCrypto] = useState<TierRow[]>([]);
   const [tierStocks, setTierStocks] = useState<TierRow[]>([]);
   const [tierLoading, setTierLoading] = useState(false);
@@ -498,7 +502,7 @@ export default function App() {
   const [copiedShared, setCopiedShared] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   // Multi bet slip. One slip, several picks, one stake, combined
-  // odds multiply, max payout 1000 USDC. Tapping Add to slip on a
+  // odds multiply, max payout 1000 USDC. Tapping Yes or No on a
   // market adds that pick at the live house odds shown at the
   // time. Tapping the same pick again removes it, tapping the
   // opposite side swaps it. The slip stays while the page switches
@@ -507,6 +511,8 @@ export default function App() {
   // is added, and the saved slip reads the locked odds back from
   // the chain. A pick whose market closed while the slip was
   // being built is dropped from the slip, with a plain note.
+  // One pick on the slip places as a single bet, two or more
+  // place as one slip.
   const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
   const [multiStake, setMultiStake] = useState('5');
   const [multiConfirm, setMultiConfirm] = useState(false);
@@ -516,7 +522,7 @@ export default function App() {
   // holds the slip section open, so the page does not jump to
   // the bottom when the slip clears.
   const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
-  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number } | null>(null);
+  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number; question: string } | null>(null);
   // The legs of the multi slip just placed, kept so the shareable
   // slip image can show the placed bets, not only the totals.
   const [confirmedMultiLegs, setConfirmedMultiLegs] = useState<SlipLeg[] | null>(null);
@@ -551,6 +557,16 @@ export default function App() {
   // The slip id of the multi bet just placed, so the save after
   // the transaction lands reads back the same slip account.
   const placedMultiId = useRef<bigint | null>(null);
+  // The single bet just placed from the slip, so the save after
+  // the transaction lands records the slip pick, not the market
+  // shown now, which can be a different market. Set before the
+  // transaction runs, cleared by the save.
+  const placedSingle = useRef<{ leg: SlipLeg; stake: number } | null>(null);
+  // Book Bet: the code made for the current slip, cleared the
+  // moment the slip changes, so a shown code is always for the
+  // picks on screen now.
+  const [bookedShare, setBookedShare] = useState<{ code: string; link: string } | null>(null);
+  const [bookBusy, setBookBusy] = useState(false);
   // My multi bets, from Supabase through /api/multi, each with
   // its legs and the live leg markets from the chain, so the
   // slip shows each leg Won or Lost and Claim only when every
@@ -583,16 +599,13 @@ export default function App() {
   const [referralInput, setReferralInput] = useState('');
   const [accountBusy, setAccountBusy] = useState(false);
   const [cashOutConfirm, setCashOutConfirm] = useState(false);
-  const [betSide, setBetSide] = useState<number>(SIDE_YES);
-  const [betAmount, setBetAmount] = useState('5');
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [slipFull, setSlipFull] = useState(false);
-  // The market row open in place, by symbol, showing Add Yes
-  // and Add No to slip under it. Tapping the row opens it,
-  // tapping it again closes it. The pick goes on the slip for
-  // the duration selected at the top, and the row never scrolls
-  // the page.
+  // The market row open in place, by symbol, showing Yes and
+  // No under it. Tapping the row opens it, tapping it again
+  // closes it. The pick goes on the slip for the duration
+  // selected at the top, and the row never scrolls the page.
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlightAddr = useRef<string | null>(null);
@@ -1709,29 +1722,35 @@ export default function App() {
     // shared bet or My multi bets change.
   }, [myMultis, sharedBet]);
 
-  // Save a bet that just landed, so My bets can show it from
-  // Supabase next time, with no chain scan. The odds are read
-  // back from the position the program wrote, not from the
-  // preview, so the saved odds are the locked odds.
+  // Save a single bet that just landed from the slip, so My bets
+  // can show it from Supabase next time, with no chain scan. The
+  // pick is the slip leg, not the market shown now, which can be
+  // a different market. The odds are read back from the position
+  // the program wrote, not from the preview, so the saved odds
+  // are the locked odds.
   async function recordJustPlacedBet(sig: string): Promise<void> {
-    if (!publicKey || !market) return;
+    if (!publicKey) return;
+    const placed = placedSingle.current;
+    placedSingle.current = null;
+    if (!placed) return;
     const auth = await getAuth();
     if (!auth) return;
     try {
       const conn = makeConnection();
-      const [posAddr] = positionPda(market.address, publicKey);
+      const marketAddr = new PublicKey(placed.leg.marketAddress);
+      const [posAddr] = positionPda(marketAddr, publicKey);
       const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
       const pos = posInfo ? decodePosition(posInfo.data) : null;
       const bet: BetInput = {
-        market_address: market.address.toBase58(),
-        market_id: Number(marketId),
-        asset: market ? assetForSourceId(market.sourceId) : asset,
-        series: series.label,
-        side: betSide,
-        stake_usdc: betAmountNum,
+        market_address: placed.leg.marketAddress,
+        market_id: placed.leg.marketId,
+        asset: placed.leg.asset ?? 'SOL',
+        series: placed.leg.series,
+        side: placed.leg.side,
+        stake_usdc: placed.stake,
         locked_odds_milli: pos && pos.lockedOddsMilli > 0 ? pos.lockedOddsMilli : null,
-        threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
-        close_ts: Number(market.closeTs),
+        threshold_usd: placed.leg.thresholdUsd,
+        close_ts: placed.leg.closeTs,
       };
       await recordBet(auth, bet, sig, posAddr.toBase58());
     } catch (e) {
@@ -1743,7 +1762,7 @@ export default function App() {
     }
   }
 
-  // Copy a shared multi bet slip into the slip: every leg whose
+  // Copy a shared slip into the slip: every leg whose
   // market is still open, at the odds the slip was shared at.
   // The odds lock again when the slip is placed, at the current
   // odds, and the slip says so. Legs whose markets already
@@ -1769,6 +1788,7 @@ export default function App() {
     }));
     setSlipLegs(legs);
     setSlipFull(false);
+    setBookedShare(null);
     setMultiStake(String(sharedBet.stake_usdc));
     setStakeAdjustedNote(null);
     setMultiConfirm(false);
@@ -1825,6 +1845,8 @@ export default function App() {
   // slip already holds 7 picks shows the warning and adds nothing.
   function toggleSlipLeg(leg: SlipLeg): void {
     setConfirmedMulti(null);
+    setConfirmedSingle(null);
+    setBookedShare(null);
     const existingLeg = slipLegs.find((l) => l.marketAddress === leg.marketAddress);
     if (!existingLeg && slipLegs.length >= MULTI_MAX_LEGS) {
       setSlipFull(true);
@@ -1898,11 +1920,12 @@ export default function App() {
     };
     toggleSlipLeg(leg);
     setAsset(symbol);
-    setBetSide(side);
   }
 
   function removeSlipLeg(marketAddress: string): void {
     setConfirmedMulti(null);
+    setConfirmedSingle(null);
+    setBookedShare(null);
     setSlipLegs((prev) => prev.filter((l) => l.marketAddress !== marketAddress));
     setSlipFull(false);
     setMultiConfirm(false);
@@ -2065,6 +2088,94 @@ export default function App() {
       if (maxStake >= MULTI_MIN_STAKE_USDC && aggBlockedText === '') setMultiConfirm(true);
     } finally {
       setSlipRepriceBusy(false);
+    }
+  }
+
+  // Place the one pick on the slip as a single bet, 10 Dec 2026.
+  // The slip is one place to place a bet now: one pick places as
+  // a single, two or more place as one slip. The single bet reads
+  // the leg, not the market shown now, which can be a different
+  // market. The price is refreshed right before the bet, same as
+  // the old single bet flow, and the program locks the odds at
+  // placement. The slip clears once the bet lands, same as a
+  // multi slip, and the save records the slip pick.
+  async function placeSingleFromSlip(): Promise<void> {
+    if (!publicKey || liveSlipLegs.length !== 1) return;
+    const leg = displaySlipLegs[0];
+    if (!leg) return;
+    const stake = multiStakeNum;
+    if (stake < MULTI_MIN_STAKE_USDC || Math.round(stake * 100) > Math.round(slipSingleMaxStake * 100)) return;
+    placedSingle.current = { leg, stake };
+    const payout = cappedPayoutFor(stake, leg.odds);
+    run('Place bet', async () => {
+      // Bet path fix, settlement item 2: refresh the keeper
+      // posted price in the transaction right before this bet,
+      // or the bet fails with PostedPriceTooOld when the account
+      // still holds a close price. Throws on failure, so run()
+      // shows the plain error and no bet is placed.
+      await refreshLivePrice(leg.asset ?? 'SOL');
+      const tx = new Transaction().add(
+        await placeBetIx(
+          publicKey!,
+          new PublicKey(leg.marketAddress),
+          leg.side,
+          usdcToBaseUnits(multiStake),
+          leg.asset ?? 'SOL',
+          siblingMarketPdas(KEEPER_CREATOR, leg.marketId, nowSecs),
+        ),
+      );
+      return tx;
+    }, undefined, undefined, undefined, (sig) => {
+      setConfirmedSingle({
+        sig,
+        side: leg.side,
+        amount: stake,
+        odds: leg.odds,
+        payout,
+        question: leg.question,
+      });
+      setConfirmedMulti(null);
+    });
+  }
+
+  // Book Bet, 10 Dec 2026: make a code for the current slip, so
+  // a friend can load the same picks onto their slip and place
+  // it themselves. The code is saved server side, the picks and
+  // the stake travel with it, nothing is placed here. The shown
+  // code is cleared the moment the slip changes.
+  async function bookSlip(): Promise<void> {
+    if (!publicKey || displaySlipLegs.length === 0) return;
+    if (multiStakeNum <= 0) {
+      setNotice('Enter a stake first, then book this slip.');
+      return;
+    }
+    const auth = await getAuth();
+    if (!auth) return;
+    setBookBusy(true);
+    try {
+      const bet: BookingBetInput = {
+        stake_usdc: multiStakeNum,
+        combined_odds_milli: Math.round(slipCombined * 1000),
+        legs: displaySlipLegs.map((l) => ({
+          market_address: l.marketAddress,
+          market_id: l.marketId,
+          asset: l.asset ?? 'SOL',
+          series: l.series,
+          side: l.side,
+          locked_odds_milli: Math.round(l.odds * 1000),
+          threshold_usd: l.thresholdUsd,
+          close_ts: l.closeTs,
+        })),
+      };
+      const { share: shared, error } = await createBookingShareDetailed(auth, bet);
+      if (shared) {
+        setBookedShare({ code: shared.code, link: shared.link });
+        setNotice(`Booked. Share this code: ${shared.code}`);
+      } else {
+        setNotice(`Could not book this slip: ${error ?? 'try again.'}`);
+      }
+    } finally {
+      setBookBusy(false);
     }
   }
 
@@ -2473,11 +2584,23 @@ export default function App() {
     setBusy('');
     if (onConfirmed) onConfirmed(sig);
     try {
-      if (label === 'Place bet') await recordJustPlacedBet(sig);
+      if (label === 'Place bet') {
+        await recordJustPlacedBet(sig);
+        // A single bet placed from the slip clears the slip,
+        // same as a multi slip, so the same pick cannot be
+        // placed twice by tapping Place bet again.
+        setSlipLegs([]);
+        setSlipFull(false);
+        setBookedShare(null);
+        setMultiConfirm(false);
+        setStakeAdjustedNote(null);
+        if (copiedShared) clearSharedBet();
+      }
       if (label === 'Place multi bet') {
         await recordJustPlacedMulti(sig);
         setSlipLegs([]);
         setSlipFull(false);
+        setBookedShare(null);
         setMultiConfirm(false);
         setStakeAdjustedNote(null);
         // The slip came from a shared code, so the shared card
@@ -2592,7 +2715,6 @@ export default function App() {
         sigmaUsd: sigmaUsdForMarket(liveMarket?.sigmaBps, marketAsset, marketIsStock),
       })
     : null;
-  const betAmountNum = Number.parseFloat(betAmount) || 0;
   // Odds on the ticket, from the position the program wrote
   // at bet time. Null on old positions with no locked odds.
   const lockedOdds =
@@ -2667,54 +2789,15 @@ export default function App() {
     !position.claimed &&
     lockedOdds !== null &&
     cashOutPriceStale;
-  const houseMaxBet =
-    timeLeft < HOUSE_LAST_MIN_SECS
-      ? HOUSE_MAX_BET_LAST_MIN_USDC
-      : HOUSE_MAX_BET_USDC;
-  // Single bet payout cap, 5 Dec 2026, same treatment as the
-  // multi slip: a win pays at most 1000 USDC, so the useful
-  // max stake at these odds is 1000 divided by the odds, never
-  // above the house max bet of 20 USDC. At 36.96x that is 20
-  // USDC, the house max binds. Small stakes keep the 50x clamp:
-  // 1 USDC at 36.96x pays 36.96 in full.
-  // The program already caps the payout on chain, this only
-  // stops the app offering a stake whose extra USDC can never
-  // pay. maxStakeForCap lives in lib/multi.ts and is already
-  // imported for the slip, it takes leg odds as a list.
-  const selectedOdds = house !== null
-    ? betSide === SIDE_YES ? house.yesOdds : house.noOdds
-    : null;
-  const singleMaxStake = selectedOdds !== null
-    ? Math.min(houseMaxBet, maxStakeForCap([selectedOdds]))
-    : houseMaxBet;
-  // Compare in whole cents, like the slip: the Max button
-  // sets the max rounded to 2 decimals, so 2.71 must pass
-  // when the true max is 2.7056.
-  const overSingleMaxStake = Math.round(betAmountNum * 100) > Math.round(singleMaxStake * 100);
-  const singlePayout = selectedOdds !== null && betAmountNum > 0
-    ? cappedPayoutFor(betAmountNum, selectedOdds)
-    : null;
   // Aggregate exposure cap, fix 3, 5 Dec 2026, raised to
-  // 1500 USDC on 8 Dec 2026: this bet is refused when the
-  // aggregate liability already owed on its side of this
-  // asset plus this bet's capped payout goes past the cap in
-  // the config account. The program enforces it on chain,
-  // this only shows it before the bettor sends anything. The
-  // other side stays open. The cap here is the live config
+  // 1500 USDC on 8 Dec 2026: the cap here is the live config
   // value when it has been read, otherwise the 1500 USDC
-  // default, never a hardcoded number in this file.
+  // default, never a hardcoded number in this file. The program
+  // enforces it on chain for every bet, this only feeds the
+  // stale side check below and the multi reprice gate.
   const aggCapUsdc = configLimits
     ? Number(configLimits.aggregateMaxLiabilityBase) / 1000000
     : AGGREGATE_MAX_LIABILITY_USDC;
-  const aggCapSideUsdc = betSide === SIDE_YES ? aggBook.yes : aggBook.no;
-  const aggCapBlocked =
-    house !== null &&
-    singlePayout !== null &&
-    betAmountNum > 0 &&
-    aggregateCapBlocks(aggCapSideUsdc, singlePayout, aggCapUsdc);
-  const aggCapText = aggCapBlocked
-    ? `Too many bets already on ${betSide === SIDE_YES ? 'Yes' : 'No'} for ${marketAsset}. Try the other side, or a smaller stake.`
-    : null;
   // Stale sides, 8 Dec 2026: a side is 95 percent full or more
   // of the aggregate cap, so its Yes or No button goes grey
   // and unpickable, with the plain text above. The program hard
@@ -2744,7 +2827,7 @@ export default function App() {
   const canClaim =
     liveMarket !== null && liveMarket.status === 1 && position !== null &&
     !position.claimed && wonCurrent;
-  // Bet slip, multi bet. Picks whose markets closed while the
+  // Bet slip. Picks whose markets closed while the
   // slip was being built are dropped, with a plain note. A leg on
   // the market shown now uses the live house odds, other legs
   // keep the odds they were added at, and all odds lock again
@@ -2762,6 +2845,23 @@ export default function App() {
   const multiStakeNum = Number.parseFloat(multiStake) || 0;
   const slipPayout = cappedPayoutUsdc(multiStakeNum, slipOdds);
   const slipMaxStake = maxStakeForCap(slipOdds);
+  // The max stake follows the pick count, 10 Dec 2026. One pick
+  // places as a single bet: the max stake is the house max bet
+  // of 20 USDC, 1 USDC in the last minute before that pick
+  // closes, capped by the 1000 USDC payout cap at the pick odds.
+  // Two or more picks place as one slip, max 50 USDC, capped the
+  // same way by the combined odds. The program already caps the
+  // payout on chain, this only stops the app offering a stake
+  // whose extra USDC can never pay.
+  const slipIsSingle = displaySlipLegs.length === 1;
+  const slipSingleLeg = slipIsSingle ? displaySlipLegs[0] : null;
+  const slipSingleHouseMax = slipSingleLeg
+    ? (slipSingleLeg.closeTs - nowSecs < HOUSE_LAST_MIN_SECS ? HOUSE_MAX_BET_LAST_MIN_USDC : HOUSE_MAX_BET_USDC)
+    : HOUSE_MAX_BET_USDC;
+  const slipSingleMaxStake = slipSingleLeg
+    ? Math.min(slipSingleHouseMax, maxStakeForCap([slipSingleLeg.odds]))
+    : HOUSE_MAX_BET_USDC;
+  const slipMaxStakeForCount = slipIsSingle ? slipSingleMaxStake : slipMaxStake;
   // When the combined odds are over 1000x, the useful max stake
   // falls below the 1 USDC minimum stake, so no legal stake
   // exists. The program would take 1 USDC and pay 1000, but the
@@ -2772,20 +2872,29 @@ export default function App() {
   // locked combined is over 1000x, because the preview odds
   // from when legs were added go stale and a 2961x slip placed
   // after the cap fix was live.
-  const slipTooBig = slipMaxStake < MULTI_MIN_STAKE_USDC;
+  const slipTooBig = slipMaxStakeForCount < MULTI_MIN_STAKE_USDC;
   // Cap the stake in the app at the useful max: 1000 divided by
-  // the combined odds, never above the 50 USDC slip limit.
-  // Above this stake a win still only pays 1000 USDC, so the
-  // extra stake is wasted. No program change, app only.
+  // the combined odds, never above the slip limit for the pick
+  // count. Above this stake a win still only pays 1000 USDC, so
+  // the extra stake is wasted. No program change, app only.
   // The Max button sets the max rounded to 2 decimals, for
   // example 3.90 when the true max is 3.8986, so the gate
   // compares in whole cents, otherwise 3.90 would fail it.
   const slipStakeOk =
     multiStakeNum >= MULTI_MIN_STAKE_USDC &&
-    Math.round(multiStakeNum * 100) <= Math.round(slipMaxStake * 100);
+    Math.round(multiStakeNum * 100) <= Math.round(slipMaxStakeForCount * 100);
   const canPlaceMulti =
     publicKey !== null &&
     liveSlipLegs.length >= MULTI_MIN_LEGS &&
+    liveSlipLegs.length <= MULTI_MAX_LEGS &&
+    slipStakeOk &&
+    !busy;
+  // One pick places as a single bet, so the place gate starts
+  // at 1 pick, not 2. The reprice and confirm step still only
+  // runs for two or more picks, a single bet places straight.
+  const canPlaceSlip =
+    publicKey !== null &&
+    liveSlipLegs.length >= 1 &&
     liveSlipLegs.length <= MULTI_MAX_LEGS &&
     slipStakeOk &&
     !busy;
@@ -3360,16 +3469,23 @@ export default function App() {
       )}
 
       {sharedBet && (() => {
-        // Single bet sharing is removed, so the only shared bet
-        // shown here is a multi slip. Its legs carry everything
-        // the copy needs, no market or odds read is needed here.
+        // A shared bet is a slip, one or more picks. Its legs
+        // carry everything the copy needs, no market or odds
+        // read is needed here.
         if (sharedBet.is_multi && sharedBet.legs) {
           const lastClose = Math.max(...sharedBet.legs.map((l) => l.close_ts));
           const sharedMultiExpired = sharedBet.expired ?? nowSecs >= lastClose;
+          const sharedCombined = sharedBet.combined_odds_milli ? sharedBet.combined_odds_milli / 1000 : 0;
+          const sharedPayout = sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined
+            ? sharedBet.capped_payout_usdc
+            : Math.min(sharedBet.stake_usdc * sharedCombined, MULTI_MAX_PAYOUT_USDC);
+          const sharedWinText = sharedBet.legs.length === 1
+            ? `if ${sharedBet.legs[0].side === SIDE_YES ? 'Yes' : 'No'} wins`
+            : 'if all picks win';
           return (
             <section className="card" id="shared">
-              <h2>Shared multi bet</h2>
-              <p>{sharedBet.legs.length} picks · Total odds {sharedBet.combined_odds_milli ? formatOdds(sharedBet.combined_odds_milli / 1000) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC{sharedBet.capped_payout_usdc !== null && sharedBet.capped_payout_usdc !== undefined ? ` · You could win ${sharedBet.capped_payout_usdc.toFixed(2)} USDC` : ''} if all picks win.</p>
+              <h2>Shared slip</h2>
+              <p>{sharedBet.legs.length} {sharedBet.legs.length === 1 ? 'pick' : 'picks'} · Total odds {sharedCombined ? formatOdds(sharedCombined) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC · You could win {sharedPayout.toFixed(2)} USDC {sharedWinText}.</p>
               {sharedBet.legs.map((l) => (
                 <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above {formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
               ))}
@@ -3381,7 +3497,7 @@ export default function App() {
                   </button>{' '}<button className="info-btn" type="button" aria-label="How copying a slip works" aria-expanded={infoOpen('copySlip')} onClick={() => toggleInfo('copySlip')}>i</button>
                   {infoOpen('copySlip') && (
                     <div className="info-panel">
-                      <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds. All picks must win.</p>
+                      <p>Copy this slip fills in the same picks and stake, {sharedBet.stake_usdc.toFixed(2)} USDC, at the current odds.{sharedBet.legs.length === 1 ? '' : ' All picks must win.'}</p>
                     </div>
                   )}
                   {copiedShared && (
@@ -3403,7 +3519,7 @@ export default function App() {
             <h2>Shared bet <button className="info-btn" type="button" aria-label="How sharing works" aria-expanded={infoOpen('sharedBet')} onClick={() => toggleInfo('sharedBet')}>i</button></h2>
             {infoOpen('sharedBet') && (
               <div className="info-panel">
-                <p>Single bet sharing is removed. Share codes now only work for multi bet slips.</p>
+                <p>Share codes only work for slips.</p>
               </div>
             )}
             <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
@@ -3415,7 +3531,7 @@ export default function App() {
         <h2>Paste a code <button className="info-btn" type="button" aria-label="How pasting a code works" aria-expanded={infoOpen('pasteCode')} onClick={() => toggleInfo('pasteCode')}>i</button></h2>
         {infoOpen('pasteCode') && (
           <div className="info-panel">
-            <p>Got a shared multi bet slip? Paste the code, or the whole link, and the slip loads here.</p>
+            <p>Got a shared slip? Paste the code, or the whole link, and the slip loads here.</p>
           </div>
         )}
         <input
@@ -3456,10 +3572,11 @@ export default function App() {
           // and unpickable, with plain text, no numbers.
           const rowStaleYes = row.symbol === marketAsset && sideStale.yes;
           const rowStaleNo = row.symbol === marketAsset && sideStale.no;
-          // The market address for this row, only when it is
-          // open, so the dropdown can say Remove when the pick
-          // is already on the slip. Derived, not loaded.
-          const rowRm = expandedRow === row.symbol ? rowMarket(row.symbol) : null;
+          // The market address for this row, so the Yes and No
+          // buttons can show when the pick is already on the
+          // slip. Derived, not loaded. Null when the asset has
+          // no series yet.
+          const rowRm = rowMarket(row.symbol);
           const rowInSlipYes = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_YES) : false;
           const rowInSlipNo = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_NO) : false;
           return (
@@ -3472,16 +3589,16 @@ export default function App() {
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
               {odds ? (
                 <>
-                  <button type="button" disabled={!publicKey || !!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${asset === row.symbol && betSide === SIDE_YES ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" disabled={!publicKey || !!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${asset === row.symbol && betSide === SIDE_NO ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
+                  <button type="button" disabled={!publicKey || !!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" disabled={!publicKey || !!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
               )}
               {expandedRow === row.symbol && odds && (
                 <div className="market-row-dropdown" onClick={(e) => e.stopPropagation()}>
-                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes from slip' : `Add Yes to slip · ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No from slip' : `Add No to slip · ${formatOdds(odds.no)}`}</button>
+                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No' : `No ${formatOdds(odds.no)}`}</button>
                 </div>
               )}
             </div>
@@ -3542,108 +3659,28 @@ export default function App() {
 
       {market !== null && market.status === 0 && (
         <section className="card" id="bet">
-          <h2>Place a bet <button className="info-btn" type="button" aria-label="Bet limits and multi bet slip" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
+          <h2>Add to slip <button className="info-btn" type="button" aria-label="How the slip works" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
           {infoOpen('placeBet') && (
             <div className="info-panel">
-              {house && (
-                <p>Add a pick to your multi bet slip. One slip, several picks, one stake, all picks must win.</p>
-              )}
-              <p>Max bet {HOUSE_MAX_BET_USDC} USDC, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close.</p>
-              {house && selectedOdds !== null && (
-                <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 1000 USDC.</p>
-              )}
+              <p>Tap Yes or No to put a pick on your slip. One pick places as a single bet, two or more place as one slip, all picks must win.</p>
+              <p>Max bet {HOUSE_MAX_BET_USDC} USDC for one pick, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close. A win pays at most 1000 USDC.</p>
             </div>
           )}
-          <div className="sidegrid">
-            <div className="side-wrap">
-              <button type="button" disabled={sideStale.yes} title={sideStale.yes ? `Too many bets already on Yes for ${marketAsset}` : undefined} className={`side yes ${betSide === SIDE_YES ? '' : 'off'}${sideStale.yes ? ' stale' : ''}`} onClick={() => setBetSide(SIDE_YES)}>{sideStale.yes ? 'YES full' : `YES · ${house ? formatOdds(house.yesOdds) : '...'}`}</button>
-              <div className="side-pct">{house ? formatImpliedPct(house.yesProb) : '...'}</div>
-            </div>
-            <div className="side-wrap">
-              <button type="button" disabled={sideStale.no} title={sideStale.no ? `Too many bets already on No for ${marketAsset}` : undefined} className={`side no ${betSide === SIDE_NO ? '' : 'off'}${sideStale.no ? ' stale' : ''}`} onClick={() => setBetSide(SIDE_NO)}>{sideStale.no ? 'NO full' : `NO · ${house ? formatOdds(house.noOdds) : '...'}`}</button>
-              <div className="side-pct">{house ? formatImpliedPct(house.noProb) : '...'}</div>
-            </div>
-          </div>
           {staleSideText !== null && (
             <p>{staleSideText}</p>
           )}
           {house && (
             <div>
               <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.yes} onClick={() => addToSlip(SIDE_YES)}>
-                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes from slip' : 'Add Yes to slip'}
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes' : `Yes ${formatOdds(house.yesOdds)}`}
               </button>{' '}
               <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.no} onClick={() => addToSlip(SIDE_NO)}>
-                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No from slip' : 'Add No to slip'}
+                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No' : `No ${formatOdds(house.noOdds)}`}
               </button>
             </div>
           )}
-          <label>Amount (USDC)</label>
-          <div className="stake-row">
-            <input value={betAmount} onChange={(e) => { setBetAmount(e.target.value); setConfirmedSingle(null); }} />
-            {(
-              <button className="btn max" type="button" disabled={!!busy} onClick={() => setBetAmount(singleMaxStake.toFixed(2))}>Max</button>
-            )}
-          </div>
-          {house && selectedOdds !== null && (
-            <p>Max stake at these odds: {singleMaxStake.toFixed(2)} USDC. A win pays at most 1000 USDC.</p>
-          )}
-          {overSingleMaxStake && (
-            <p>Max stake is {singleMaxStake.toFixed(2)} USDC right now{timeLeft < HOUSE_LAST_MIN_SECS ? ', last minute before close' : ''}. A win pays at most 1000 USDC.</p>
-          )}
-          {aggCapText !== null && (
-            <p>{aggCapText}</p>
-          )}
-          <button
-            className={`btn ${betSide === SIDE_YES ? 'green' : 'amber'}`}
-            disabled={!publicKey || !!busy || overSingleMaxStake || aggCapBlocked || (betSide === SIDE_YES ? sideStale.yes : sideStale.no)}
-            onClick={() =>
-              run('Place bet', async () => {
-                // Bet path fix, settlement item 2: refresh the
-                // keeper posted price in the transaction right
-                // before this bet, or the bet fails with
-                // PostedPriceTooOld when the account still holds
-                // a close price. Throws on failure, so run()
-                // shows the plain error and no bet is placed.
-                await refreshLivePrice(marketAsset);
-                const tx = new Transaction().add(
-                  await placeBetIx(
-                    publicKey!,
-                    market.address,
-                    betSide,
-                    usdcToBaseUnits(betAmount),
-                    marketAsset,
-                    siblingMarketPdas(market.creator, Number(marketId), nowSecs),
-                  ),
-                );
-                return tx;
-              }, undefined, undefined, undefined, (sig) => {
-                setConfirmedSingle({
-                  sig,
-                  side: betSide,
-                  amount: betAmountNum,
-                  odds: selectedOdds ?? 0,
-                  payout: singlePayout ?? 0,
-                });
-                setConfirmedMulti(null);
-              })
-            }
-          >
-            {busy === 'Place bet' ? 'Working' : `Bet ${betSide === SIDE_YES ? 'Yes' : 'No'} ${betAmount} USDC${selectedOdds !== null ? ` at ${formatOdds(selectedOdds)}` : ''}${singlePayout !== null ? `, pays ${singlePayout.toFixed(2)} USDC if ${betSide === SIDE_YES ? 'Yes' : 'No'} wins` : ''}`}
-          </button>
-          {confirmedSingle && (
-            <div className="info-panel" role="status" style={{ marginTop: 12 }}>
-              <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
-              <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow({
-                legs: [{ question: previewQuestion, side: confirmedSingle.side === SIDE_YES ? 'Yes' : 'No', odds: confirmedSingle.odds }],
-                stakeUsdc: confirmedSingle.amount,
-                combinedOdds: confirmedSingle.odds,
-                payoutUsdc: confirmedSingle.payout,
-                displayName: slipDisplayName(),
-              }, 'confirmed-single')}>
-                {slipImageBusy === 'confirmed-single' ? 'Making image...' : 'Share slip image'}
-              </button>{' '}
-              <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
-            </div>
+          {!publicKey && (
+            <p>Connect a wallet to add a pick to your slip.</p>
           )}
         </section>
       )}
@@ -3680,16 +3717,8 @@ export default function App() {
 
         </div>
         <aside className="slip-col">
-          <div className="tabs" role="tablist" aria-label="Bet slip tabs">
-            <button type="button" role="tab" aria-selected={slipTab === 'slip'} className={`tab${slipTab === 'slip' ? ' active' : ''}`} onClick={() => setSlipTab('slip')}>Bet Slip</button>
-            <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => setSlipTab('cashout')}>Cash Out</button>
-            <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => setSlipTab('mybets')}>My Bets</button>
-          </div>
-          <div className="slip-panel">
-            {slipTab === 'slip' && (
-              <>
       <section className="card" id="slip">
-        <h2>Bet slip, multi bet <button className="info-btn" type="button" aria-label="How the multi bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
+        <h2>Bet slip <button className="info-btn" type="button" aria-label="How the bet slip works" aria-expanded={infoOpen('betSlip')} onClick={() => toggleInfo('betSlip')}>i</button></h2>
         {confirmedMulti && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
@@ -3712,20 +3741,35 @@ export default function App() {
             <button className="btn" type="button" onClick={() => { setConfirmedMulti(null); setConfirmedMultiLegs(null); }}>Start a new slip</button>
           </div>
         )}
-        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {MULTI_MAX_STAKE_USDC} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, no more than {AGGREGATE_MAX_LIABILITY_USDC} USDC on one asset on one side.</p>
+        {confirmedSingle && (
+          <div className="info-panel" role="status" style={{ marginTop: 12 }}>
+            <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow({
+              legs: [{ question: confirmedSingle.question, side: confirmedSingle.side === SIDE_YES ? 'Yes' : 'No', odds: confirmedSingle.odds }],
+              stakeUsdc: confirmedSingle.amount,
+              combinedOdds: confirmedSingle.odds,
+              payoutUsdc: confirmedSingle.payout,
+              displayName: slipDisplayName(),
+            }, 'confirmed-single')}>
+              {slipImageBusy === 'confirmed-single' ? 'Making image...' : 'Share slip image'}
+            </button>{' '}
+            <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
+          </div>
+        )}
+        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, no more than {AGGREGATE_MAX_LIABILITY_USDC} USDC on one asset on one side.</p>
         {infoOpen('betSlip') && (displaySlipLegs.length === 0 || displaySlipLegs.length === 1 || (displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig)) && (
           <div className="info-panel">
             {displaySlipLegs.length === 0 && (
-              <p>No picks yet. Tap Add to slip on any market to start your slip.</p>
+              <p>No picks yet. Tap Yes or No on any market to start your slip.</p>
             )}
             {displaySlipLegs.length === 1 && (
-              <p>Add at least one more pick to make a multi bet, or place this as a single bet.</p>
+              <p>One pick. This places as a single bet.</p>
             )}
             {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && (
-              <p>Max stake for these picks: {slipMaxStake.toFixed(2)} USDC.</p>
+              <p>Max stake for these picks: {slipMaxStakeForCount.toFixed(2)} USDC.</p>
             )}
             {displaySlipLegs.length >= MULTI_MIN_LEGS && !slipTooBig && !slipStakeOk && (
-              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
+              <p>Stake is {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC for these picks.</p>
             )}
           </div>
         )}
@@ -3742,23 +3786,23 @@ export default function App() {
             <button className="btn" type="button" onClick={() => removeSlipLeg(l.marketAddress)}>Remove</button>
           </div>
         ))}
-        {displaySlipLegs.length >= MULTI_MIN_LEGS && (
+        {displaySlipLegs.length >= 1 && (
           <div>
-            <p>{displaySlipLegs.length} picks · Total odds {formatOdds(slipCombined)}</p>
+            <p>{displaySlipLegs.length} {displaySlipLegs.length === 1 ? 'pick' : 'picks'} · Total odds {formatOdds(slipCombined)}</p>
             {slipTooBig ? (
               <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
             ) : (
               <>
             <label>Stake (USDC)</label>
-            <p>Stake {MULTI_MIN_STAKE_USDC} to {slipMaxStake.toFixed(2)} USDC for these picks.</p>
+            <p>Stake {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC for {displaySlipLegs.length === 1 ? 'this pick' : 'these picks'}.</p>
             <div className="stake-row">
-              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }} />
-              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStake.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); }}>Max</button>
+              <input value={multiStake} onChange={(e) => { setMultiStake(e.target.value); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); setBookedShare(null); }} />
+              <button className="btn max" type="button" disabled={!!busy} onClick={() => { setMultiStake(slipMaxStakeForCount.toFixed(2)); setMultiConfirm(false); setSlipReprice(null); setStakeAdjustedNote(null); setBookedShare(null); }}>Max</button>
             </div>
             {stakeAdjustedNote && (
               <p>{stakeAdjustedNote}</p>
             )}
-            <p>You could win {slipPayout.toFixed(2)} USDC if all picks win (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
+            <p>You could win {slipPayout.toFixed(2)} USDC {slipIsSingle ? `if ${slipSingleLeg && slipSingleLeg.side === SIDE_YES ? 'Yes' : 'No'} wins` : 'if all picks win'} (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
             <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => {
               const data = liveSlipImageData();
               if (data) void shareSlipImageNow(data, 'live-slip');
@@ -3775,9 +3819,13 @@ export default function App() {
             {slipReprice?.aggBlocked && (
               <p>{slipReprice.aggBlockedText}</p>
             )}
-            {!multiConfirm ? (
-              <button className="btn green" disabled={!canPlaceMulti || slipRepriceBusy} onClick={() => void repriceSlipAndConfirm()}>
-                {slipRepriceBusy ? 'Checking live odds...' : 'Place multi bet'}
+            {slipIsSingle ? (
+              <button className="btn green" disabled={!canPlaceSlip} onClick={() => void placeSingleFromSlip()}>
+                {busy === 'Place bet' ? 'Working' : 'Place bet'}
+              </button>
+            ) : !multiConfirm ? (
+              <button className="btn green" disabled={!canPlaceSlip || slipRepriceBusy} onClick={() => void repriceSlipAndConfirm()}>
+                {slipRepriceBusy ? 'Checking live odds...' : 'Place bet'}
               </button>
             ) : (
               <div>
@@ -3830,6 +3878,12 @@ export default function App() {
                 <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiConfirm(false)}>Keep building</button>
               </div>
             )}
+            <button className="btn" type="button" disabled={!canPlaceSlip || bookBusy} onClick={() => void bookSlip()}>
+              {bookBusy ? 'Booking...' : 'Book Bet'}
+            </button>
+            {bookedShare && (
+              <p>Booked. Code: {bookedShare.code} · <button className="btn" type="button" onClick={() => void copyLink(bookedShare.link)}>Copy link</button></p>
+            )}
               </>
             )}
             {!publicKey && !slipTooBig && (
@@ -3838,9 +3892,11 @@ export default function App() {
           </div>
         )}
       </section>
-
-              </>
-            )}
+      <div className="tabs" role="tablist" aria-label="Cash out and my bets">
+        <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => setSlipTab('cashout')}>Cash Out</button>
+        <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => setSlipTab('mybets')}>My Bets</button>
+      </div>
+      <div className="slip-panel">
             {slipTab === 'cashout' && (
               <>
       {cashOutPaused && (
@@ -3934,6 +3990,14 @@ export default function App() {
         </div>
         <p className="footer-powered">Data by CoinGecko API. Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
       </footer>
+      {displaySlipLegs.length > 0 && (
+        <button type="button" className="slip-fab" aria-label="Open your bet slip" onClick={() => {
+          document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }}>
+          <span className="slip-fab-count">{displaySlipLegs.length}</span>
+          {formatOdds(slipCombined)}
+        </button>
+      )}
     </div>
   );
 }
