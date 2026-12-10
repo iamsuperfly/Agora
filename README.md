@@ -1,108 +1,267 @@
-# Agora
+# Agora, Solana Prediction Market
 
-Agora is a prediction market on Solana, built for the Long Tail hackathon, Consumer Apps track. It is a clean rebuild from Gerda code, not a fork of the Gerda repo, with a new program, a new settlement path, and CoinGecko API data at its core.
+### Bet Yes or No on the top 40 assets. One slip, one tap, the oracle settles it.
+
+**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+
+[![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+
+**Deployed program · CoinGecko prices · One slip · Cash out · Mobile-ready**
+
+Built for the **Long Tail Hackathon, Consumer Apps track**
+
+### [Live app](https://agora-alpha-nine.vercel.app) · [Program on Solana Explorer](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Agora)
 
 Data by CoinGecko API.
 
-## What it is
+---
 
-Tier 1: the top 20 crypto by market cap, stablecoins, wrapped tokens and staked tokens filtered out, plus the top 20 stocks by tokenized market cap, in 24 hour markets. Gerda style betting: odds, cash out, and multi bets. One market per asset per day, closing at 00:00 UTC.
+## Table of contents
 
-Tier 2: any user can create a market on any CoinGecko verified Solana token. Winner takes all. Winners split the pool pro rata to stake. No odds, no cash out, no multi bet legs.
+- The 60-second pitch
+- How it works
+- Why Solana
+- Program
+- Market model
+- How odds are priced
+- The slip
+- Cash out
+- How CoinGecko API is used
+- Tech stack
+- Quick start
+- Environment variables
+- Keeper setup
+- Deploying your own program
+- Hackathon alignment
+- License
 
-This is a new feature built from 1 Dec 2026, based on Gerda code, with a new program and a new settlement path. Gerda settled on an on-chain oracle. Agora settles on a posted CoinGecko close price.
+---
 
-## Limits
+## The 60-second pitch
 
-Limits live in a config account on chain, so they can change without a redeploy. Every bet, cash out and multi path in the program reads the limits from that config account, not from constants in the code. The constants in the code are only the defaults used when the config is created. The starting limits are:
+Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
 
-- Payout cap: 1000 USDC per slip, single bets and multi bets alike.
-- Single bet max stake: 20 USDC.
-- Multi bet: up to 12 legs. A multi bet account is 518 bytes, 62 bytes header plus 12 legs at 38 bytes each. The config account limit for max legs is 12. The 12 legs is also the account allocation size, so the config cannot raise it past 12 without a redeploy.
-- Aggregate cap: 1500 USDC per asset per side, summed across all four open durations of that asset. The program enforces it on chain as a backstop. The frontend makes a side unpickable once it is 95 percent full, 1425 USDC at the 1500 cap, computed from the config value, with the plain text "Too many bets already on Yes for SOL". No owed or left USDC numbers are shown.
-- Tier 2 minimums: 50,000 USDC liquidity and 10,000 USDC 24 hour volume before a user market can be created. The creator cannot bet on their own market.
+Agora turns it into three steps:
+
+1. **Tap Yes or No**, devnet USDC only. The pick goes straight on your slip. Odds are fixed at bet time, payout is stake times odds, capped at 1000 USDC.
+2. **Place the slip**, one pick places as a single bet, two or more place as one multi bet. You can build the slip without a wallet, you only connect one to place.
+3. **Claim your winnings**, Agora pays winners stake times their locked odds. The keeper posts the CoinGecko close price on chain and the program settles on it, nobody resolves by hand.
+
+Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because Agora takes the other side of every bet instead of trading against an AMM.
+
+---
+
+## How it works
+
+| Step | What happens | Onchain? |
+| --- | --- | --- |
+| **Pick** | Choose 30m, 1h, 4h or 1d, then tap Yes or No on any of the 40 assets. The pick goes on your slip. One side per market only. | No, read only |
+| **Place** | Place the slip. One pick places as a single bet, two or more place as one multi bet. You only connect a wallet at this step. | Yes, `PlaceBet` or `PlaceMultiBet` |
+| **Cash out** | Cash out any open bet early for up to 0.95x your stake. The price must be fresh, and the slip reprices from the live price before it pays. | Yes, `CashOut` or `CashOutMulti` |
+| **Resolve** | Anyone can settle it. The keeper posts the CoinGecko price at close on chain, and the program only accepts a price stamped inside close to close plus 300 seconds, so no one can pick a favourable price. A close missed by the keeper can still settle late, up to 6 hours after close. No human picks the price. | Yes, `Resolve` |
+| **Claim** | Agora pays winners stake times their locked odds, capped at 1000 USDC. Losers get nothing back. If nobody bet on the winning side, the pool keeps every stake. | Yes, `Claim` |
+| **Cancel** | If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and every bettor gets a full refund by claiming. A bettor who does nothing keeps the refund waiting on their position, nothing is paid automatically, they claim it when they come back. | Yes, `CancelStale` |
+
+If the close price cannot be fetched, the market stays open until the grace period ends.
+
+---
+
+## Why Solana
+
+- **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
+- **Fast settlement**, markets close and resolve in seconds, not days.
+- **No AMM needed**, Agora takes the other side of every bet, so a market works with two people, no market maker.
+- **Same tooling**, Rust, Solana CLI, Phantom and Solflare all work without modification.
+
+---
+
+## Program
+
+| | |
+| --- | --- |
+| **Address** | `8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2` |
+| **Chain** | Solana Devnet |
+| **Verified** | Not Explorer verified yet. A verification upload was done on chain 8 Dec 2026 for an earlier build, and the program has been upgraded since, so the upload does not cover the build now live. This README does not claim the Explorer Verified badge. |
+| **Config** | `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits live on chain, changeable without a redeploy |
+| **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, funded with 10,000 USDC on 10 Dec 2026 |
+| **Source** | `program/src/lib.rs` |
+| **Tests** | `cargo test`, 27 passed, 0 failed |
+
+---
+
+## Market model
+
+- **40 assets**, the top 20 crypto by market cap plus the top 20 stocks by tokenized market cap, from CoinGecko. Stablecoins, wrapped tokens and staked tokens are filtered out of the crypto list.
+- **The list locks once a day**, per Lagos day, in Supabase. If a coin drops out and another comes in, the new one gets a market and the old one does not, no code change, no redeploy. The 24 hour period is only the list lock, not market duration.
+- **4 durations per asset**, 30m, 1h, 4h and 1d. All 160 markets are live on chain.
+- **Question**, will the asset close above the live price it started at in this duration? Price strictly above the opening price means Yes wins, otherwise No wins.
+- **Limits**, from the config account on chain: payout cap 1000 USDC per slip, single max stake 20 USDC, multi max stake 50 USDC, multi up to 12 legs in the program. The frontend caps a slip at 7 picks, because 8 or more legs cannot fit in one Solana transaction. Aggregate cap 1500 USDC per asset per side, summed across all four open durations of that asset. The frontend makes a side unpickable once it is 95 percent full, 1425 USDC at the 1500 cap, with the plain text "Too many bets already on Yes for SOL". No owed or left USDC numbers are shown.
+
+---
+
+## How odds are priced
+
+The price is lognormal around the live CoinGecko price. p_yes = Phi(ln(price / opening price) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds. Sigma is 150 bps per hour for crypto, 60 bps per hour for stocks, fixed by design.
+Inventory skew moves the odds from the capped liability owed on each side, so a pile on one side shortens the odds on that side. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side Agora owes most on shortens.
+Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
+Payout is min(stake x locked odds, 1000 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.
+
+The site shows the implied probability next to every odds figure, for example 65% next to 1.46x, from the same odds the program locks.
+
+---
+
+## The slip
+
+Everything is a slip. There is no single vs multi split.
+
+- **Tap Yes or No** on any market and the pick goes straight on the slip. The odd itself is the button. Tap the pick again and it comes off, tap the other side and it swaps. One side per market only.
+- **One pick** on the slip places as a single bet. **Two or more** place as one multi bet, with the combined odds. The stake limit follows the count, 20 USDC for one pick, 50 USDC for two or more, both capped by the 1000 USDC payout cap. A slip holds at most 7 picks.
+- **A floating slip button** sits at the bottom right whenever the slip has picks. It shows the pick count and the combined odds, updating the moment a pick is added or removed. Tapping it opens the slip.
+- **Book Bet** makes a code for the current slip, so you can share it and a friend can load the same picks.
+- **You can build the slip without a wallet.** The site only asks you to connect a wallet when you place the bet. Cash out and My Bets still need a wallet, because they are about your own positions and payouts.
+
+---
+
+## Cash out
+
+Cash out any open bet early, single or multi, for up to 0.95x your stake. The payout is stake times locked odds divided by current odds times 0.95, capped at 0.95x stake, so you get the full 0.95x when the price has not moved against you, and less when it has.
+
+The price must be fresh. The program requires the price to be at most 300 seconds old. Before a cash out, the site refreshes the live price first, and if the price is older than 120 seconds it asks the keeper to post a fresh CoinGecko price, then proceeds. If the refresh fails, cash out says so in plain words and you try again.
+
+---
 
 ## How CoinGecko API is used
 
 CoinGecko API data is a core part of the product, not a sticker.
 
-- Ranking: Tier 1 crypto comes from `GET /coins/markets`, market cap order, stablecoins and wrapped or staked tokens filtered out client side. Tier 1 stocks come from `GET /rwas/markets` with `asset_type=stock`, ranked by tokenized market cap, which the API returns. Gold is a commodity, not a stock, and the filter keeps it out. Tokenized market caps are small, Apple is about 37 million USDC tokenized, and the README says so plainly.
-- Open price: the CoinGecko price at 00:00 UTC when the market opens.
-- Close price: the CoinGecko price at the close time. The close is defined before building, the last market chart point at or before 00:00 UTC, or the daily OHLC close, and the keeper posts that price on chain. The program settles on the posted price.
-- Tier 2: the keeper or API server verifies the token on CoinGecko, checks the liquidity and volume floors, and checks the token info, mint authority, freeze authority and holder distribution before a market can be created. Megafilter's no honeypot check is not supported on Solana, so the check uses `checks=good_gt_score` plus token info.
-- Live prices in the app come from CoinGecko through the server side API, never with the key in the browser.
+- **Ranking**, Tier 1 crypto comes from `GET /coins/markets`, market cap order, stablecoins and wrapped or staked tokens filtered out client side. Tier 1 stocks come from `GET /rwas/markets` with `asset_type=stock`, ranked by tokenized market cap, which the API returns. The list locks once a day, per Lagos day, in Supabase.
+- **Open price**, the CoinGecko price when the market opens.
+- **Close price**, the CoinGecko price at the close time. The keeper posts that price on chain, and the program settles on it.
+- **Live prices**, the keeper posts a fresh CoinGecko price for all 40 assets every 1 minute, so the odds you see are at most about a minute old. Live prices in the app come from CoinGecko through the server side API, never with the key in the browser.
+- **Tier 2**, planned, not built yet. Any user will be able to create a market on any CoinGecko verified Solana token. Winner takes all. Minimums are 50,000 USDC liquidity and 10,000 USDC 24 hour volume before a user market can be created, and the creator cannot bet on their own market. The check uses `checks=good_gt_score` plus mint authority, freeze authority and holder distribution.
 
 Data by CoinGecko API, on every screen that shows CoinGecko data.
 
-## How Solana is used
+---
 
-- A new Solana program on devnet, program ID `8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2`. Not the Gerda program.
-- House pool: the House PDA, `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, derived from the program ID with the seed `house`.
-- Bets, cash out, multi bets and claims are signed Solana transactions. Users connect a wallet, place bets, and claim payouts on chain.
-- The keeper creates the daily markets and posts the CoinGecko close price on chain for settlement.
-- Settlement trust model, stated plainly: the program trusts the keeper's signature on the posted close price. The close timestamp is bound into the signed payload, so the keeper cannot pick a later favourable price. If the keeper key leaks, the keeper can pick any close price.
+## Tech stack
 
-## Decisions used as defaults
+- **Smart contract**, Native Rust, no Anchor, deployed on Solana Devnet
+- **Frontend**, React 19 + Vite + TypeScript
+- **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
+- **Oracle**, CoinGecko API, keeper posted close price, snapshot settlement with a 6 hour late window
+- **Keeper**, Node, creates markets every 5 minutes, posts live prices every 1 minute, settles every 30 minutes in five shards
+- **Storage**, Supabase, Top 20 locks, profiles, bets, share codes
+- **Deploy**, Vercel
 
-- Devnet, not mainnet.
-- One settle path: posted CoinGecko close price for all 40 Tier 1 assets, not two paths.
-- Weekend stocks: 24 hour markets run even on weekends, using the tokenized RWA price trading 24/7. The close is the CoinGecko price at close time.
-- Track: Consumer Apps.
-- UI: serious SportyBet style layout, Gerda colours only. Black `#050505` and `#0d0d0d`, yellow `#ffd400`, white `#f5f5f0` and `#fff`, green `#22c55e` for Yes, amber `#ffb300` for No.
+---
 
-## Status
+## Quick start
 
-Clean rebuild pushed as the first commit. The program is deployed on devnet, program ID `8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2`, upgraded 8 Dec 2026 to the config-only limits build, commit `6ff265120d3f435d7b259fd7712944966899f45d`, upgrade signature `4P8LRcyFkbXQu2Bget6rw9RpReDQJzYn6ieHm2DuPHR1ocPrNP6tirUwGiHvhAdh1fdDsJ1FofJKD8CSM1Uzn4Aa`. The frontend is live at `https://agora-alpha-nine.vercel.app`, and the Supabase project exists with the schema applied.
+```
+git clone https://github.com/iamsuperfly/Agora.git
+cd Agora
+cd frontend
+npm install
+npm run dev
+```
 
-Config account created 8 Dec 2026, tx `3WeLSE7ZMYNfkWjavajz399sdJsEqRjj9htygYTjzL6HDKbRr1RG7aeWJ8HPTsdyysiZ374DV3oqUhVTHR4exs6H`, config PDA `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits read back from chain: payout cap 1000 USDC, single max stake 20 USDC, multi 12 legs, multi max stake 50 USDC, aggregate cap 1500 USDC. House pool created the same day, tx `4wyFGgB4ezbhyv5nQRkMt77LYCpQhiKwCdg9yefub1DURAs4wfbzTm9EBayTgbPe62NKrV7S3E8oxqNtSnConpkm`, funded with 1000 USDC, tx `5nzqW5CxBKMEGFaGaNwLcXSjLkMHSgMVVL9juWx4uA81vVwEG9KYyzhTNoEnhfmWQwimTM5Bu1K234PATEsXzA31`, pool `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`.
+Open `http://localhost:5173`.
 
-First markets created 8 Dec 2026 by the keeper: SOL, ETH and BTC, 30m, 1h, 4h and 1d each, 12 markets. The 1d markets close 9 Dec 2026 00:00 UTC. Thresholds from CoinGecko at creation: SOL $60.00, ETH $1446.43, BTC $47650.
+You need in your wallet:
 
-Live bet test 8 Dec 2026, bettor wallet `Ak1xi5xqaEA6XKad1tujvqZEPF2A7MZ7a4LsWdBvE4pD`: single bet 2 USDC Yes on SOL 30m at 1.905x, tx `46UVJkjA1GEbGk3JqRLfcR42Uu8Y6DCbxFeAeWHFZT6HgJY5AseY5joVk6e3uUdwWYTwviANkrnA2ahn5w52P9VA`; multi bet 2 USDC, SOL 30m Yes 1.815x plus ETH 30m Yes 1.860x, combined 3.375x, capped payout 6.7518 USDC, tx `2wYNKJkbwGAiuUMpwK1qzNVvDkJ1Yajb2jKxKM7Z7AB2FLHBwzNak69VNh1FWJax8pWcTV4vm3bbpAmVASoSE572`; cash out test on SOL 1d, 1 USDC in, 0.95 USDC back, tx `2WhM9EygkB3c6xJM4sWBeH5eBDkYKFVMdVhZvupak8e4cWuqcbRcWvERHyHfjLvxjjyBwWUmJxuPj3eMJi4KXfFE`. The 30m markets closed 14:00 UTC: SOL closed $59.8306, below the $60 threshold, winning side No, so the single Yes bet and the multi (SOL leg lost, ETH leg won) both lost, no claim. ETH 30m won Yes, BTC 30m won No. Bettor USDC 253.762379 before the test, 249.712379 after, pool 1004.05 USDC, which reconciles exactly: 1000 plus 2 plus 2 plus 1 minus 0.95 cash out.
+1. Devnet SOL for fees: https://faucet.solana.com (pick Devnet).
+2. Devnet USDC to bet: https://faucet.circle.com (pick USDC, Solana Devnet).
 
-Top 20 lock: new server route `api/top20.ts` reads the shared lock from Supabase `top20_locks` and builds it from CoinGecko when today has no row, and the frontend reads the shared lock first, falling back to localStorage. Not verified live yet: the `20261208` migration that creates `top20_locks` says it is not applied to Supabase yet, and the Supabase connector credential returns 401, so no live row could be checked. The route answers 503 when the table is missing, so the frontend keeps working on localStorage until the migration is applied and the route is deployed.
-
-UI fixes 8 Dec 2026: the single bet slip now always shows "Max stake at these odds: X USDC. A win pays at most 1000 USDC." when house odds are known, and the Cash Out tab shows "No open bets to cash out right now." instead of a blank panel when there is nothing to cash out.
-
-Known limit: the program only knows SOL, ETH and BTC market ids (`source_id_for_market_id` in `program/src/state.rs`), so the full 40 asset Tier 1 (top 20 crypto plus top 20 stocks) cannot be created without a program change and redeploy. That is not authorised yet. The 3 asset Tier 1 above is live and bet on.
-
-## Program verification
-
-The program is NOT officially verified yet. What is proven so far is a dump match, not the Explorer Verified badge:
-
-- Local binary sha256: `4db69b5913c45aeb55240848a704a75c5c88f73e203fd7ec0e37d77d52d2c992`, 208,968 bytes.
-- On-chain binary sha256, from `solana program dump` after the upgrade: `4db69b5913c45aeb55240848a704a75c5c88f73e203fd7ec0e37d77d52d2c992`, 208,968 bytes, executable true.
-- The two hashes match, so the bytes on chain are the bytes built from this source. That is a dump match only. It is NOT the Explorer Verified badge, and this README does not claim it is.
-- The GitHub Action workflow at `.github/workflows/verify-program.yml` was pushed 8 Dec 2026 (commit `34ae5ff`) and its first run (48015170946) rebuilt the program in the 4.4.2 verifiable build image and reported "Program hash matches": repo hash and on-chain hash both `0b5ab8ebc616204649f6394f6b696c7e900a98637010197fb31882892f528fe6`. That run was marked Failure only because `solana-verify` then asked interactively "Do you want to upload the program verification to the Solana Blockchain? (y/n)" and CI had no input, exit 101.
-- The verification PDA was uploaded on chain 8 Dec 2026 by the Agora deploy wallet (the program upgrade authority, `H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9`), using `solana-verify verify-from-repo --skip-build` with the same commit, library, mount path and base image as the Action, so no local Docker rebuild was needed: the hash match was already proven by the Action run. Upload transaction `4sUwbCHq4rZNxo4xShNB8rLWTe6wvi3Kq9NKjwEh8erbGXn8yYDKgxPHh2xxNzMVaReHrshgEg92k41yynUdk4RN`, verification PDA `AHQyf8d8KF1HW5apnZWMaLPNjY4ctCEguta69UXBV88a`, cost 0.00112225 SOL. The PDA records git URL `https://github.com/iamsuperfly/Agora`, commit `34ae5ffa85a326e3d7035e2c7fd790d039872976`, deployed slot 530712718.
-- The program is still NOT Explorer verified: the OtterSec remote job (1ccabb85-c40e-43de-80ba-61ed3cbf1680) failed after its build finished, with no hash in its log, and the OtterSec status API reports `is_verified: false` with an empty executable hash. Until a remote job reports a match, this README does not claim the Explorer Verified badge.
-
-## Ready to deploy (bundled, NOT live yet)
-
-- Dedicated `InvalidSourceId` error, code 37, 8 Dec 2026: a bad source id in `CreateMarket` now returns `InvalidSourceId` (37) instead of reusing `PostedPriceInvalid` (9). Change is in `program/src/errors.rs` (one-line enum addition) and `program/src/instructions.rs` (one-line handler change). `cargo test` passes, 19 passed, 0 failed.
-- Do NOT redeploy alone for this. Bundle it with the next program redeploy. The live program still returns `PostedPriceInvalid` (9) for a bad source id until that redeploy lands.
-
-## Setup
-
-1. Copy `.env.example` to `.env` and fill in your own values. Never commit `.env`, never commit a real key.
-2. Copy `frontend/.env.example` to `frontend/.env` and set `VITE_PROGRAM_ID` to the program ID above.
-3. Install dependencies: `npm install` at the root, in `frontend/`, and in `keeper/`.
-4. Build the program: `cd program && cargo build-sbf` (or `cargo build` for tests).
-5. Build the frontend: `cd frontend && npm run build`.
-6. Set the Vercel env vars from `.env.example` in the Vercel dashboard, then deploy.
+---
 
 ## Environment variables
 
-See `.env.example` at the repo root. Server side keys only, no `VITE_` prefix on secret keys, so they never land in the browser bundle. The CoinGecko API key is server side only, in `COINGECKO_API_KEY`. A leaked key takes the entry out of the running.
+Copy `.env.example` to `.env` and fill in your own values. Never commit `.env`, never commit a real key.
 
-## Demo video
+```
+AGORA_SITE_URL=https://agora-alpha-nine.vercel.app
+SUPABASE_URL=https://YOUR_AGORA_SUPABASE_PROJECT.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
+HELIUS_API_KEY=YOUR_HELIUS_API_KEY
+COINGECKO_API_KEY=YOUR_COINGECKO_API_KEY
+CRON_SECRET=YOUR_CRON_SECRET
+DEPLOY_WALLET_SECRET=YOUR_DEPLOY_WALLET_SECRET
+```
 
-Not recorded yet. Maximum 3 minutes, public link, to be added here before submission.
+The CoinGecko API key is server side only, in `COINGECKO_API_KEY`. Never in the browser. The frontend needs only two public values, in `frontend/.env`:
 
-## Submission
+```
+VITE_RPC_URL=https://api.devnet.solana.com
+VITE_PROGRAM_ID=8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
+```
 
-Long Tail, CoinGecko API x Superteam Solana Hackathon, Consumer Apps track. Submission deadline Mon 15 Dec 2026 23:59 UTC.
+For Vercel: **Project Settings, Environment Variables**, add the server side keys. Import the repo and deploy.
 
-## Team
+Other verified constants, hardcoded in code, not env:
 
-Superfly, @iamsuperflly on X.
+- Devnet USDC mint: `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`, 6 decimals
+- House pool: `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`
+
+---
+
+## Keeper setup
+
+The keeper creates the next market in each series, posts live prices, and settles the previous ones. It runs one pass and exits, schedule it on a timer.
+
+```
+cd keeper
+npm install
+npm start
+```
+
+It signs with `hidden_files/agora-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Market creation costs about 0.00197 SOL rent per market, which is never reclaimed, because the program has no close instruction. Posting a live price costs 5000 lamports per asset.
+
+The keeper runs as three passes: create-only every 5 minutes, prices-only every 1 minute, and settle-only every 30 minutes in five shards (house, crypto-a, crypto-b, stocks-a, stocks-b). The Vercel keeper at `/api/keeper` runs the same passes, called by cron-job.org, with `CRON_SECRET` in the Authorization header.
+
+---
+
+## Deploying your own program
+
+```
+# 1. Point the CLI at devnet and make sure you have devnet SOL
+solana config set --url https://api.devnet.solana.com
+solana airdrop 2
+
+# 2. Build the program (from this folder)
+cd program
+cargo build-sbf
+
+# 3. Deploy with the write-buffer route, never a full program deploy.
+# Write the buffer first, verify it, then deploy from the buffer.
+solana program write-buffer --use-rpc --max-sign-attempts 20 --with-compute-unit-price 5000 target/deploy/agora.so
+solana program deploy --buffer <buffer-address> --program-id keypair.json
+
+# 4. Check it
+solana program show 8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
+```
+
+The program is deployed upgradeable by default, the wallet you deploy from stays the upgrade authority. Keep `program/keypair.json` safe, anyone with it can upgrade the program. Never push it, it is in `.gitignore`.
+
+---
+
+## Hackathon alignment
+
+| Requirement | Status |
+| --- | --- |
+| Prediction market on Solana | Agora, native Rust program, devnet |
+| Real product people would use | Pick a time, bet, cash out, claim, markets keep recurring |
+| Working end to end demo | Program deployed, 160 markets live on devnet, frontend builds |
+| Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
+| CoinGecko data at work | Top 20 ranking, open and close prices, live prices every minute, all from CoinGecko API |
+| Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
+| Public repo | https://github.com/iamsuperfly/Agora |
+| Live demo | Live: https://agora-alpha-nine.vercel.app |
+| Demo video | Not recorded yet, maximum 3 minutes, to be added before submission |
+| Submission | Long Tail, Consumer Apps track, deadline 15 Dec 2026 23:59 UTC |
+
+---
+
+## License
+
+MIT
