@@ -665,8 +665,21 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
     // Create and list need a session token or a signed wallet
     // message, the same sign in as My bets, so a caller can only
-    // ever share or list their own bets.
-    const { wallet: authedWallet } = await authenticate(body as Record<string, unknown>);
+    // ever share or list their own bets. One exception, 10 Dec
+    // 2026: Book Bet works without a wallet, because a booking
+    // is only a saved slip, no money and no chain state. A
+    // booking with no auth is saved under the anonymous user
+    // row, so the share_codes wallet column, which cannot be
+    // null, still has a value. The booking branch upserts that
+    // row. Every other create still needs auth.
+    const bodyRec = body as Record<string, unknown>;
+    const isAnonymousBooking =
+      bodyRec.bet_kind === 'booking' &&
+      typeof bodyRec.token !== 'string' &&
+      typeof bodyRec.signature !== 'string';
+    const { wallet: authedWallet } = isAnonymousBooking
+      ? { wallet: 'anonymous' }
+      : await authenticate(body as Record<string, unknown>);
     if (action === 'create') {
       const shared = await createShare(
         authedWallet,

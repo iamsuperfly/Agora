@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
-import { WalletMultiButton } from '@solana/wallet-adapter-react-ui';
+import { WalletMultiButton, useWalletModal } from '@solana/wallet-adapter-react-ui';
 import {
   SIDE_NO,
   SIDE_YES,
@@ -96,6 +96,7 @@ import {
 } from './lib/mybets';
 import {
   copyShare,
+  createBookingShareAnonymous,
   createBookingShareDetailed,
   createMultiShareDetailed,
   extractShareCode,
@@ -316,6 +317,10 @@ function formatCloseDateTime(tsSecs: number): string {
 export default function App() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction, signMessage } = useWallet();
+  // Wallet gate, 10 Dec 2026: the gate sits at the place step,
+  // not the pick step. Anyone can build a slip without a wallet,
+  // and tapping Place bet with no wallet opens this modal.
+  const { setVisible: setWalletModalVisible } = useWalletModal();
   // Asset picker, any Top 20 symbol, default SOL. Everything
   // below follows the pick: live price, threshold, market list,
   // odds. Multi slips can still mix all assets, a leg keeps its
@@ -1947,7 +1952,11 @@ export default function App() {
   // opens on the re-priced odds, and the program re-checks the
   // same 1000x limit on the locked odds as a backstop.
   async function repriceSlipAndConfirm(): Promise<void> {
-    if (!publicKey || liveSlipLegs.length < MULTI_MIN_LEGS || slipRepriceBusy) return;
+    // No wallet check here: the reprice only reads prices and
+    // market accounts from the chain, so it works without one.
+    // The signed placement at the confirm step is what needs a
+    // wallet, and it asks for one there.
+    if (liveSlipLegs.length < MULTI_MIN_LEGS || slipRepriceBusy) return;
     setSlipRepriceBusy(true);
     setSlipReprice(null);
     try {
@@ -2100,7 +2109,10 @@ export default function App() {
   // placement. The slip clears once the bet lands, same as a
   // multi slip, and the save records the slip pick.
   async function placeSingleFromSlip(): Promise<void> {
-    if (!publicKey || liveSlipLegs.length !== 1) return;
+    if (liveSlipLegs.length !== 1) return;
+    // The wallet gate sits here, at the place step. No wallet,
+    // no placement: open the connect modal and say so plainly.
+    if (!askForWalletToPlace()) return;
     const leg = displaySlipLegs[0];
     if (!leg) return;
     const stake = multiStakeNum;
@@ -2142,15 +2154,17 @@ export default function App() {
   // a friend can load the same picks onto their slip and place
   // it themselves. The code is saved server side, the picks and
   // the stake travel with it, nothing is placed here. The shown
-  // code is cleared the moment the slip changes.
+  // code is cleared the moment the slip changes. No wallet
+  // needed: a booking is only a saved slip, so without one it
+  // is saved under the anonymous user row on the server.
   async function bookSlip(): Promise<void> {
-    if (!publicKey || displaySlipLegs.length === 0) return;
+    if (displaySlipLegs.length === 0) return;
     if (multiStakeNum <= 0) {
       setNotice('Enter a stake first, then book this slip.');
       return;
     }
-    const auth = await getAuth();
-    if (!auth) return;
+    const auth = publicKey ? await getAuth() : null;
+    if (publicKey && !auth) return;
     setBookBusy(true);
     try {
       const bet: BookingBetInput = {
@@ -2167,7 +2181,9 @@ export default function App() {
           close_ts: l.closeTs,
         })),
       };
-      const { share: shared, error } = await createBookingShareDetailed(auth, bet);
+      const { share: shared, error } = auth
+        ? await createBookingShareDetailed(auth, bet)
+        : await createBookingShareAnonymous(bet);
       if (shared) {
         setBookedShare({ code: shared.code, link: shared.link });
         setNotice(`Booked. Share this code: ${shared.code}`);
@@ -2883,8 +2899,11 @@ export default function App() {
   const slipStakeOk =
     multiStakeNum >= MULTI_MIN_STAKE_USDC &&
     Math.round(multiStakeNum * 100) <= Math.round(slipMaxStakeForCount * 100);
+  // Wallet gate, 10 Dec 2026: the place buttons stay enabled
+  // without a wallet, so anyone can build a slip and see the
+  // odds. The signed placement is what needs a wallet, and the
+  // place functions ask for one instead of placing.
   const canPlaceMulti =
-    publicKey !== null &&
     liveSlipLegs.length >= MULTI_MIN_LEGS &&
     liveSlipLegs.length <= MULTI_MAX_LEGS &&
     slipStakeOk &&
@@ -2893,11 +2912,20 @@ export default function App() {
   // at 1 pick, not 2. The reprice and confirm step still only
   // runs for two or more picks, a single bet places straight.
   const canPlaceSlip =
-    publicKey !== null &&
     liveSlipLegs.length >= 1 &&
     liveSlipLegs.length <= MULTI_MAX_LEGS &&
     slipStakeOk &&
     !busy;
+  // Ask for a wallet at the place step. Opens the connect modal
+  // and says plainly that a wallet is needed to place the bet.
+  // Returns true when a wallet is connected and the caller can
+  // carry on placing, false when there is none.
+  const askForWalletToPlace = (): boolean => {
+    if (publicKey) return true;
+    setWalletModalVisible(true);
+    setNotice('Connect a wallet to place this bet.');
+    return false;
+  };
   // A multi slip with no picks is a broken save, never show
   // it in My bets, no Claim or Share for a 0-pick slip.
   const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
@@ -3589,16 +3617,16 @@ export default function App() {
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
               {odds ? (
                 <>
-                  <button type="button" disabled={!publicKey || !!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" disabled={!publicKey || !!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
+                  <button type="button" disabled={!!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" disabled={!!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
                 </>
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
               )}
               {expandedRow === row.symbol && odds && (
                 <div className="market-row-dropdown" onClick={(e) => e.stopPropagation()}>
-                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" className="btn" disabled={!publicKey || !!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No' : `No ${formatOdds(odds.no)}`}</button>
+                  <button type="button" className="btn" disabled={!!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes' : `Yes ${formatOdds(odds.yes)}`}</button>
+                  <button type="button" className="btn" disabled={!!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No' : `No ${formatOdds(odds.no)}`}</button>
                 </div>
               )}
             </div>
@@ -3633,7 +3661,6 @@ export default function App() {
             )}
           </div>
         )}
-        {!publicKey && market && <p>Connect a wallet to bet on this market.</p>}
         {market && (
           <div>
             <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
@@ -3671,16 +3698,13 @@ export default function App() {
           )}
           {house && (
             <div>
-              <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.yes} onClick={() => addToSlip(SIDE_YES)}>
+              <button type="button" className="btn" disabled={!!busy || sideStale.yes} onClick={() => addToSlip(SIDE_YES)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes' : `Yes ${formatOdds(house.yesOdds)}`}
               </button>{' '}
-              <button type="button" className="btn" disabled={!publicKey || !!busy || sideStale.no} onClick={() => addToSlip(SIDE_NO)}>
+              <button type="button" className="btn" disabled={!!busy || sideStale.no} onClick={() => addToSlip(SIDE_NO)}>
                 {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No' : `No ${formatOdds(house.noOdds)}`}
               </button>
             </div>
-          )}
-          {!publicKey && (
-            <p>Connect a wallet to add a pick to your slip.</p>
           )}
         </section>
       )}
@@ -3839,6 +3863,11 @@ export default function App() {
                   className="btn green"
                   disabled={!canPlaceMulti || slipReprice?.tooBig || slipReprice?.aggBlocked || (slipReprice !== null && !slipReprice.stale && Math.round(multiStakeNum * 100) > Math.round(slipReprice.maxStake * 100))}
                   onClick={() => {
+                    // The wallet gate sits here, at the place step.
+                    // No wallet, no placement: open the connect
+                    // modal and say so plainly, instead of
+                    // building a transaction that cannot sign.
+                    if (!askForWalletToPlace()) return;
                     const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
                     placedMultiId.current = id;
                     const legs = liveSlipLegs.map((l) => ({ market: new PublicKey(l.marketAddress), side: l.side, asset: l.asset ?? 'SOL' }));

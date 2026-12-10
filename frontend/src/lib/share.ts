@@ -156,6 +156,23 @@ export async function createBookingShareDetailed(
   return { share: data.share as ShareRow, error: null };
 }
 
+// Book Bet without a wallet, 10 Dec 2026: a booking is only a
+// saved slip, no money and no chain state, so it needs no
+// wallet. The server saves it under the anonymous user row.
+export async function createBookingShareAnonymous(
+  bet: BookingBetInput,
+): Promise<{ share: ShareRow | null; error: string | null }> {
+  const { data, error } = await callShareDetailed({
+    action: 'create',
+    bet_kind: 'booking',
+    bet,
+    tx_signature: null,
+    position_address: null,
+  });
+  if (!data || !data.share) return { share: null, error: error ?? 'Share failed.' };
+  return { share: data.share as ShareRow, error: null };
+}
+
 // Multi share with the server reason kept, so the page can say
 // why it failed instead of only "Could not make a share link".
 export async function createMultiShareDetailed(
