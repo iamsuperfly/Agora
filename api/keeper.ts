@@ -1101,6 +1101,28 @@ export default async function handler(req: any, res: any): Promise<void> {
     logs.push(obj);
   };
 
+  // Format a getSignatureStatus result.err so the program error
+  // code survives in the thrown message: { InstructionError:
+  // [0, { Custom: 3 }] } becomes 'custom program error: 0x3'.
+  // Without this the 0x3 race check in settlePartition never
+  // sees the code, because the old throw discarded result.err.
+  const formatTxErr = (err: any): string => {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    if (err.InstructionError) {
+      const [idx, inner] = err.InstructionError;
+      if (inner && typeof inner === 'object' && 'Custom' in inner) {
+        return `custom program error: 0x${Number(inner.Custom).toString(16)}`;
+      }
+      return `InstructionError [${idx}, ${JSON.stringify(inner)}]`;
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  };
+
   async function sendAndConfirmHttps(
     connection: Connection,
     tx: Transaction,
@@ -1126,10 +1148,10 @@ export default async function handler(req: any, res: any): Promise<void> {
       }
       const result = status?.value;
       if (result?.confirmationStatus === 'confirmed' || result?.confirmationStatus === 'finalized') {
-        if (result.err) throw new Error(`${label} failed on chain`);
+        if (result.err) throw new Error(`${label} failed on chain: ${formatTxErr(result.err)}`);
         return sig;
       }
-      if (result?.err) throw new Error(`${label} failed on chain`);
+      if (result?.err) throw new Error(`${label} failed on chain: ${formatTxErr(result?.err)}`);
       await sleep(2000);
     }
     // Sent but not confirmed in budget. The next pass will see
@@ -1341,22 +1363,23 @@ export default async function handler(req: any, res: any): Promise<void> {
       } catch (e: any) {
         // The other keeper may have resolved the market between
         // the re-check and the send. A 0x3 AlreadyResolved means
-        // exactly that: re-read the market, and if it is status
-        // 1 now this was the race, not a failure. Only count a
-        // real failure when the market is still open.
+        // exactly that, but any resolve failure can be a race:
+        // re-read the market on every failure, and if it is
+        // status 1 now this was the race, not a failure. Only
+        // count a real failure when the market is still open.
+        // The on-chain re-read is ground truth, so this does
+        // not depend on the error message at all.
         const msg = String(e && e.message ? e.message : e);
-        if (msg.includes('custom program error: 0x3')) {
-          try {
-            const verifyInfo = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle failure ${asset} ${c.marketId}`);
-            const verifyDecoded = verifyInfo ? decodeMarket(verifyInfo.data) : null;
-            if (verifyDecoded && verifyDecoded.status === 1) {
-              resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: verifyDecoded.winningSide, alreadySettled: true });
-              log({ action: 'already settled by the other keeper', asset, id: c.marketId, error: msg, winningSide: verifyDecoded.winningSide });
-              return;
-            }
-          } catch (verifyErr: any) {
-            log({ action: 'settle failed, verification read failed', asset, id: c.marketId, error: msg });
+        try {
+          const verifyInfo = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle failure ${asset} ${c.marketId}`);
+          const verifyDecoded = verifyInfo ? decodeMarket(verifyInfo.data) : null;
+          if (verifyDecoded && verifyDecoded.status === 1) {
+            resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: verifyDecoded.winningSide, alreadySettled: true });
+            log({ action: 'already settled by the other keeper', asset, id: c.marketId, error: msg, winningSide: verifyDecoded.winningSide });
+            return;
           }
+        } catch (verifyErr: any) {
+          log({ action: 'settle failed, verification read failed', asset, id: c.marketId, error: msg });
         }
         errors.push(`settle failed for ${asset} ${c.marketId}: ${msg}`);
       }
