@@ -717,19 +717,30 @@ async function coingeckoFetch(path) {
     base = COINGECKO_PRO_BASE;
     headers['x-cg-pro-api-key'] = COINGECKO_API_KEY;
   }
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 8000);
+  // One retry on failure, 10 Dec 2026: a single 429 or
+  // timeout used to kill a whole asset class for the pass,
+  // because the callers return an empty map on null. The
+  // retry is short, 1 second then a 5 second timeout.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const timeoutMs = attempt === 0 ? 8000 : 5000;
     try {
-      const res = await fetch(`${base}${path}`, { headers, signal: ctrl.signal });
-      if (!res.ok) return null;
-      return await res.json();
-    } finally {
-      clearTimeout(t);
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(`${base}${path}`, { headers, signal: ctrl.signal });
+        if (!res.ok) {
+          if (attempt === 0) await sleep(1000);
+          continue;
+        }
+        return await res.json();
+      } finally {
+        clearTimeout(t);
+      }
+    } catch {
+      if (attempt === 0) await sleep(1000);
     }
-  } catch {
-    return null;
   }
+  return null;
 }
 
 async function fetchLivePriceUsd(coingeckoId) {
@@ -776,24 +787,70 @@ async function fetchLivePricesStocks() {
 
 // Live prices for every series asset, keyed by symbol. Crypto
 // ids go through one bulk /simple/price call, stocks through
-// one /rwas/markets call. A missing price means that asset is
-// skipped this pass, never a stale price and never a blocked
-// pass for the other assets.
+// one /rwas/markets call. Crypto and stocks fetch in parallel,
+// 10 Dec 2026: they used to run one after the other. A crypto
+// asset still missing after CoinGecko falls back to DIA's free
+// quotation API (no key, verified fresh and correct 10 Dec
+// 2026 for these 17 symbols only). A DIA quote older than 10
+// minutes is rejected, so a stale fallback can never post.
+// Stocks have no free fallback. A missing price means that
+// asset is skipped this pass, never a stale price and never a
+// blocked pass for the other assets.
+const DIA_FALLBACK_SYMBOLS = new Set([
+  'BTC', 'ETH', 'BNB', 'XRP', 'SOL', 'TRX', 'HYPE', 'ZEC',
+  'DOGE', 'XMR', 'LINK', 'ADA', 'XLM', 'NEAR', 'BCH', 'LTC', 'AVAX',
+]);
+
+async function diaFetchPrice(asset) {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await fetch(`https://api.diadata.org/v1/quotation/${asset}`, { headers: { accept: 'application/json' }, signal: ctrl.signal });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const price = typeof data?.Price === 'number' ? data.Price : NaN;
+      if (!Number.isFinite(price) || price <= 0) return null;
+      const quotedAt = typeof data?.Time === 'string' ? Date.parse(data.Time) : NaN;
+      if (!Number.isFinite(quotedAt)) return null;
+      if (Date.now() - quotedAt > 600_000) return null;
+      return price;
+    } finally {
+      clearTimeout(t);
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function fetchLivePricesForSeries(allSeries) {
   const prices = new Map();
   const cryptoIds = [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))];
-  const cryptoPrices = await fetchLivePricesCrypto(cryptoIds);
+  const hasStocks = allSeries.some((s) => s.assetClass === 'stocks');
+  const [cryptoPrices, stockPrices] = await Promise.all([
+    fetchLivePricesCrypto(cryptoIds),
+    hasStocks ? fetchLivePricesStocks() : Promise.resolve(new Map()),
+  ]);
   for (const s of allSeries) {
     if (s.assetClass === 'stocks') continue;
     const price = cryptoPrices.get(s.coingeckoId);
     if (price !== undefined) prices.set(s.asset, price);
   }
-  if (allSeries.some((s) => s.assetClass === 'stocks')) {
-    const stockPrices = await fetchLivePricesStocks();
+  if (hasStocks) {
     for (const s of allSeries) {
       if (s.assetClass !== 'stocks') continue;
       const price = stockPrices.get(s.asset);
       if (price !== undefined) prices.set(s.asset, price);
+    }
+  }
+  const missingCrypto = [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks' && !prices.has(s.asset)).map((s) => s.asset))].filter((a) => DIA_FALLBACK_SYMBOLS.has(a));
+  if (missingCrypto.length > 0) {
+    const fallback = await Promise.all(missingCrypto.map(async (asset) => ({ asset, price: await diaFetchPrice(asset) })));
+    for (const { asset, price } of fallback) {
+      if (price !== null) {
+        prices.set(asset, price);
+        log({ asset, action: 'DIA fallback price used, CoinGecko missed this asset', priceUsd: price });
+      }
     }
   }
   return prices;
@@ -1412,15 +1469,14 @@ function tooSoonAfterClose(now) {
 }
 
 // The create keeper's work: create the current markets and
-// pre-create the next short ones, then post live prices. Every
-// create catches its own error and every RPC read retries, so
-// one bad market or one failed fetch never kills the pass.
-// Returns the live prices fetched, for the price post phase.
-async function createPhase(connection, keeper, allSeries, now, dryRun) {
-  // Live price per asset, fetched once per pass in bulk. A
-  // missing price skips only that asset's series, so a stale
-  // price never stops the other assets' markets.
-  const prices = await fetchLivePricesForSeries(allSeries);
+// pre-create the next short ones. Prices are fetched and
+// posted BEFORE this phase runs, 10 Dec 2026, so a
+// create-heavy pass cannot delay the price posts, and the
+// price values the thresholds use are the same fresh fetch.
+// Every create catches its own error and every RPC read
+// retries, so one bad market or one failed fetch never kills
+// the pass.
+async function createPhase(connection, keeper, allSeries, now, dryRun, prices) {
   for (const asset of ['SOL', 'ETH', 'BTC']) {
     if (prices.has(asset)) log({ asset, livePriceUsd: prices.get(asset), thresholdUsd: thresholdForAsset(asset, prices.get(asset)) });
   }
@@ -1542,45 +1598,59 @@ async function createPhase(connection, keeper, allSeries, now, dryRun) {
     }
   });
   log({ action: 'create phase done', created: created.length, failed: createFailed.length, createdIds: created.map((m) => m.id) });
-  return { created, createFailed, prices };
+  return { created, createFailed };
 }
 
 // Post one live price per asset, in parallel. Skipped when a
 // close just happened, see tooSoonAfterClose, so a live price
 // can never overwrite a close price the settle keeper is
-// about to resolve against.
+// about to resolve against. Returns the counts, 10 Dec 2026,
+// so the pass summary shows a partial post instead of hiding
+// it: a missing price used to log one line per asset and
+// never a total.
 async function postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun) {
   if (tooSoonAfterClose(now)) {
     log({ action: 'live price posts skipped, close just happened, settle keeper owns the price accounts right now' });
-    return;
+    return { posted: 0, noPrice: 0, failed: 0, closeWindow: [...new Set(allSeries.map((s) => s.asset))].length };
   }
   const liveAssets = [...new Set(allSeries.map((s) => s.asset))];
+  let posted = 0;
+  let noPrice = 0;
+  let failed = 0;
   await runSharded(liveAssets, SETTLE_CONCURRENCY, async (asset) => {
     const priceUsd = prices.get(asset);
     if (priceUsd === undefined) {
+      noPrice++;
       log({ asset, action: 'live price unavailable, skipping this asset' });
       return;
     }
     if (dryRun) {
       log({ asset, action: 'would post price', priceUsd });
+      posted++;
       return;
     }
+    let priceTs;
     try {
       const priceMicroUsd = Math.round(priceUsd * 1_000_000);
-      const priceTs = priceStampSecs();
+      priceTs = priceStampSecs();
       const tx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, priceTs));
       const sig = await sendAndConfirmHttps(connection, tx, [keeper], `post price ${asset}`);
       log({ action: 'price posted', asset, priceUsd, priceTs, signature: sig });
+      posted++;
     } catch (e) {
+      failed++;
       log({ asset, action: 'price post failed', priceTs, error: String(e && e.message ? e.message : e) });
     }
   });
+  log({ action: 'price phase done', posted, noPrice, failed, total: liveAssets.length });
+  return { posted, noPrice, failed, closeWindow: 0 };
 }
 
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const settleOnly = process.argv.includes('--settle-only');
   const createOnly = process.argv.includes('--create-only');
+  const pricesOnly = process.argv.includes('--prices-only');
   const shardArg = parseShardArg(process.argv);
   if (shardArg && !SHARD_NAMES.includes(shardArg)) {
     log({ error: `unknown shard ${shardArg}, use one of ${SHARD_NAMES.join(', ')}` });
@@ -1591,7 +1661,7 @@ async function main() {
   const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
   const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
   const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
-  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, shard: shardArg || 'all', now });
+  log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, pricesOnly, shard: shardArg || 'all', now });
   await measureChainOffset(connection);
 
   // Two separate keepers, two separate processes, two separate
@@ -1607,6 +1677,17 @@ async function main() {
     return;
   }
 
+  // Prices-only pass, 10 Dec 2026: one minute cadence. No
+  // settle, no creates, no config. Posts a fresh price for
+  // every asset, so the price accounts stay under 60 seconds
+  // old between passes.
+  if (pricesOnly) {
+    const { allSeries } = await loadAllSeries();
+    const prices = await fetchLivePricesForSeries(allSeries);
+    await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
+    return;
+  }
+
   await ensureConfig(connection, keeper, dryRun);
   const { allSeries } = await loadAllSeries();
 
@@ -1617,8 +1698,13 @@ async function main() {
     log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
   }
 
-  const { prices } = await createPhase(connection, keeper, allSeries, now, dryRun);
+  // Prices before creates, 10 Dec 2026: a create-heavy pass
+  // used to delay the price posts, so the posted values were
+  // minutes old by the time they went on chain. The create
+  // phase takes the same fetched prices for its thresholds.
+  const prices = await fetchLivePricesForSeries(allSeries);
   await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
+  await createPhase(connection, keeper, allSeries, now, dryRun, prices);
 
   // Late settlement lives in the settle phase above: the
   // program now judges settlement by price time, so a market
