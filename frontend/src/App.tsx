@@ -393,12 +393,16 @@ export default function App() {
   const [siblingMarkets, setSiblingMarkets] = useState<ReturnType<typeof decodeMarket>[]>([]);
   // Row markets for the market list, real odds fix, 10 Dec 2026:
   // the market account for every row on the current tab, keyed
-  // by symbol, so each row shows the real threshold and the real
-  // odds. The old preview used the current price as the
-  // threshold, so every non-featured row read 1.90x on both
-  // sides. A row whose market has not been read yet has no entry
-  // here, and rowOdds shows no odds for it, never the preview
-  // as if it were real.
+  // by market address, so each row shows the real threshold and
+  // the real odds for its own duration. Keyed by address, not
+  // by symbol, 10 Dec 2026: a symbol-keyed map held the market
+  // of whichever duration tab was last loaded, so a tap after a
+  // tab switch recorded the previous tab's threshold against the
+  // new tab's market address. The old preview used the current
+  // price as the threshold, so every non-featured row read 1.90x
+  // on both sides. A row whose market has not been read yet has
+  // no entry here, and rowOdds shows no odds for it, never the
+  // preview as if it were real.
   const [rowMarkets, setRowMarkets] = useState<Record<string, ReturnType<typeof decodeMarket>>>({});
   const rowMarketsInFlight = useRef(false);
   // Last ten settled markets, public results, fix 4, 5 Dec 2026:
@@ -1901,12 +1905,15 @@ export default function App() {
     const rm = rowMarket(symbol);
     if (!odds || !lp || lp.priceUsd === null || !rm) return;
     // Real threshold, 10 Dec 2026: from this row's market on
-    // chain, or the featured market when this is the featured
-    // asset. Only while neither has loaded yet does it fall back
-    // to the current price rounded, the old preview, so a tap in
-    // the first second still adds a pick.
-    const rowM = rowMarkets[symbol] ?? (symbol === asset ? market : null);
-    const thresholdUsd = rowM ? Number(rowM.thresholdMicroUsd) / 1000000 : roundThresholdUsd(lp.priceUsd, symbol);
+    // chain, looked up by its own market address, so a tap after
+    // a tab switch can never record another duration's threshold.
+    // No cached market for this exact address means the markets
+    // have not loaded yet, so the tap adds nothing instead of
+    // recording a wrong threshold. The featured market is used
+    // only when it is the same market address as this row.
+    const rowM = rowMarkets[rm.marketAddress] ?? (symbol === asset && market && marketAddress && marketAddress.toBase58() === rm.marketAddress ? market : null);
+    if (!rowM) return;
+    const thresholdUsd = Number(rowM.thresholdMicroUsd) / 1000000;
     const leg: SlipLeg = {
       marketAddress: rm.marketAddress,
       marketId: rm.marketId,
@@ -3609,14 +3616,15 @@ export default function App() {
       const fresh = infos;
       setRowMarkets((prev) => {
         const next: Record<string, ReturnType<typeof decodeMarket>> = {};
-        for (const { symbol } of rowMarketAddrs) {
-          if (prev[symbol]) next[symbol] = prev[symbol];
+        for (const { addr } of rowMarketAddrs) {
+          const key = addr.toBase58();
+          if (prev[key]) next[key] = prev[key];
         }
-        rowMarketAddrs.forEach(({ symbol, addr }, i) => {
+        rowMarketAddrs.forEach(({ addr }, i) => {
           const info = fresh[i];
           if (!info) return;
           try {
-            next[symbol] = decodeMarket(addr, info.data);
+            next[addr.toBase58()] = decodeMarket(addr, info.data);
           } catch {
             // Keep the last known market on a decode failure.
           }
@@ -3650,7 +3658,12 @@ export default function App() {
     // row's market on chain, not from the current price. No
     // market loaded yet means no odds, never the preview as if
     // it were real. A resolved market shows no odds either.
-    const rm = rowMarkets[symbol];
+    // The market is looked up by its own address, 10 Dec 2026,
+    // derived for this asset and this duration, so a tab switch
+    // never shows the old duration's odds.
+    const rmAddr = rowMarket(symbol);
+    if (!rmAddr) return null;
+    const rm = rowMarkets[rmAddr.marketAddress];
     if (!rm || rm.status !== 0) return null;
     const timeLeftRow = Number(rm.closeTs) - nowSecs;
     if (timeLeftRow <= 0) return null;
@@ -3801,8 +3814,20 @@ export default function App() {
           const rowRm = rowMarket(row.symbol);
           const rowInSlipYes = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_YES) : false;
           const rowInSlipNo = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_NO) : false;
+          // The question for this row, 10 Dec 2026: from this
+          // row's market on chain, looked up by its own market
+          // address, so the question always shows this duration's
+          // threshold. No cached market for this exact address
+          // means no question line, never a question from another
+          // duration or another epoch. The featured market is used
+          // only when it is the same market address as this row.
+          const rowQuestionMarket = rowRm ? (rowMarkets[rowRm.marketAddress] ?? (row.symbol === asset && market && marketAddress && marketAddress.toBase58() === rowRm.marketAddress ? market : null)) : null;
+          const rowQuestion = rowRm && rowQuestionMarket && rowQuestionMarket.status === 0 && Number(rowRm.closeTs) - nowSecs > 0
+            ? `${questionFor(rowRm.series, Number(rowQuestionMarket.thresholdMicroUsd) / 1000000)} Closes ${formatCloseTime(rowRm.closeTs)}`
+            : null;
           return (
             <div key={row.id} className="market-row">
+              {rowQuestion ? <p className="market-question">{rowQuestion}</p> : null}
               <div className="market-name">
                 <strong>{row.symbol}</strong>
                 <span>{row.name}</span>

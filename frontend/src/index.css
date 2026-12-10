@@ -32,6 +32,11 @@ input, select { font-family: inherit; }
 .market-list h2, .featured h2, .card h2 { margin: 0; padding: 12px; font-size: 15px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #050505; }
 .market-row { display: grid; grid-template-columns: minmax(0, 1.4fr) auto auto auto auto; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 1px solid #ddd; font-size: 14px; }
 .market-row:last-child { border-bottom: 0; }
+/* Question line on every row, 10 Dec 2026: one line, full width,
+   above the name, price and buttons, so each row says what the
+   bet is. Only rendered when the row's own market is loaded, so
+   a row with no question never shows another duration's. */
+.market-question { grid-column: 1 / -1; font-size: 13px; margin: 0; }
 .market-name { min-width: 0; }
 .market-name strong { display: block; font-size: 14px; }
 .market-name span { font-size: 12px; color: #666; }
@@ -139,6 +144,7 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-areas:
+      "question question"
       "name price"
       "name change"
       "yes no"
@@ -146,6 +152,7 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
     gap: 4px 8px;
     align-items: center;
   }
+  .market-question { grid-area: question; }
   .market-name { grid-area: name; min-width: 0; }
   .market-price { grid-area: price; display: block; text-align: right; }
   .market-change { grid-area: change; display: block; text-align: right; }
