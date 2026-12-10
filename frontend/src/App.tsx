@@ -3402,7 +3402,7 @@ export default function App() {
                   {slipImageBusy === `multi-${row.multi_address}` ? 'Making image...' : 'Slip image'}
                 </button>
                 {multiShareByAddress[row.multi_address] && (
-                  <p>Share link: {multiShareByAddress[row.multi_address].link} <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
+                  <p>Share code: {multiShareByAddress[row.multi_address].code} <button className="btn" type="button" onClick={() => copyCode(multiShareByAddress[row.multi_address].code)}>Copy code</button> · <button className="btn" type="button" onClick={() => copyLink(multiShareByAddress[row.multi_address].link)}>Copy link</button></p>
                 )}
               </div>
             );
@@ -3911,7 +3911,7 @@ export default function App() {
               {bookBusy ? 'Booking...' : 'Book Bet'}
             </button>
             {bookedShare && (
-              <p>Booked. Code: {bookedShare.code} · <button className="btn" type="button" onClick={() => void copyLink(bookedShare.link)}>Copy link</button></p>
+              <p>Booked. Code: {bookedShare.code} <button className="btn" type="button" onClick={() => void copyCode(bookedShare.code)}>Copy code</button> · <button className="btn" type="button" onClick={() => void copyLink(bookedShare.link)}>Copy link</button></p>
             )}
               </>
             )}
