@@ -9,7 +9,6 @@ import {
   HOUSE_MAX_BET_LAST_MIN_USDC,
   HOUSE_MAX_BET_USDC,
   HOUSE_MAX_PAYOUT_USDC,
-  baseUnitsToUsdc,
   assetForSourceId,
   sourceIdForAsset,
   cashOutIx,
@@ -51,7 +50,7 @@ import {
   type Series,
 } from './lib/recurring';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, formatLockDate, getTop20LockDate, type LivePrice, type TierRow } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatImpliedPct, formatOdds, houseOdds, impliedProbForOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaForAsset, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -290,7 +289,6 @@ function betInputFor(found: FoundBet): BetInput {
   };
 }
 
-const STATUS_LABEL = ['Open', 'Resolved', 'Cancelled'];
 function formatTimeLeft(secs: number): string {
   if (secs <= 0) return 'Closed';
   const h = Math.floor(secs / 3600);
@@ -321,10 +319,12 @@ export default function App() {
   // not the pick step. Anyone can build a slip without a wallet,
   // and tapping Place bet with no wallet opens this modal.
   const { setVisible: setWalletModalVisible } = useWalletModal();
-  // Asset picker, any Top 20 symbol, default SOL. Everything
-  // below follows the pick: live price, threshold, market list,
-  // odds. Multi slips can still mix all assets, a leg keeps its
-  // own asset, the picker only chooses what the main market shows.
+  // Featured asset, default SOL. No picker in the UI any more,
+  // 10 Dec 2026: rows are not tappable, only their Yes and No
+  // buttons do anything. The featured asset drives the LIVE
+  // line, the loaded market for cash out and claim, and the
+  // live odds on its row. The asset class tabs can still move
+  // it, SOL for crypto, the top stock for stocks.
   const [asset, setAsset] = useState<string>('SOL');
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
@@ -374,7 +374,10 @@ export default function App() {
   const livePriceRef = useRef<LivePrice | null>(null);
   const [duration, setDuration] = useState(0);
   const [market, setMarket] = useState<ReturnType<typeof decodeMarket> | null>(null);
-  const [marketError, setMarketError] = useState('');
+  // marketError is written by loadMarket but read nowhere now
+  // the detail card is gone, 10 Dec 2026, so only the setter
+  // is kept and the value is dropped.
+  const [, setMarketError] = useState('');
   // Live limits from the config account on chain, read in
   // loadMarket alongside the market. Null until the first
   // read succeeds, or when the config does not exist yet:
@@ -607,11 +610,6 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [slipFull, setSlipFull] = useState(false);
-  // The market row open in place, by symbol, showing Yes and
-  // No under it. Tapping the row opens it, tapping it again
-  // closes it. The pick goes on the slip for the duration
-  // selected at the top, and the row never scrolls the page.
-  const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlightAddr = useRef<string | null>(null);
 
@@ -1821,28 +1819,6 @@ export default function App() {
     }
   }
 
-  // Add the current market to the slip, at the live house odds
-  // shown now. Tapping the same pick again removes it, tapping
-  // the opposite side swaps it. One pick per market, at most 7
-  // picks per slip. Multi bets are house only.
-  function addToSlip(side: number): void {
-    if (!market || !house) return;
-    setConfirmedMulti(null);
-    const odds = side === SIDE_YES ? house.yesOdds : house.noOdds;
-    const leg: SlipLeg = {
-      marketAddress: market.address.toBase58(),
-      marketId: Number(marketId),
-      series: series.label,
-      side,
-      asset: assetForSourceId(market.sourceId),
-      odds,
-      thresholdUsd: Number(market.thresholdMicroUsd) / 1000000,
-      closeTs: Number(market.closeTs),
-      question: market.question,
-    };
-    toggleSlipLeg(leg);
-  }
-
   // Put a leg on the slip, or take it off, or swap its side.
   // A tap on a pick already in the slip removes it, a tap on
   // the opposite side swaps it, so neither counts as a new pick
@@ -1898,14 +1874,14 @@ export default function App() {
     return { marketId: Number(id), marketAddress: addr.toBase58(), series: s, closeTs: closeTsFor(s, nowSecs) };
   }
 
-  // Add a pick for a market row straight to the slip, without
-  // selecting the row first. The market address comes from the
-  // row itself, so the pick is for the row tapped, the right
-  // asset, the right duration, and the right side. The odds and
-  // threshold shown are previews from the live price; the
-  // reprice before placement reads the real market from chain,
-  // so the pick is priced right when it is placed. The detail
-  // follows the tap, but the page never scrolls.
+  // Add a pick for a market row straight to the slip. The market
+  // address comes from the row itself, so the pick is for the row
+  // tapped, the right asset, the right duration, and the right
+  // side. The odds and threshold shown are previews from the live
+  // price; the reprice before placement reads the real market from
+  // chain, so the pick is priced right when it is placed. Nothing
+  // is selected by the tap, the row is not tappable, only its Yes
+  // and No buttons do anything.
   function addRowToSlip(symbol: string, side: number): void {
     const odds = rowOdds(symbol);
     const lp = liveByAsset[symbol];
@@ -1924,7 +1900,6 @@ export default function App() {
       question: questionFor(rm.series, thresholdUsd),
     };
     toggleSlipLeg(leg);
-    setAsset(symbol);
   }
 
   function removeSlipLeg(marketAddress: string): void {
@@ -2826,14 +2801,6 @@ export default function App() {
         no: aggregateSideStale(aggBook.no, aggCapUsdc),
       }
     : { yes: false, no: false };
-  const staleSideText =
-    sideStale.yes && sideStale.no
-      ? `Too many bets already on Yes and No for ${marketAsset}.`
-      : sideStale.yes
-        ? `Too many bets already on Yes for ${marketAsset}.`
-        : sideStale.no
-          ? `Too many bets already on No for ${marketAsset}.`
-          : null;
   // Claim only pays a winner, or a refund when no one bet on the
   // winning side. A lost bet claims nothing, so its Claim button
   // stays disabled and never sends a claim transaction.
@@ -3608,7 +3575,7 @@ export default function App() {
           const rowInSlipYes = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_YES) : false;
           const rowInSlipNo = rowRm ? slipLegs.some((l) => l.marketAddress === rowRm.marketAddress && l.side === SIDE_NO) : false;
           return (
-            <div key={row.id} className={`market-row${row.symbol === asset ? ' selected' : ''}${expandedRow === row.symbol ? ' expanded' : ''}`} role="button" tabIndex={0} aria-expanded={expandedRow === row.symbol} onClick={() => { if (odds) setExpandedRow(expandedRow === row.symbol ? null : row.symbol); }} onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && odds) { e.preventDefault(); setExpandedRow(expandedRow === row.symbol ? null : row.symbol); } }}>
+            <div key={row.id} className="market-row">
               <div className="market-name">
                 <strong>{row.symbol}</strong>
                 <span>{row.name}</span>
@@ -3623,12 +3590,6 @@ export default function App() {
               ) : (
                 <span className="coming-soon">Coming soon on chain</span>
               )}
-              {expandedRow === row.symbol && odds && (
-                <div className="market-row-dropdown" onClick={(e) => e.stopPropagation()}>
-                  <button type="button" className="btn" disabled={!!busy || rowStaleYes} onClick={() => addRowToSlip(row.symbol, SIDE_YES)}>{rowInSlipYes ? 'Remove Yes' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" className="btn" disabled={!!busy || rowStaleNo} onClick={() => addRowToSlip(row.symbol, SIDE_NO)}>{rowInSlipNo ? 'Remove No' : `No ${formatOdds(odds.no)}`}</button>
-                </div>
-              )}
             </div>
           );
         })}
@@ -3640,74 +3601,7 @@ export default function App() {
           <p className="market-note">Prices are unavailable right now, showing last known prices.</p>
         )}
       </section>
-      <section className="card" id="market">
-        <h2>Market, {series.label}</h2>
-        <>
-        {!market && (
-          <div>
-            <h3 style={{ marginBottom: 4 }}>{previewQuestion}</h3>
-            <p>Opening price: {previewThreshold !== null ? `$${previewThreshold}` : 'set from the live price when it loads'} · Closes: {formatCloseDateTime(seriesClose)}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
-            {infoOpen('odds') && (
-              <div className="info-panel">
-                <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
-                <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
-                <p>Your odds are locked when you bet.</p>
-              </div>
-            )}
-            <p>{marketError || 'Showing a live preview. The market details will replace this as soon as they load.'}</p>
-            {marketError && (
-              <button className="btn" type="button" onClick={() => loadMarket()}>Retry now</button>
-            )}
-          </div>
-        )}
-        {market && (
-          <div>
-            <h3 style={{ marginBottom: 4 }}>{market.question}</h3>
-            <p>Status: {STATUS_LABEL[market.status] ?? 'Unknown'} · Opening price: {formatThresholdUsd(marketAsset, Number(market.thresholdMicroUsd) / 1000000)} · Closes: {formatCloseDateTime(Number(market.closeTs))}</p>
-            <p>Yes pays {house ? formatOdds(house.yesOdds) : '...'} ({house ? formatImpliedPct(house.yesProb) : '...'}) · No pays {house ? formatOdds(house.noOdds) : '...'} ({house ? formatImpliedPct(house.noProb) : '...'}). <button className="info-btn" type="button" aria-label="How odds and settlement work" aria-expanded={infoOpen('odds')} onClick={() => toggleInfo('odds')}>i</button></p>
-            {infoOpen('odds') && (
-              <div className="info-panel">
-                <p>Settlement: the CoinGecko price at close decides the result. If that price cannot be fetched, the market stays open. After 7 days anyone can cancel it, and bettors get a full refund.</p>
-                <p>Payout: a win pays at most 1000 USDC per bet or slip.</p>
-                <p>Your odds are locked when you bet.</p>
-              </div>
-            )}
-            {market.status === 1 && (
-              <p>Resolved: {market.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(market.resolvedPriceMicroUsd)}.</p>
-            )}
-            {position && (
-              <p>Your bet: {position.side === SIDE_YES ? 'Yes' : 'No'} {baseUnitsToUsdc(position.amountYes + position.amountNo)} USDC{lockedOdds !== null ? ` at ${formatOdds(lockedOdds)} (${formatImpliedPct(impliedProbForOdds(lockedOdds))}), pays ${cappedPayoutFor(positionStakeUsdc, lockedOdds).toFixed(2)} USDC if ${position.side === SIDE_YES ? 'Yes' : 'No'} wins` : ''}{position.claimed ? ' · Claimed' : ''}</p>
-            )}
-          </div>
-        )}
-        </>
-      </section>
 
-      {market !== null && market.status === 0 && (
-        <section className="card" id="bet">
-          <h2>Add to slip <button className="info-btn" type="button" aria-label="How the slip works" aria-expanded={infoOpen('placeBet')} onClick={() => toggleInfo('placeBet')}>i</button></h2>
-          {infoOpen('placeBet') && (
-            <div className="info-panel">
-              <p>Tap Yes or No to put a pick on your slip. One pick places as a single bet, two or more place as one slip, all picks must win.</p>
-              <p>Max bet {HOUSE_MAX_BET_USDC} USDC for one pick, {HOUSE_MAX_BET_LAST_MIN_USDC} USDC in the last {HOUSE_LAST_MIN_SECS} seconds before close. A win pays at most 1000 USDC.</p>
-            </div>
-          )}
-          {staleSideText !== null && (
-            <p>{staleSideText}</p>
-          )}
-          {house && (
-            <div>
-              <button type="button" className="btn" disabled={!!busy || sideStale.yes} onClick={() => addToSlip(SIDE_YES)}>
-                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_YES) ? 'Remove Yes' : `Yes ${formatOdds(house.yesOdds)}`}
-              </button>{' '}
-              <button type="button" className="btn" disabled={!!busy || sideStale.no} onClick={() => addToSlip(SIDE_NO)}>
-                {slipLegs.some((l) => l.marketAddress === market.address.toBase58() && l.side === SIDE_NO) ? 'Remove No' : `No ${formatOdds(house.noOdds)}`}
-              </button>
-            </div>
-          )}
-        </section>
-      )}
 
 
 
@@ -4015,7 +3909,7 @@ export default function App() {
             <a className="footer-brand" href="/">AGORA</a>
             <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
           </div>
-          <nav aria-label="Footer navigation"><a href="#bet">Bet</a><a href="#slip">Bet Slip</a><a href="/profile">Profile</a></nav>
+          <nav aria-label="Footer navigation"><a href="#slip">Bet Slip</a><a href="/profile">Profile</a></nav>
         </div>
         <p className="footer-powered">Data by CoinGecko API. Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
       </footer>
