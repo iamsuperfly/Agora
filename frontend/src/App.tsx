@@ -587,6 +587,10 @@ export default function App() {
   const myMultisInFlight = useRef(false);
   const [multiShareByAddress, setMultiShareByAddress] = useState<Record<string, ShareRow>>({});
   const [multiCashOutConfirm, setMultiCashOutConfirm] = useState<string | null>(null);
+  // Confirm state for a single cash out in My Bets, by market
+  // address, same pattern as the multi one above. Only one
+  // single confirm panel is open at a time.
+  const [singleCashOutConfirm, setSingleCashOutConfirm] = useState<string | null>(null);
   // Registration. Connecting a wallet is temporary, signing in
   // registers the wallet: the wallet signs "Sign in to Agora",
   // no password, no email, no gas. The profile holds the wallet's
@@ -2369,6 +2373,41 @@ export default function App() {
     }
   }
 
+  // After a single cash out from My Bets lands, tell the
+  // server to record it for that bet, with the amount the
+  // page showed when the cash out was confirmed. Same reason
+  // as recordCashOutNow above: without this the saved bet
+  // stays open, and when the market later resolves the
+  // refresh writes it as a full win or a loss. This one takes
+  // the bet itself, not the featured market, because the bet
+  // can be on any asset, not only the featured one.
+  async function recordSingleCashOutNow(
+    bet: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> },
+    amountUsdc: number | null,
+  ): Promise<void> {
+    if (!publicKey) return;
+    const auth = await getAuth();
+    if (!auth) return;
+    try {
+      const [posAddr] = positionPda(bet.market.address, publicKey);
+      const input: BetInput = {
+        market_address: bet.market.address.toBase58(),
+        market_id: bet.row.market_id,
+        asset: bet.row.asset ?? assetForSourceId(bet.market.sourceId),
+        series: bet.row.series,
+        side: bet.position.side,
+        stake_usdc: Number(bet.position.amountYes + bet.position.amountNo) / 1000000,
+        locked_odds_milli: bet.position.lockedOddsMilli > 0 ? bet.position.lockedOddsMilli : null,
+        threshold_usd: Number(bet.market.thresholdMicroUsd) / 1000000,
+        close_ts: Number(bet.market.closeTs),
+      };
+      const saved = await recordCashOut(auth, input, amountUsdc, undefined, posAddr.toBase58());
+      if (!saved) console.error('[Agora] record single cash out failed', bet.market.address.toBase58());
+    } catch (e) {
+      console.error('[Agora] record single cash out failed', e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+
   // Save a multi bet slip that just landed, so My bets can show
   // it from Supabase next time. The legs and the odds are read
   // back from the multi account the program wrote, not from the
@@ -2544,7 +2583,7 @@ export default function App() {
     build: () => Promise<Transaction>,
     targetMarket?: ReturnType<typeof decodeMarket>,
     targetMultiAddress?: string,
-    multiCashOutValue?: number | null,
+    cashOutAmountUsdc?: number | null,
     onConfirmed?: (sig: string) => void,
   ) {
     if (!publicKey) {
@@ -2601,9 +2640,14 @@ export default function App() {
       if (label === 'Cash out' && market) await recordCashOutNow(cashOutValue);
       if (label === 'Cash out multi' && targetMultiAddress) {
         const row = myMultis.find((m) => m.row.multi_address === targetMultiAddress)?.row;
-        if (row) await recordMultiCashOutNow(row, multiCashOutValue ?? null);
+        if (row) await recordMultiCashOutNow(row, cashOutAmountUsdc ?? null);
         setMultiCashOutConfirm(null);
         if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
+      }
+      if (label === 'Cash out bet' && targetMarket) {
+        const found = myBets.find((b) => b.market.address.toBase58() === targetMarket.address.toBase58());
+        if (found) await recordSingleCashOutNow(found, cashOutAmountUsdc ?? null);
+        setSingleCashOutConfirm(null);
       }
       if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
       if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
@@ -3130,6 +3174,72 @@ export default function App() {
             // so its Claim button stays disabled and never sends a
             // claim transaction.
             const prevCanClaim = prev.status === 1 && !prevPos.claimed && prevWon;
+            // Per-bet cash out, 10 Dec 2026: a single bet can be
+            // cashed out from My Bets, on its own asset, not only
+            // from the Cash Out tab, which runs on the featured
+            // market. The value is computed exactly like the Cash
+            // Out tab does, but with this bet's own market: its
+            // own live price, threshold and time left, its own
+            // yes and no liabilities with the bettor's own capped
+            // payout excluded from its side, and the aggregate
+            // book for this asset, siblings from
+            // multiSibAggByAsset plus this market's own
+            // liabilities, same pattern as a multi leg.
+            const prevAsset = assetForSourceId(prev.sourceId);
+            const prevPrice = liveByAsset[prevAsset] ?? null;
+            const prevTimeLeft = Number(prev.closeTs) - nowSecs;
+            const prevThreshold = Number(prev.thresholdMicroUsd) / 1000000;
+            const prevOwnLiability =
+              prevOdds !== null ? cappedPayoutFor(prevStake, prevOdds) : 0;
+            const prevAssetAgg = multiSibAggByAsset[prevAsset] ?? { yes: 0, no: 0 };
+            const prevAggYes = prevAssetAgg.yes + Number(prev.yesLiability) / 1000000;
+            const prevAggNo = prevAssetAgg.no + Number(prev.noLiability) / 1000000;
+            const prevIsStock = tierStocks.some((r) => r.symbol === prevAsset);
+            const prevHouseCashOut =
+              prevPrice !== null && prevTimeLeft > 0
+                ? houseOdds({
+                    livePriceUsd: prevPrice.priceUsd,
+                    thresholdUsd: prevThreshold,
+                    timeLeftSecs: prevTimeLeft,
+                    yesLiabilityUsdc: Math.max(0, Number(prev.yesLiability) / 1000000 - (prevPos.side === SIDE_YES ? prevOwnLiability : 0)),
+                    noLiabilityUsdc: Math.max(0, Number(prev.noLiability) / 1000000 - (prevPos.side === SIDE_NO ? prevOwnLiability : 0)),
+                    aggYesLiabilityUsdc: Math.max(0, prevAggYes - (prevPos.side === SIDE_YES ? prevOwnLiability : 0)),
+                    aggNoLiabilityUsdc: Math.max(0, prevAggNo - (prevPos.side === SIDE_NO ? prevOwnLiability : 0)),
+                    sigmaUsd: sigmaUsdForMarket(prev.sigmaBps, prevAsset, prevIsStock),
+                  })
+                : null;
+            const prevCurrentOdds =
+              prevHouseCashOut !== null
+                ? prevPos.side === SIDE_YES
+                  ? prevHouseCashOut.yesOdds
+                  : prevHouseCashOut.noOdds
+                : null;
+            // Cash out v3, 5 Dec 2026: the keeper posted price
+            // for this bet's asset must be at most 300 seconds
+            // old. Unknown age is stale, cash out pauses and
+            // shows no figure at all, never a stale figure.
+            const prevPriceStale =
+              priceAge[prevAsset] === undefined ||
+              priceAge[prevAsset] === null ||
+              (priceAge[prevAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
+            const prevCashOutValue =
+              !prevPriceStale && prevOdds !== null && prevCurrentOdds !== null
+                ? cashOutFor(prevStake, prevOdds, prevCurrentOdds)
+                : null;
+            const prevCanCashOut =
+              prev.status === 0 &&
+              !prevCashedOut &&
+              !prevPos.claimed &&
+              prevTimeLeft > 0 &&
+              prevCashOutValue !== null &&
+              prevCashOutValue > 0;
+            const prevCashOutPaused =
+              prev.status === 0 &&
+              !prevCashedOut &&
+              !prevPos.claimed &&
+              prevTimeLeft > 0 &&
+              prevOdds !== null &&
+              prevPriceStale;
             return (
               <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
                 <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
@@ -3145,6 +3255,50 @@ export default function App() {
                 )}
                 {prevCanClaim && (
                   <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
+                )}{' '}
+                {prevCashOutPaused && (
+                  <p>Cash out is paused while the price updates, try again in a moment.</p>
+                )}
+                {prevCanCashOut && prevCashOutValue !== null && (
+                  <span>
+                    {!singleCashOutConfirm || singleCashOutConfirm !== prev.address.toBase58() ? (
+                      <button className="btn" disabled={!publicKey || !!busy} onClick={() => setSingleCashOutConfirm(prev.address.toBase58())}>
+                        Cash out for {prevCashOutValue.toFixed(2)} USDC
+                      </button>
+                    ) : (
+                      <span>
+                        <p>Confirm cash out for {prevCashOutValue.toFixed(2)} USDC? Cash out now and that is it, you cannot claim later.</p>
+                        <button
+                          className="btn amber"
+                          disabled={!publicKey || !!busy}
+                          onClick={() => {
+                            run(
+                              'Cash out bet',
+                              async () => {
+                                // Cash out fix, 9 Dec 2026: refresh
+                                // the keeper posted price for this
+                                // bet's asset in the transaction
+                                // right before this cash out, or it
+                                // reads a stale price. Throws on
+                                // failure, so no cash out happens.
+                                await refreshLivePrice(prevAsset);
+                                const tx = new Transaction().add(
+                                  await cashOutIx(publicKey!, prev.address, prevAsset, siblingMarketPdas(prev.creator, row.market_id, nowSecs)),
+                                );
+                                return tx;
+                              },
+                              prev,
+                              undefined,
+                              prevCashOutValue,
+                            );
+                          }}
+                        >
+                          {busy === 'Cash out bet' ? 'Working' : 'Yes, cash out now'}
+                        </button>{' '}
+                        <button className="btn" type="button" disabled={!!busy} onClick={() => setSingleCashOutConfirm(null)}>Keep my bet</button>
+                      </span>
+                    )}
+                  </span>
                 )}{' '}
                 <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow(singleBetImageData(row, prev, prevPos), `single-${row.id}`)}>
                   {slipImageBusy === `single-${row.id}` ? 'Making image...' : 'Slip image'}
