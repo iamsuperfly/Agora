@@ -944,10 +944,16 @@ export default function App() {
   }, [connection, position, market, myMultis]);
 
   // Trust UI, 11 Dec 2026: poll the keeper posted price for
-  // every Top 20 asset every 10 seconds, one batched account
-  // read, so every market row shows a live price age. The age
-  // itself is worked out at render from postedAt and the
-  // ticking clock, so it counts up every second between polls.
+  // every Top 20 asset, one batched account read, so every
+  // market row shows a live price age. The age itself is worked
+  // out at render from postedAt and the ticking clock, so it
+  // counts up every second between polls, and a 30 second poll
+  // is plenty next to the keeper posting every minute. Same
+  // endpoint fallback as the row markets read: the /api/rpc
+  // proxy does not allow getMultipleAccountsInfo, so the read
+  // lands on the public devnet RPC and costs no Helius credits.
+  // A failed poll keeps the last known prices, the ages just
+  // keep counting up, which is the honest number anyway.
   useEffect(() => {
     const symbols = [...new Set([
       'SOL', 'ETH', 'BTC',
@@ -956,16 +962,30 @@ export default function App() {
     ])];
     let stop = false;
     const tick = async () => {
-      const prices = await fetchPostedPrices(symbols, connection);
-      if (!stop) setPostedPrices(prices);
+      for (const url of RPC_ENDPOINTS) {
+        try {
+          const prices = await Promise.race([
+            fetchPostedPrices(symbols, makeConnection(url)),
+            new Promise<never>((_resolve, reject) =>
+              setTimeout(() => reject(new Error('request timed out')), 8_000),
+            ),
+          ]);
+          if (Object.values(prices).some((p) => p !== null)) {
+            if (!stop) setPostedPrices(prices);
+            return;
+          }
+        } catch {
+          // Try the next endpoint.
+        }
+      }
     };
     tick();
-    const t = setInterval(tick, 10_000);
+    const t = setInterval(tick, 30_000);
     return () => {
       stop = true;
       clearInterval(t);
     };
-  }, [connection, tierCrypto, tierStocks]);
+  }, [tierCrypto, tierStocks]);
 
   useEffect(() => {
     livePriceRef.current = livePrice;
