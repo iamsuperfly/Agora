@@ -190,6 +190,41 @@ export async function fetchPostedPriceAge(
   return price ? price.ageSeconds : null;
 }
 
+// Posted prices for many assets in one batched account read, for
+// the trust UI price ages, 11 Dec 2026. One
+// getMultipleAccountsInfo call for every asset, so showing the
+// age on all 40 market rows costs one RPC read per poll, not 40.
+// Null per asset means unknown, treated as stale. postedAt is
+// unix seconds; the age is worked out at render against the
+// ticking clock, so it counts up every second between polls.
+export async function fetchPostedPrices(
+  assets: string[],
+  connection: Connection,
+): Promise<Record<string, { priceUsd: number; postedAt: number } | null>> {
+  const out: Record<string, { priceUsd: number; postedAt: number } | null> = {};
+  if (assets.length === 0) return out;
+  try {
+    const addresses = assets.map((a) => postedPricePda(a)[0]);
+    const infos = await connection.getMultipleAccountsInfo(addresses);
+    assets.forEach((asset, i) => {
+      const info = infos[i];
+      if (!info || info.data.length < 64) {
+        out[asset] = null;
+        return;
+      }
+      const d = new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength);
+      const priceMicro = d.getBigInt64(40, true);
+      const postedAt = Number(d.getBigInt64(56, true));
+      out[asset] = priceMicro > 0n && postedAt > 0
+        ? { priceUsd: Number(priceMicro) / 1_000_000, postedAt }
+        : null;
+    });
+  } catch {
+    for (const asset of assets) out[asset] = null;
+  }
+  return out;
+}
+
 // Tier 1 list, from CoinGecko through /api/coingecko on the same
 // site, so the key stays server side. The browser falls back to
 // the keyless public CoinGecko API on localhost. A row is only

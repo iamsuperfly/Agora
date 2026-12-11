@@ -50,7 +50,7 @@ import {
   tierSiblingIds,
   type Series,
 } from './lib/recurring';
-import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
+import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchPostedPrices, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
@@ -130,6 +130,16 @@ import {
 // on a slower cadence than an on-chain feed, so the window is 5
 // minutes. Same limit as the program, MAX_CASHOUT_PRICE_AGE_SECS.
 const CASHOUT_MAX_PRICE_AGE_SECS = 300;
+
+// Trust UI, 11 Dec 2026: the bettor sees how old the price is
+// before they bet. A price at most 120 seconds old reads fresh,
+// older reads stale, same line the site refresh uses. A bet is
+// never placed on a price older than the program limit, 600
+// seconds: the site fetches a fresh price first, and if the
+// price is still too old it says so plainly and places nothing,
+// instead of letting the bet fail on chain.
+const FRESH_PRICE_MAX_AGE_SECS = 120;
+const BET_MAX_PRICE_AGE_SECS = 600;
 
 // Multi bet reprice, 7 Dec 2026: the page re-checks every leg's
 // live odds before it confirms a slip. The program accepts prices
@@ -297,6 +307,18 @@ function formatTimeLeft(secs: number): string {
   const s = secs % 60;
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+// Price age for the trust UI, 11 Dec 2026: same compact shape
+// as formatTimeLeft, so "updated 12s ago" and "updated 4m 05s
+// ago" read like the rest of the site.
+function formatPriceAge(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  return `${m}m ${String(s % 60).padStart(2, '0')}s`;
 }
 
 // Clock labels, 5 Dec 2026: formatTimeLeft used to return a bare
@@ -544,8 +566,8 @@ export default function App() {
   // have to scroll to the top to see it worked. The panel also
   // holds the slip section open, so the page does not jump to
   // the bottom when the slip clears.
-  const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number } | null>(null);
-  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number; question: string } | null>(null);
+  const [confirmedMulti, setConfirmedMulti] = useState<{ sig: string; legs: number; stake: number; odds: number; payout: number; lockedPrices?: Array<{ asset: string; priceUsd: number; ageSeconds: number }> } | null>(null);
+  const [confirmedSingle, setConfirmedSingle] = useState<{ sig: string; side: number; amount: number; odds: number; payout: number; question: string; lockedPrice?: { asset: string; priceUsd: number; ageSeconds: number } | null } | null>(null);
   // The legs of the multi slip just placed, kept so the shareable
   // slip image can show the placed bets, not only the totals.
   const [confirmedMultiLegs, setConfirmedMultiLegs] = useState<SlipLeg[] | null>(null);
@@ -566,6 +588,11 @@ export default function App() {
   // one. Null or missing means unknown, treated as stale, cash
   // out pauses.
   const [priceAge, setPriceAge] = useState<Record<string, number | null>>({});
+  // Trust UI, 11 Dec 2026: keeper posted price and its post time
+  // for every Top 20 asset, polled in one batched read, so each
+  // market row can show how old its price is. Null means the
+  // price could not be read, shown as stale, never as fresh.
+  const [postedPrices, setPostedPrices] = useState<Record<string, { priceUsd: number; postedAt: number } | null>>({});
   // Cash out v3, 5 Dec 2026: the slip re-priced at confirm time
   // with fresh CoinGecko prices, one per leg, read from the chain.
   // The preview odds from when legs were added go stale, and the
@@ -915,6 +942,30 @@ export default function App() {
       clearInterval(t);
     };
   }, [connection, position, market, myMultis]);
+
+  // Trust UI, 11 Dec 2026: poll the keeper posted price for
+  // every Top 20 asset every 10 seconds, one batched account
+  // read, so every market row shows a live price age. The age
+  // itself is worked out at render from postedAt and the
+  // ticking clock, so it counts up every second between polls.
+  useEffect(() => {
+    const symbols = [...new Set([
+      'SOL', 'ETH', 'BTC',
+      ...tierCrypto.map((r) => r.symbol),
+      ...tierStocks.map((r) => r.symbol),
+    ])];
+    let stop = false;
+    const tick = async () => {
+      const prices = await fetchPostedPrices(symbols, connection);
+      if (!stop) setPostedPrices(prices);
+    };
+    tick();
+    const t = setInterval(tick, 10_000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [connection, tierCrypto, tierStocks]);
 
   useEffect(() => {
     livePriceRef.current = livePrice;
@@ -2101,6 +2152,52 @@ export default function App() {
     }
   }
 
+  // Trust UI, 11 Dec 2026: age in seconds of the keeper posted
+  // price for one asset, from the last poll, counted up against
+  // the ticking clock so the row age moves every second. Null
+  // means unknown, treated as stale everywhere it is shown.
+  function postedAgeSecs(symbol: string): number | null {
+    const posted = postedPrices[symbol];
+    if (!posted) return null;
+    return Math.max(0, nowSecs - posted.postedAt);
+  }
+
+  // Trust UI, 11 Dec 2026: before a bet is placed, say plainly
+  // when a leg price is stale while the fresh price is fetched,
+  // then read the price back and refuse to place on anything
+  // older than the program limit. The bettor sees a plain
+  // message, never an on-chain stale price failure. Returns the
+  // price each leg locked at, for the confirmation panel, so
+  // the bettor can see the exact price their odds came from.
+  async function refreshLegPricesOrBlock(
+    legAssets: string[],
+  ): Promise<Array<{ asset: string; priceUsd: number; ageSeconds: number }>> {
+    const unique = [...new Set(legAssets)];
+    const stale = unique
+      .map((a) => ({ asset: a, age: postedAgeSecs(a) }))
+      .filter((x) => x.age === null || x.age > FRESH_PRICE_MAX_AGE_SECS);
+    if (stale.length > 0) {
+      const first = stale[0];
+      setNotice(first.age === null
+        ? `The ${first.asset} price age is unknown. Fetching a fresh price, one moment.`
+        : `The ${first.asset} price is ${formatPriceAge(first.age)} old. Fetching a fresh price, one moment.`);
+    }
+    for (const a of unique) {
+      await refreshLivePrice(a);
+    }
+    const locked: Array<{ asset: string; priceUsd: number; ageSeconds: number }> = [];
+    for (const a of unique) {
+      const posted = await fetchPostedPrice(a, connection);
+      if (!posted || posted.ageSeconds > BET_MAX_PRICE_AGE_SECS) {
+        throw new Error(posted
+          ? `The ${a} price is still ${formatPriceAge(posted.ageSeconds)} old, so this bet was not placed. Try again in a moment.`
+          : `The ${a} price could not be read, so this bet was not placed. Try again in a moment.`);
+      }
+      locked.push({ asset: a, priceUsd: posted.priceUsd, ageSeconds: posted.ageSeconds });
+    }
+    return locked;
+  }
+
   // Place the one pick on the slip as a single bet, 10 Dec 2026.
   // The slip is one place to place a bet now: one pick places as
   // a single, two or more place as one slip. The single bet reads
@@ -2120,13 +2217,18 @@ export default function App() {
     if (stake < MULTI_MIN_STAKE_USDC || Math.round(stake * 100) > Math.round(slipSingleMaxStake * 100)) return;
     placedSingle.current = { leg, stake };
     const payout = cappedPayoutFor(stake, leg.odds);
+    let lockedPrice: { asset: string; priceUsd: number; ageSeconds: number } | null = null;
     run('Place bet', async () => {
       // Bet path fix, settlement item 2: refresh the keeper
       // posted price in the transaction right before this bet,
       // or the bet fails with PostedPriceTooOld when the account
-      // still holds a close price. Throws on failure, so run()
-      // shows the plain error and no bet is placed.
-      await refreshLivePrice(leg.asset ?? 'SOL');
+      // still holds a close price. Trust UI, 11 Dec 2026: the
+      // refresh says plainly when the price was stale, blocks
+      // the bet if the price is still too old, and hands back
+      // the exact price the odds locked at. Throws on failure,
+      // so run() shows the plain error and no bet is placed.
+      const locked = await refreshLegPricesOrBlock([leg.asset ?? 'SOL']);
+      lockedPrice = locked[0] ?? null;
       const tx = new Transaction().add(
         await placeBetIx(
           publicKey!,
@@ -2146,6 +2248,7 @@ export default function App() {
         odds: leg.odds,
         payout,
         question: leg.question,
+        lockedPrice,
       });
       setConfirmedMulti(null);
     });
@@ -2576,6 +2679,12 @@ export default function App() {
   // not covering the capped payout, 24 is over the max bet.
   function plainTxError(err: unknown): string {
     const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
+    // Trust UI, 11 Dec 2026: our own plain stale price messages
+    // pass through as written, they already say what happened
+    // and what to do next.
+    if (err instanceof Error && /was not placed|could not be refreshed/.test(err.message)) {
+      return err.message;
+    }
     if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
       return 'That bet would pay more than the payout limit allows on that market. Try a smaller stake, a different pick, or a longer market.';
     }
@@ -3703,7 +3812,11 @@ export default function App() {
           <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>
         ))}
         <span className="live-line">
-          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}</> : (priceError || 'Loading live price')}
+          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}{(() => {
+            const age = postedAgeSecs(asset);
+            const fresh = age !== null && age <= FRESH_PRICE_MAX_AGE_SECS;
+            return <> · <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>{age === null ? 'price age unknown' : `updated ${formatPriceAge(age)} ago`}</span></>;
+          })()}</> : (priceError || 'Loading live price')}
         </span>
       </nav>
 
@@ -3832,7 +3945,22 @@ export default function App() {
                 <strong>{row.symbol}</strong>
                 <span>{row.name}</span>
               </div>
-              <div className="market-price">{row.priceUsd !== null ? `$${row.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Price unavailable'}</div>
+              <div className="market-price">
+                {row.priceUsd !== null ? `$${row.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Price unavailable'}
+                {(() => {
+                  // Trust UI, 11 Dec 2026: the price age under
+                  // every row price, fresh at 120 seconds or
+                  // younger, stale when older or unknown, so a
+                  // stale market is obvious before a bet.
+                  const age = postedAgeSecs(row.symbol);
+                  const fresh = age !== null && age <= FRESH_PRICE_MAX_AGE_SECS;
+                  return (
+                    <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>
+                      {age === null ? 'price age unknown' : `updated ${formatPriceAge(age)} ago`}
+                    </span>
+                  );
+                })()}
+              </div>
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
               {odds ? (
                 <>
@@ -3881,6 +4009,9 @@ export default function App() {
         {confirmedMulti && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            {confirmedMulti.lockedPrices && confirmedMulti.lockedPrices.length > 0 && (
+              <p>Odds locked at {confirmedMulti.lockedPrices.map((p) => `${p.asset} $${p.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (price ${formatPriceAge(p.ageSeconds)} old)`).join(' · ')}.</p>
+            )}
             <button className="btn" type="button" disabled={slipImageBusy !== null || !confirmedMultiLegs} onClick={() => {
               if (!confirmedMultiLegs) return;
               void shareSlipImageNow({
@@ -3903,6 +4034,9 @@ export default function App() {
         {confirmedSingle && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            {confirmedSingle.lockedPrice && (
+              <p>Odds locked at {confirmedSingle.lockedPrice.asset} ${confirmedSingle.lockedPrice.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}, price {formatPriceAge(confirmedSingle.lockedPrice.ageSeconds)} old.</p>
+            )}
             <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow({
               legs: [{ question: confirmedSingle.question, side: confirmedSingle.side === SIDE_YES ? 'Yes' : 'No', odds: confirmedSingle.odds }],
               stakeUsdc: confirmedSingle.amount,
@@ -3993,16 +4127,20 @@ export default function App() {
                     const confirmOdds = slipReprice && !slipReprice.stale ? slipReprice.combined : slipCombined;
                     const confirmLegs = liveSlipLegs.length;
                     const confirmStake = multiStakeNum;
+                    let lockedPrices: Array<{ asset: string; priceUsd: number; ageSeconds: number }> = [];
                     run('Place multi bet', async () => {
                       // Bet path fix, settlement item 2, same as
                       // a single: refresh the keeper posted price
                       // for every leg asset in the transaction
                       // right before this slip, or a leg fails
-                      // with PostedPriceTooOld. Throws on failure,
-                      // so no slip is placed on a stale price.
-                      for (const legAsset of [...new Set(liveSlipLegs.map((l) => l.asset ?? 'SOL'))]) {
-                        await refreshLivePrice(legAsset);
-                      }
+                      // with PostedPriceTooOld. Trust UI, 11 Dec
+                      // 2026: the refresh says plainly when a leg
+                      // price was stale, blocks the slip if any
+                      // price is still too old, and hands back the
+                      // exact price each leg locked at. Throws on
+                      // failure, so no slip is placed on a stale
+                      // price.
+                      lockedPrices = await refreshLegPricesOrBlock(liveSlipLegs.map((l) => l.asset ?? 'SOL'));
                       const tx = new Transaction().add(
                         await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs, siblings),
                       );
@@ -4014,6 +4152,7 @@ export default function App() {
                         stake: confirmStake,
                         odds: confirmOdds,
                         payout: Math.min(confirmStake * confirmOdds, MULTI_MAX_PAYOUT_USDC),
+                        lockedPrices,
                       });
                       setConfirmedMultiLegs(liveSlipLegs);
                       setConfirmedSingle(null);
@@ -4049,7 +4188,7 @@ export default function App() {
       {cashOutPaused && (
         <section className="card" id="cashout">
           <h2>Cash out</h2>
-          <p>Cash out is paused while the price updates, try again in a moment.</p>
+          <p>Cash out is paused while the price updates{typeof priceAge[marketAsset] === 'number' ? `, the ${marketAsset} price is ${formatPriceAge(priceAge[marketAsset] as number)} old` : ''}, try again in a moment.</p>
         </section>
       )}
 
