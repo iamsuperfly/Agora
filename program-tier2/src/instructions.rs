@@ -1,10 +1,12 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Nine instructions: InitVault, FundVault, CreateMarket,
-//! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig.
+//! Ten instructions: InitVault, FundVault, CreateMarket,
+//! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
+//! SetRecorderGrace.
 //! Borsh enum, one byte discriminant in declaration order:
 //! InitVault 0, FundVault 1, CreateMarket 2, PlaceBet 3,
-//! Resolve 4, Claim 5, Void 6, InitConfig 7, UpdateConfig 8.
+//! Resolve 4, Claim 5, Void 6, InitConfig 7, UpdateConfig 8,
+//! SetRecorderGrace 9.
 //! The config instructions were appended so the original
 //! discriminants never move.
 //! Account order for each instruction is documented on the enum
@@ -42,8 +44,9 @@ use solana_program::{
 
 use crate::errors::Tier2Error;
 use crate::state::{
-    is_accepted_usdc_mint, keeper_pubkey, pool_fees, seed_vault_pda, split_seed,
-    void_refund, winner_payout, winning_side, Config, Market, Position, CONFIG_LEN,
+    is_accepted_usdc_mint, keeper_pubkey, pool_fees, recorder_authorized,
+    seed_vault_pda, split_seed, void_allowed, void_refund, winner_payout,
+    winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
     CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
     MIN_BET_BASE, POSITION_LEN, SEED_VAULT_SEED, SIDE_NO, SIDE_YES, STATUS_OPEN,
     STATUS_RESOLVED, STATUS_VOID, VAULT_SEED,
@@ -76,7 +79,11 @@ pub enum Tier2Instruction {
     /// Accounts: creator (signer, payer), house wallet (fee
     /// destination), config PDA, market PDA, market vault PDA,
     /// house position PDA, seed vault PDA, USDC mint, token
-    /// program, system program, rent.
+    /// program, system program, rent, recorder (signer). The
+    /// recorder held in config must co-sign: the API signs
+    /// only after the token checks pass, so a market created
+    /// by calling the program directly cannot exist and can
+    /// never lock bettor funds unsettled.
     CreateMarket {
         market_id: u64,
         token_mint: Pubkey,
@@ -109,9 +116,14 @@ pub enum Tier2Instruction {
     /// program.
     Claim,
     /// Void an open market: token rugged, liquidity collapsed
-    /// or price feed dead. Keeper only. No fee. Every position
-    /// then claims its full stake back. No args.
-    /// Accounts: keeper (signer), market PDA.
+    /// or price feed dead. Keeper may void at any time. Anyone
+    /// else may void once the market is past close plus the
+    /// grace window held in config, so a market the keeper
+    /// never settles can never lock bettor funds. No fee.
+    /// Every position then claims its full stake back, house
+    /// seed included. No args.
+    /// Accounts: signer, market PDA, config PDA (required for
+    /// a non-keeper signer, optional for the keeper).
     Void,
     /// Create the config account holding the creator fee,
     /// house seed amount and market duration. Keeper only,
@@ -137,6 +149,18 @@ pub enum Tier2Instruction {
         creator_fee_lamports: u64,
         seed_base: u64,
         duration_secs: i64,
+    },
+    /// Set the recorder pubkey and permissionless void grace
+    /// window. Admin only. A default recorder keeps the
+    /// current recorder, a grace of 0 keeps the current
+    /// grace, same convention as UpdateConfig. Migrates a
+    /// 97 byte config account to 121 bytes, admin pays the
+    /// extra rent. Args: recorder pubkey, grace in seconds.
+    /// Accounts: admin (signer, payer), config PDA, system
+    /// program.
+    SetRecorderGrace {
+        recorder: Pubkey,
+        void_grace_secs: i64,
     },
 }
 
@@ -193,6 +217,10 @@ pub fn process_instruction(
             seed_base,
             duration_secs,
         ),
+        Tier2Instruction::SetRecorderGrace {
+            recorder,
+            void_grace_secs,
+        } => set_recorder_grace(program_id, accounts, recorder, void_grace_secs),
     }
 }
 
@@ -252,18 +280,44 @@ fn load_config(
         return Err(Tier2Error::ConfigNotInitialized.into());
     }
     let data = account.try_borrow_data()?;
-    if data.len() < CONFIG_LEN {
+    if data.len() < CONFIG_LEN_V1 {
         return Err(Tier2Error::ConfigNotInitialized.into());
     }
-    let config = Config::try_from_slice(&data[..CONFIG_LEN])
+    if data[0..8] != Config::DISCRIMINATOR {
+        return Err(Tier2Error::ConfigNotInitialized.into());
+    }
+    if data.len() >= CONFIG_LEN {
+        let config = Config::try_from_slice(&data[..CONFIG_LEN])
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        return Ok(config);
+    }
+    // V1 account, 97 bytes, no recorder or grace yet. Parse
+    // the shared fields, recorder unset and grace zero, so
+    // creation fails closed until SetRecorderGrace migrates.
+    let admin = Pubkey::try_from(&data[8..40])
         .map_err(|_| ProgramError::InvalidAccountData)?;
-    if config.discriminator != Config::DISCRIMINATOR {
-        return Err(Tier2Error::ConfigNotInitialized.into());
-    }
-    Ok(config)
+    let creator_fee_lamports =
+        u64::from_le_bytes(data[40..48].try_into().unwrap());
+    let seed_base = u64::from_le_bytes(data[48..56].try_into().unwrap());
+    let duration_secs =
+        i64::from_le_bytes(data[56..64].try_into().unwrap());
+    Ok(Config::new(
+        admin,
+        creator_fee_lamports,
+        seed_base,
+        duration_secs,
+        data[64],
+        0,
+        Pubkey::default(),
+    ))
 }
 
 fn save_config(account: &AccountInfo, config: &Config) -> ProgramResult {
+    if account.data_len() < CONFIG_LEN {
+        // V1 account not migrated yet. Refuse rather than
+        // truncate recorder and grace away.
+        return Err(Tier2Error::ConfigNotInitialized.into());
+    }
     let mut data = account.try_borrow_mut_data()?;
     config
         .serialize(&mut &mut data[..CONFIG_LEN])
@@ -504,6 +558,11 @@ fn create_market(
     let token_program = next_account_info(iter)?;
     let system_program = next_account_info(iter)?;
     let _rent_account = next_account_info(iter)?;
+    // Recorder gate: trailing signer account, required. A
+    // direct caller with no recorder signature is refused
+    // here, before any account is created or fee moves.
+    let recorder_account = next_account_info(iter)
+        .map_err(|_| ProgramError::from(Tier2Error::NotRecorder))?;
 
     if !creator.is_signer {
         return Err(Tier2Error::Unauthorized.into());
@@ -519,6 +578,12 @@ fn create_market(
     // positive, so a market can never draw seed for a token
     // fee or close before it opens.
     let config = load_config(program_id, config_account)?;
+    if config.recorder == Pubkey::default() {
+        return Err(Tier2Error::RecorderNotSet.into());
+    }
+    if !recorder_authorized(&config.recorder, recorder_account.key, recorder_account.is_signer) {
+        return Err(Tier2Error::NotRecorder.into());
+    }
     let seed_base = config.seed_base;
     let creator_fee_lamports = config.creator_fee_lamports;
     let duration_secs = config.duration_secs;
@@ -723,6 +788,8 @@ fn init_config(
         seed_base,
         duration_secs,
         bump,
+        0,
+        Pubkey::default(),
     );
     save_config(config_account, &config)?;
     msg!(
@@ -759,6 +826,62 @@ fn update_config(
         config.creator_fee_lamports,
         config.seed_base,
         config.duration_secs
+    );
+    Ok(())
+}
+
+fn set_recorder_grace(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    recorder: Pubkey,
+    void_grace_secs: i64,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+
+    if !admin.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    if void_grace_secs < 0 {
+        return Err(Tier2Error::InvalidAmount.into());
+    }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin {
+        return Err(Tier2Error::NotAdmin.into());
+    }
+    if recorder != Pubkey::default() {
+        config.recorder = recorder;
+    }
+    if void_grace_secs != 0 {
+        config.void_grace_secs = void_grace_secs;
+    }
+    // Migrate a V1 config account: top up rent, then realloc.
+    if config_account.data_len() < CONFIG_LEN {
+        let rent = Rent::get()?;
+        let needed = rent.minimum_balance(CONFIG_LEN);
+        if config_account.lamports() < needed {
+            invoke(
+                &system_instruction::transfer(
+                    admin.key,
+                    config_account.key,
+                    needed - config_account.lamports(),
+                ),
+                &[
+                    admin.clone(),
+                    config_account.clone(),
+                    system_program.clone(),
+                ],
+            )?;
+        }
+        config_account.realloc(CONFIG_LEN, false)?;
+    }
+    save_config(config_account, &config)?;
+    msg!(
+        "Tier 2 recorder and grace set: recorder {}, void grace {} seconds",
+        config.recorder,
+        config.void_grace_secs
     );
     Ok(())
 }
@@ -1068,10 +1191,13 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
 
 fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let iter = &mut accounts.iter();
-    let keeper = next_account_info(iter)?;
+    let signer = next_account_info(iter)?;
     let market_account = next_account_info(iter)?;
+    let config_account = next_account_info(iter).ok();
 
-    check_keeper(keeper)?;
+    if !signer.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
     let mut market = load_market(market_account)?;
     let (market_pda, _bump) = Market::market_pda(program_id, market.market_id);
     if market_pda != *market_account.key {
@@ -1079,6 +1205,23 @@ fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     if market.status != STATUS_OPEN {
         return Err(Tier2Error::MarketNotOpen.into());
+    }
+    let is_keeper = *signer.key == keeper_pubkey();
+    if !is_keeper {
+        // Permissionless path: config holds the grace window,
+        // never a hardcoded number. Before close plus grace
+        // a stranger is refused, keeper rules unchanged.
+        let config_account = config_account.ok_or(Tier2Error::VoidTooEarly)?;
+        let config = load_config(program_id, config_account)?;
+        let clock = Clock::get()?;
+        if !void_allowed(
+            clock.unix_timestamp,
+            market.close_ts,
+            config.void_grace_secs,
+            false,
+        ) {
+            return Err(Tier2Error::VoidTooEarly.into());
+        }
     }
     let clock = Clock::get()?;
     market.status = STATUS_VOID;
@@ -1136,6 +1279,13 @@ mod tests {
                     duration_secs: 0,
                 },
                 8,
+            ),
+            (
+                Tier2Instruction::SetRecorderGrace {
+                    recorder: Pubkey::default(),
+                    void_grace_secs: 3_600,
+                },
+                9,
             ),
         ];
         for (instruction, expected) in cases {

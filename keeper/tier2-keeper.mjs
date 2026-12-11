@@ -6,11 +6,13 @@
 // One pass per run, then exit. Schedule it every 5 minutes.
 //
 // Safety rule, agreed 11 Dec 2026: the keeper only settles
-// markets recorded in Supabase user_markets. A market created
-// by calling the program directly, bypassing the token check
-// API, is never settled here, so the check rules (CoinGecko
-// listed, liquidity, volume, GT score, authorities revoked)
-// cannot be dodged by skipping the site.
+// markets recorded in Supabase user_markets. Creation now
+// also requires the recorder signature held in program
+// config, given by the API only after the token checks pass,
+// so a market created by calling the program directly cannot
+// exist. If a recorded market is still unresolved after
+// close plus the grace window in config, anyone can void it
+// on chain and every stake refunds, so funds never lock.
 //
 // Close price: the live CoinGecko price read at or after close,
 // same pattern as the Tier 1 keeper. The program compares it
@@ -440,6 +442,10 @@ function housePositionPda(marketAddress) {
   )[0];
 }
 
+function configPda() {
+  return PublicKey.findProgramAddressSync([Buffer.from('t2config')], PROGRAM_ID)[0];
+}
+
 function seedVaultPda() {
   return PublicKey.findProgramAddressSync([Buffer.from('t2seedvault')], PROGRAM_ID)[0];
 }
@@ -471,6 +477,7 @@ function voidIx(keeper, marketAddress) {
     keys: [
       { pubkey: keeper.publicKey, isSigner: true, isWritable: true },
       { pubkey: marketAddress, isSigner: false, isWritable: true },
+      { pubkey: configPda(), isSigner: false, isWritable: false },
     ],
     data: Buffer.from([6]),
   });

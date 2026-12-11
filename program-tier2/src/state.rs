@@ -20,7 +20,10 @@ pub const MARKET_LEN: usize = 220;
 /// Borsh size of a Position account. See the offset table below.
 pub const POSITION_LEN: usize = 104;
 /// Borsh size of the Config account. See the offset table below.
-pub const CONFIG_LEN: usize = 97;
+pub const CONFIG_LEN: usize = 121;
+/// Config size before recorder and grace were added. Old
+/// accounts are migrated by SetRecorderGrace realloc.
+pub const CONFIG_LEN_V1: usize = 97;
 
 /// Devnet USDC mint (Circle), 6 decimals.
 pub const USDC_MINT_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
@@ -214,13 +217,16 @@ impl Position {
 }
 
 
-/// Config account, 97 bytes Borsh. One per program, PDA seeds
-/// ["t2config"]. Holds the creator fee, the house seed amount
-/// and the market duration so CreateMarket reads all three from
-/// chain state set by the admin, never from the caller and
-/// never from hardcoded constants that rot when the SOL price
-/// moves or testing needs a short market. The keeper updates
-/// the values through UpdateConfig as needed.
+/// Config account, 121 bytes Borsh. One per program, PDA seeds
+/// ["t2config"]. Holds the creator fee, the house seed amount,
+/// the market duration, the permissionless void grace window
+/// and the recorder pubkey so CreateMarket and Void read them
+/// from chain state set by the admin, never from the caller
+/// and never from hardcoded constants that rot when the SOL
+/// price moves or testing needs a short market. The keeper
+/// updates values through UpdateConfig and SetRecorderGrace.
+/// Accounts created before recorder and grace existed are 97
+/// bytes; SetRecorderGrace reallocs them to 121.
 ///
 /// Offset table (all integers little endian):
 ///   0    discriminator          [u8; 8]  "AGT2CFG\0"
@@ -229,8 +235,11 @@ impl Position {
 ///   48   seed_base              u64      house seed, USDC base
 ///   56   duration_secs          i64      market length, seconds
 ///   64   bump                   u8       config PDA bump
-///   65   reserved               [u8; 32]
-/// Total: 97.
+///   65   void_grace_secs        i64      anyone can void after
+///                                        close plus this
+///   73   recorder               Pubkey   must co-sign creation
+///   105  reserved               [u8; 16]
+/// Total: 121.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub discriminator: [u8; 8],
@@ -239,7 +248,9 @@ pub struct Config {
     pub seed_base: u64,
     pub duration_secs: i64,
     pub bump: u8,
-    pub reserved: [u8; 32],
+    pub void_grace_secs: i64,
+    pub recorder: Pubkey,
+    pub reserved: [u8; 16],
 }
 
 impl Config {
@@ -251,6 +262,8 @@ impl Config {
         seed_base: u64,
         duration_secs: i64,
         bump: u8,
+        void_grace_secs: i64,
+        recorder: Pubkey,
     ) -> Self {
         Self {
             discriminator: Self::DISCRIMINATOR,
@@ -259,7 +272,9 @@ impl Config {
             seed_base,
             duration_secs,
             bump,
-            reserved: [0u8; 32],
+            void_grace_secs,
+            recorder,
+            reserved: [0u8; 16],
         }
     }
 
@@ -287,6 +302,34 @@ impl Config {
             self.duration_secs = duration_secs;
         }
     }
+}
+
+/// Who may void an open market. The keeper may void at any
+/// time (rug, dead feed). Anyone else may void only once the
+/// market is past close plus the grace window held in config,
+/// so a market the keeper never settles can never lock bettor
+/// funds. A grace of zero or less means permissionless void
+/// is not configured yet and strangers can never void.
+pub fn void_allowed(now_ts: i64, close_ts: i64, void_grace_secs: i64, is_keeper: bool) -> bool {
+    if is_keeper {
+        return true;
+    }
+    if void_grace_secs <= 0 {
+        return false;
+    }
+    match close_ts.checked_add(void_grace_secs) {
+        Some(deadline) => now_ts >= deadline,
+        None => false,
+    }
+}
+
+/// Recorder gate for CreateMarket: the recorder held in config
+/// must be set, must be the account passed, and must have
+/// signed. The API co-signs only after the token checks pass,
+/// so a market created by calling the program directly, with
+/// no recorder signature, cannot exist.
+pub fn recorder_authorized(config_recorder: &Pubkey, signer: &Pubkey, is_signer: bool) -> bool {
+    *config_recorder != Pubkey::default() && is_signer && signer == config_recorder
 }
 
 /// Seed vault PDA. The token account lives at this address and
@@ -395,8 +438,8 @@ mod tests {
     }
 
     #[test]
-    fn config_layout_size_is_97() {
-        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254);
+    fn config_layout_size_is_121() {
+        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254, 3_600, Pubkey::default());
         let bytes = borsh::to_vec(&config).unwrap();
         assert_eq!(bytes.len(), CONFIG_LEN);
         assert_eq!(&bytes[0..8], b"AGT2CFG\0");
@@ -414,11 +457,45 @@ mod tests {
             86_400
         );
         assert_eq!(bytes[64], 254);
+        assert_eq!(
+            i64::from_le_bytes(bytes[65..73].try_into().unwrap()),
+            3_600
+        );
+        assert_eq!(&bytes[73..105], Pubkey::default().as_ref());
+    }
+
+    #[test]
+    fn void_grace_rules() {
+        let close = 1_000_000;
+        let grace = 3_600;
+        // Keeper voids any time, rug or dead feed.
+        assert!(void_allowed(close - 10, close, grace, true));
+        // Stranger before close plus grace is refused.
+        assert!(!void_allowed(close, close, grace, false));
+        assert!(!void_allowed(close + grace - 1, close, grace, false));
+        // Stranger at and after close plus grace succeeds.
+        assert!(void_allowed(close + grace, close, grace, false));
+        assert!(void_allowed(close + grace + 999_999, close, grace, false));
+        // Grace not configured: strangers never void.
+        assert!(!void_allowed(close + 999_999, close, 0, false));
+    }
+
+    #[test]
+    fn recorder_gate_rules() {
+        let recorder = Pubkey::new_unique();
+        let stranger = Pubkey::new_unique();
+        assert!(recorder_authorized(&recorder, &recorder, true));
+        // Recorder account passed but did not sign.
+        assert!(!recorder_authorized(&recorder, &recorder, false));
+        // Wrong signer.
+        assert!(!recorder_authorized(&recorder, &stranger, true));
+        // Recorder not set in config: creation fails closed.
+        assert!(!recorder_authorized(&Pubkey::default(), &stranger, true));
     }
 
     #[test]
     fn config_update_zero_keeps_current_values() {
-        let mut config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254);
+        let mut config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254, 3_600, Pubkey::default());
         // Both zero: nothing moves.
         config.apply_update(0, 0, 0);
         assert_eq!(config.creator_fee_lamports, 1_000_000_000);
@@ -441,7 +518,7 @@ mod tests {
         // the fee transfer is config.creator_fee_lamports and
         // the seed moved and split is config.seed_base. There
         // is no caller supplied amount left to influence either.
-        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_001, 86_400, 254);
+        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_001, 86_400, 254, 3_600, Pubkey::default());
         assert_eq!(config.creator_fee_lamports, 1_000_000_000);
         let (yes_half, no_half) = split_seed(config.seed_base);
         assert_eq!((yes_half, no_half), (28_800_001, 28_800_000));

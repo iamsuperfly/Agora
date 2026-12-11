@@ -1,8 +1,8 @@
 # Agora, Solana Prediction Market
 
-### Bet Yes or No on the top 40 assets, or create your own market on any Solana memecoin that passes the safety checks. One slip, one tap, the oracle settles it.
+### Twenty tokenized equities, 30 minute Yes or No markets settling every half hour. Any asset CoinGecko knows becomes a market, which is the long tail this track is named after.
 
-**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a Solana memecoin by pasting its contract address. An automated keeper posts the CoinGecko close price and the program only accepts a price stamped inside close to close plus 300 seconds, so nobody resolves by hand. No AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+**A Yes or No USDC prediction market built on Solana, led by stocks.** Twenty tokenized equities, ranked by tokenized market cap on CoinGecko's RWA endpoint, run 30 minute markets that settle every half hour, next to the top 20 crypto. CoinGecko is load-bearing: its ranking decides which assets get markets, with no hardcoded list. Pick 30m, 1h, 4h or 1d and bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a Solana memecoin by pasting its contract address. An automated keeper posts the CoinGecko close price and the program only accepts a price stamped inside close to close plus 300 seconds, so nobody resolves by hand. No AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -40,6 +40,10 @@ Data by CoinGecko API.
 
 ## The 60-second pitch
 
+Twenty tokenized equities run 30 minute Yes or No markets on Agora, settling every half hour. Stocks are the best asset here: familiar names, a price anyone can check, and a fresh market every half hour. The twenty come from CoinGecko's RWA endpoint, ranked by tokenized market cap. CoinGecko is load-bearing: its ranking decides which equities get markets, so when the ranking changes, the markets change with it. No hardcoded list.
+
+Any asset CoinGecko knows becomes a market, which is the long tail this track is named after.
+
 Prediction markets today list what the platform chooses. Short crypto markets exist, but only on assets a big platform picks, and they trade like order books. If your token is not listed, your market does not exist. Creating one yourself means finding liquidity, setting odds, and trusting someone to resolve it by hand.
 
 Agora is built differently. It is a betting slip for prices.
@@ -52,7 +56,7 @@ Every day, the top 20 crypto and top 20 stocks come straight from CoinGecko. No 
 
 No liquidity hunt: Agora takes the other side of every bet, so a market works with one bettor, no AMM, no waiting for a counterparty.
 
-And Long Tail covers the rest. Paste a Solana memecoin contract address, Agora checks it against CoinGecko onchain data, you sign once, and a 24 hour Yes or No pool market goes live. Creators earn 0.5 percent of the pool and risk nothing beyond the creation fee.
+Long Tail is the infrastructure for everything after the head. Paste a Solana memecoin contract address, Agora checks it against CoinGecko onchain data, creation requires the Agora recorder signature after the checks pass, you sign once, and a 24 hour Yes or No pool market goes live. Creators earn 0.5 percent of the pool and risk nothing beyond the creation fee. If a market is still unresolved after close plus the grace window in config, anyone can void it and everyone gets a full refund.
 
 Top 20 for the head. Long Tail for everything else. Solana makes it practical: fees are tiny and settlement is fast.
 ---
@@ -139,14 +143,14 @@ The price must be fresh. The program requires the price to be at most 300 second
 
 ## Long Tail, user-created markets
 
-Tier 1 is the head: top 20 crypto, top 20 stocks. Long Tail is everything after that. Anyone can create a 24 hour pool market on a Solana memecoin, and the market page, betting and settlement work the same for every token.
+Long Tail is market infrastructure for the assets after the head. Tier 1 is the head: top 20 crypto, top 20 stocks. Long Tail is everything after that, because any asset CoinGecko knows becomes a market, which is the long tail this track is named after. Anyone can create a 24 hour pool market on a Solana memecoin, and the market page, betting and settlement work the same for every token. Creation is gated by the Agora recorder: after the safety checks pass, creation requires the Agora recorder signature, so a market cannot be created by calling the program directly and skipping the checks. Settlement is automated, and if a market is still unresolved after close plus the grace window in config, anyone can void it and everyone gets a full refund.
 
-- **Create**, paste the contract address in the Long Tail tab. Agora checks the token, you sign once, the market goes live. The creator chooses nothing else: name, logo, live price, starting price and duration all come from Agora, so a creator cannot rig their own market.
+- **Create**, paste the contract address in the Long Tail tab. Agora checks the token, the Agora recorder signs after the checks pass, you sign once, the market goes live. The creator chooses nothing else: name, logo, live price, starting price and duration all come from Agora, so a creator cannot rig their own market.
 - **Safety checks**, all from CoinGecko onchain data plus the mint account on chain: listed on CoinGecko, DEX liquidity at least 50,000 USD, 24 hour volume at least 10,000 USD, GT score at least 60, mint and freeze authority revoked. One live market per token, and at most 3 live created markets per wallet. A token that fails gets plain reasons, with the numbers.
 - **Question**, will the price go up or down in 24 hours? Yes means up, No means down. The starting price is the live CoinGecko price at creation.
 - **Pool**, the house seeds 57 USDC, half Yes, half No, so the pool is never empty. Bettors add 1 to 50 USDC per bet, repeat bets and both sides allowed, no multi, no cash out. Winners split the whole pool after a 2 percent fee: 1.5 percent to Agora, 0.5 percent to the creator, paid automatically to the creator wallet at resolve. There is nothing for a creator to claim.
 - **Creator rules**, the creator pays a 1 SOL creation fee and cannot bet on their own market, blocked on chain. The fee and seed amounts live in a config account in the program, enforced on chain and changeable without a redeploy, never hardcoded and never chosen by the caller.
-- **Settlement**, the keeper settles recorded markets only, on the CoinGecko price at close. A market created by calling the program directly, bypassing the safety checks, never settles. If the token rugs, liquidity collapses or the price feed dies before close, the market voids and everyone is refunded in full, creator included.
+- **Settlement**, the keeper settles on the CoinGecko price at close. If a market is still unresolved after close plus the grace window in config, anyone can void it and everyone is refunded in full. If the token rugs, liquidity collapses or the price feed dies before close, the market voids and everyone is refunded in full, creator included.
 - **My Long Tail**, the profile section for creators: total earned from fees as the headline number, live created count out of 3, and every created market with its pool, status and fee, projected while live, exact once resolved.
 
 ---

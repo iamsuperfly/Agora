@@ -22,11 +22,10 @@ import {
   tier2CheckToken,
   tier2ClaimIx,
   tier2ClaimableUsdc,
-  tier2CreateMarketIx,
+  tier2PrepareCreate,
   tier2EnsureUsdcAtaIx,
   tier2FetchLivePrices,
   tier2FetchMarkets,
-  tier2MarketPda,
   tier2PayoutPreviewUsdc,
   tier2PlaceBetIx,
   tier2PlainTxError,
@@ -35,6 +34,7 @@ import {
   type Tier2CheckResult,
   type Tier2MarketListing,
   type Tier2MarketState,
+  type Tier2PreparedCreate,
   type Tier2PositionState,
 } from './lib/tier2';
 
@@ -263,31 +263,19 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       return;
     }
     const token = check.token;
-    // Market id from the clock, unique per creation. The PDA is
-    // derived from the id alone, so two creators in the same
-    // second would collide: add random low digits to the
-    // timestamp to keep ids apart.
-    const marketId = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
-    const [market] = tier2MarketPda(marketId);
-    const startPriceMicroUsd = BigInt(Math.max(1, Math.round(token.priceUsd * 1_000_000)));
+    // The API re-runs every check, builds the transaction and
+    // co-signs as recorder. The program refuses creation
+    // without that signature, so checks cannot be bypassed.
+    // Creator signs in their wallet and pays, same as before.
+    let prepared: Tier2PreparedCreate | null = null;
     const sig = await runTx('Create market', async () => {
-      const tx = new Transaction();
-      // The creator fee at resolve lands in the creator USDC
-      // account, so make sure it exists before the market does.
-      const ataIx = await tier2EnsureUsdcAtaIx(connection, publicKey, publicKey);
-      if (ataIx) tx.add(ataIx);
-      tx.add(
-        tier2CreateMarketIx(
-          publicKey,
-          marketId,
-          new PublicKey(token.mint),
-          token.coingeckoId,
-          startPriceMicroUsd,
-        ),
-      );
-      return tx;
+      prepared = await tier2PrepareCreate(token.mint, publicKey.toBase58());
+      return Transaction.from(Buffer.from(prepared.transaction, 'base64'));
     });
-    if (!sig) return;
+    if (!sig || !prepared) return;
+    const ready: Tier2PreparedCreate = prepared;
+    const market = new PublicKey(ready.address);
+    const freshToken = ready.token;
     // Read the market back for its close time, then record it
     // so the list and the keeper see it.
     let closeTs = Math.floor(Date.now() / 1000) + 86_400;
@@ -303,19 +291,19 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     }
     try {
       await tier2RecordMarket({
-        marketId: Number(marketId),
-        address: market.toBase58(),
-        mint: token.mint,
-        coingeckoId: token.coingeckoId,
-        name: token.name,
-        symbol: token.symbol,
-        image: token.image,
+        marketId: ready.marketId,
+        address: ready.address,
+        mint: freshToken.mint,
+        coingeckoId: freshToken.coingeckoId,
+        name: freshToken.name,
+        symbol: freshToken.symbol,
+        image: freshToken.image,
         creator: publicKey.toBase58(),
-        startPriceUsd: token.priceUsd,
+        startPriceUsd: ready.startPriceUsd,
         closeTs,
         signature: sig,
       });
-      setNotice(`Market created for ${token.symbol}. It closes in 24 hours.`);
+      setNotice(`Market created for ${freshToken.symbol}. It closes in 24 hours.`);
     } catch {
       setNotice(
         'Your market was created, but it is not showing in the list yet. Check back in a moment.',
@@ -541,9 +529,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       {notice && <div className="notice" role="status">{notice}</div>}
 
       <section className="card" id="t2-create">
-        <h2>Create a memecoin market</h2>
+        <h2>Create a market</h2>
         <p>
-          Paste a Solana token contract address. Agora checks it, you sign and pay{' '}
+          Any asset CoinGecko knows becomes a market. Paste a Solana token contract
+          address, Agora checks it, you sign and pay{' '}
           {TIER2_CREATOR_FEE_SOL} SOL, and a 24 hour market goes live. Agora seeds the pool
           with {TIER2_SEED_USDC} USDC, half Yes and half No. You earn 0.5 percent of the
           pool and cannot bet on your own market. One live market per token, up to 3 per

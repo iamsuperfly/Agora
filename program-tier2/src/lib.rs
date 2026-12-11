@@ -20,11 +20,17 @@
 //! only, never in the repo):
 //! AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL
 //!
-//! Nine instructions: InitVault, FundVault, CreateMarket,
-//! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig.
-//! The creator fee, house seed amount and market duration live
+//! Ten instructions: InitVault, FundVault, CreateMarket,
+//! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
+//! SetRecorderGrace.
+//! The creator fee, house seed amount, market duration,
+//! recorder pubkey and permissionless void grace window live
 //! in the config account, set by the admin, so they are
-//! enforced by the program without being hardcoded. Account order for each is
+//! enforced by the program without being hardcoded. Creation
+//! requires the recorder co-signature, given by the API only
+//! after the token checks pass, and anyone can void an
+//! unresolved market after close plus the grace window, so
+//! bettor funds can never lock in an unsettled market. Account order for each is
 //! documented on the instruction enum in instructions.rs, and
 //! account layouts with byte offsets are in state.rs.
 

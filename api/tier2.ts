@@ -1,3 +1,18 @@
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  SYSVAR_RENT_PUBKEY,
+  Transaction,
+  TransactionInstruction,
+} from '@solana/web3.js';
+import {
+  TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  getAssociatedTokenAddressSync,
+} from '@solana/spl-token';
+
 // /api/tier2: Tier 2 user-created pool markets on memecoins,
 // one function for both actions because the Hobby plan allows
 // 12 serverless functions and api/ was at 13 with the check
@@ -24,6 +39,15 @@
 // complete here and the display rule lives in the site. Pool
 // totals and live price are read from chain and CoinGecko by
 // the site, this list is the index of which markets exist.
+//
+// POST /api/tier2?action=prepare-create { mint, creator }:
+// re-runs every check, then builds the create transaction and
+// co-signs it as recorder. The program requires the recorder
+// signature held in its config, so a market created by
+// calling the program directly cannot exist. Creator still
+// signs in their wallet and pays the fee and rent. Recorder
+// key is the house wallet secret already in Vercel env for
+// the keeper, server only, never returned.
 //
 // POST /api/tier2?action=refresh: keeper only, signed with
 // the keeper wallet. Syncs the user_markets row from the
@@ -543,38 +567,24 @@ async function mintAuthorities(mint: string): Promise<
   }
 }
 
-async function handleCheck(req: any, res: any): Promise<void> {
-  if (req.method !== 'POST') {
-    json(res, 405, { error: 'POST only' });
-    return;
-  }
-  let body: any = {};
-  try {
-    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
-  } catch {
-    body = {};
-  }
-  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
-  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+async function checkToken(mint: string, creator: string): Promise<any> {
   if (!isPubkey(mint)) {
-    json(res, 200, {
+    return {
       ok: false,
       reasons: ['That is not a valid Solana contract address. Check it and try again.'],
       token: null,
       liveMarket: null,
       creatorLiveCount: null,
-    });
-    return;
+    };
   }
   if (creator && !isPubkey(creator)) {
-    json(res, 200, {
+    return {
       ok: false,
       reasons: ['That creator wallet address is not valid.'],
       token: null,
       liveMarket: null,
       creatorLiveCount: null,
-    });
-    return;
+    };
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -687,13 +697,160 @@ async function handleCheck(req: any, res: any): Promise<void> {
     }
   }
 
-  json(res, 200, {
+  return {
     ok: reasons.length === 0,
     reasons,
     token,
     liveMarket,
     creatorLiveCount,
-  });
+  };
+}
+
+async function handleCheck(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+  json(res, 200, await checkToken(mint, creator));
+}
+
+// Recorder co-sign. The recorder is the house wallet, its
+// secret is already in Vercel env for the keeper. The program
+// config holds the recorder pubkey and refuses creation
+// without its signature, so this endpoint is the only door:
+// checks pass here first, then the recorder signs, then the
+// creator signs in their wallet and pays.
+const USDC_MINT_DEVNET = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
+
+function pda(seeds: (Buffer | Uint8Array)[], programId: PublicKey): PublicKey {
+  return PublicKey.findProgramAddressSync(seeds, programId)[0];
+}
+
+async function handlePrepareCreate(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+  if (!isPubkey(creator)) {
+    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then create the market.'] });
+    return;
+  }
+  // Every check runs again here. A check result from the
+  // browser is never taken on trust for the recorder signature.
+  const check = await checkToken(mint, creator);
+  if (!check.ok || !check.token) {
+    json(res, 200, { ok: false, reasons: check.reasons, token: check.token, liveMarket: check.liveMarket });
+    return;
+  }
+  const token = check.token;
+  const startPriceMicroUsd = Math.round(token.priceUsd * 1_000_000);
+  if (!(startPriceMicroUsd > 0)) {
+    json(res, 200, { ok: false, reasons: ['This token price is too small to start a market.'] });
+    return;
+  }
+  const walletSecret = process.env.DEPLOY_WALLET_SECRET;
+  if (!walletSecret) {
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  let recorder: Keypair;
+  try {
+    recorder = Keypair.fromSecretKey(base58Decode(walletSecret.trim()));
+  } catch {
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  if (recorder.publicKey.toBase58() !== KEEPER_WALLET) {
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  try {
+    const programId = new PublicKey(TIER2_PROGRAM_ID);
+    const creatorKey = new PublicKey(creator);
+    const houseKey = new PublicKey(KEEPER_WALLET);
+    const mintKey = new PublicKey(mint);
+    const usdcMint = new PublicKey(USDC_MINT_DEVNET);
+    const marketId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const idBytes = Buffer.alloc(8);
+    idBytes.writeBigUInt64LE(BigInt(marketId));
+    const market = pda([Buffer.from('t2market'), idBytes], programId);
+    const vault = pda([Buffer.from('t2vault'), market.toBuffer()], programId);
+    const housePosition = pda(
+      [Buffer.from('t2position'), market.toBuffer(), houseKey.toBuffer()],
+      programId,
+    );
+    const config = pda([Buffer.from('t2config')], programId);
+    const seedVault = pda([Buffer.from('t2seedvault')], programId);
+    const connection = new Connection(DEVNET_RPC, 'confirmed');
+    const tx = new Transaction();
+    // Creator fee at resolve lands in the creator USDC
+    // account, make sure it exists in the same transaction.
+    const creatorAta = getAssociatedTokenAddressSync(usdcMint, creatorKey);
+    const ataInfo = await connection.getAccountInfo(creatorAta).catch(() => null);
+    if (!ataInfo) {
+      tx.add(createAssociatedTokenAccountInstruction(creatorKey, creatorAta, creatorKey, usdcMint));
+    }
+    const coingeckoIdBytes = Buffer.alloc(32);
+    coingeckoIdBytes.write(String(token.coingeckoId).slice(0, 32), 'utf8');
+    const priceBytes = Buffer.alloc(8);
+    priceBytes.writeBigUInt64LE(BigInt(startPriceMicroUsd));
+    tx.add(
+      new TransactionInstruction({
+        programId,
+        keys: [
+          { pubkey: creatorKey, isSigner: true, isWritable: true },
+          { pubkey: houseKey, isSigner: false, isWritable: true },
+          { pubkey: config, isSigner: false, isWritable: false },
+          { pubkey: market, isSigner: false, isWritable: true },
+          { pubkey: vault, isSigner: false, isWritable: true },
+          { pubkey: housePosition, isSigner: false, isWritable: true },
+          { pubkey: seedVault, isSigner: false, isWritable: true },
+          { pubkey: usdcMint, isSigner: false, isWritable: false },
+          { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+          { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+          { pubkey: recorder.publicKey, isSigner: true, isWritable: false },
+        ],
+        data: Buffer.concat([
+          Buffer.from([2]),
+          idBytes,
+          mintKey.toBuffer(),
+          coingeckoIdBytes,
+          priceBytes,
+        ]),
+      }),
+    );
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    tx.recentBlockhash = blockhash;
+    tx.feePayer = creatorKey;
+    tx.partialSign(recorder);
+    json(res, 200, {
+      ok: true,
+      transaction: tx.serialize({ requireAllSignatures: false }).toString('base64'),
+      marketId,
+      address: market.toBase58(),
+      token,
+      startPriceUsd: token.priceUsd,
+    });
+  } catch {
+    json(res, 502, { ok: false, error: 'Market creation could not be prepared. Try again in a moment.' });
+  }
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
@@ -709,6 +866,10 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   if (action === 'check') {
     await handleCheck(req, res);
+    return;
+  }
+  if (action === 'prepare-create') {
+    await handlePrepareCreate(req, res);
     return;
   }
   if (action === 'markets') {

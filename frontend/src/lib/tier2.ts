@@ -106,9 +106,13 @@ function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
 // creator (signer, payer), house wallet (fee destination),
 // config PDA, market PDA, market vault PDA, house position PDA,
 // seed vault PDA, USDC mint, token program, system program,
-// rent. The fee and seed amounts are not arguments: the program
-// reads both from the config account, so the caller cannot
-// change either one.
+// rent, recorder (signer). The fee and seed amounts are not
+// arguments: the program reads both from the config account,
+// so the caller cannot change either one. The recorder held
+// in config must co-sign, the API signs only after the token
+// checks pass, so direct creation cannot exist. The site
+// gets a prepared, recorder-signed transaction from the API
+// instead of building this instruction itself.
 export function tier2CreateMarketIx(
   creator: PublicKey,
   marketId: bigint,
@@ -137,6 +141,7 @@ export function tier2CreateMarketIx(
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+      { pubkey: KEEPER_PUBKEY, isSigner: true, isWritable: false },
     ],
     data: instructionData(
       2,
@@ -400,6 +405,43 @@ export async function tier2CheckToken(
   };
 }
 
+export interface Tier2PreparedCreate {
+  transaction: string;
+  marketId: number;
+  address: string;
+  token: Tier2CheckToken;
+  startPriceUsd: number;
+}
+
+// Ask the API to prepare creation. The API re-runs every
+// token check, builds the transaction and co-signs as
+// recorder. The creator then signs in their wallet and pays.
+// A market without the recorder signature cannot be created
+// on chain, so checks cannot be bypassed by calling the
+// program directly.
+export async function tier2PrepareCreate(
+  mint: string,
+  creator: string,
+): Promise<Tier2PreparedCreate> {
+  const res = await fetch('/api/tier2?action=prepare-create', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mint, creator }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.ok !== true) {
+    const reasons = Array.isArray(data?.reasons) ? data.reasons.map(String) : [];
+    throw new Error(reasons[0] || data?.error || 'Market creation could not be prepared, try again.');
+  }
+  return {
+    transaction: String(data.transaction),
+    marketId: Number(data.marketId),
+    address: String(data.address),
+    token: data.token,
+    startPriceUsd: Number(data.startPriceUsd),
+  };
+}
+
 export interface Tier2MarketListing {
   marketId: number;
   address: string;
@@ -535,6 +577,15 @@ export function tier2PlainTxError(err: unknown): string {
   }
   if (/Custom: 8|0x8\b|NothingToClaim/i.test(text)) {
     return 'There is nothing to claim on this market.';
+  }
+  if (/Custom: 21|0x15\b|VoidTooEarly/i.test(text)) {
+    return 'This market cannot be voided yet.';
+  }
+  if (/Custom: 22|0x16\b|RecorderNotSet/i.test(text)) {
+    return 'Market creation is unavailable right now. Try again in a moment.';
+  }
+  if (/Custom: 23|0x17\b|NotRecorder/i.test(text)) {
+    return 'This market was not approved by Agora checks, so it cannot be created.';
   }
   if (/insufficient funds|insufficient lamports/i.test(text)) {
     return 'Not enough in your wallet for that. Check your SOL and USDC, then try again.';

@@ -1,6 +1,6 @@
 //! Error codes for the Agora Tier 2 pool market program.
 //!
-//! Numbered errors, codes 0-20. The numbering is kept stable so
+//! Numbered errors, codes 0-23. The numbering is kept stable so
 //! clients can match on the codes, same convention as the Tier 1
 //! program.
 
@@ -58,6 +58,15 @@ pub enum Tier2Error {
     ConfigNotInitialized = 19,
     /// Signer is not the config admin.
     NotAdmin = 20,
+    /// A non-keeper tried to void before close plus the grace
+    /// window held in config.
+    VoidTooEarly = 21,
+    /// No recorder is set in config, so no market can be
+    /// created until the admin sets one.
+    RecorderNotSet = 22,
+    /// CreateMarket recorder account is missing, did not sign,
+    /// or is not the recorder held in config.
+    NotRecorder = 23,
 }
 
 impl From<Tier2Error> for ProgramError {
