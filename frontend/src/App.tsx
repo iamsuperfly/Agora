@@ -47,7 +47,6 @@ import {
   roundThresholdUsd,
   seriesForAsset,
   tierSeriesForIndex,
-  tierSiblingIds,
   type Series,
 } from './lib/recurring';
 import { formatPriceUsd } from './lib/priceFormat';
@@ -787,21 +786,17 @@ export default function App() {
       // yet is skipped here and counts as zero, the program
       // still takes its PDA. Best effort, a failed read leaves
       // the last siblings in place rather than blocking the
-      // market, and the next load retries. UI only: this state
-      // feeds the aggregate book the odds and the cap check
-      // show, never a transaction. The transactions call
-      // siblingMarketPdas directly, which is program exact:
-      // the program has no Tier siblings, so a Tier bet passes
-      // no sibling accounts on chain, while this UI book still
-      // sums all four durations of a Tier asset. The on chain
-      // aggregate cap for Tier assets is single market only
-      // until the program learns Tier series, see the report.
+      // market, and the next load retries. Program exact,
+      // 12 Dec 2026: the program has no Tier siblings, so a
+      // Tier bet passes no sibling accounts on chain and its
+      // aggregate book is the leg markets only. This UI book
+      // used to sum all four durations of a Tier asset, which
+      // skewed odds and cash out previews away from what the
+      // program locks and pays. Same siblings as the
+      // transaction now, nothing more.
       try {
         const nowMs = Math.floor(Date.now() / 1000);
-        const tierSibs = tierSiblingIds(Number(marketId), nowMs);
-        const sibAddrs = tierSibs.length > 0
-          ? tierSibs.map((id) => marketPda(decoded.creator, BigInt(id))[0])
-          : siblingMarketPdas(decoded.creator, Number(marketId), nowMs);
+        const sibAddrs = siblingMarketPdas(decoded.creator, Number(marketId), nowMs);
         const sibs: ReturnType<typeof decodeMarket>[] = [];
         for (const addr of sibAddrs) {
           try {
