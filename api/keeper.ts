@@ -501,6 +501,28 @@ function thresholdForAsset(asset: string, priceUsd: number): number {
   return Math.max(1, Math.round(priceUsd * 1_000_000)) / 1_000_000;
 }
 
+// Creation identity, 12 Dec 2026, same rule as
+// keeper/lock-rollover.mjs: market ids are slot based, so a
+// daily lock reorder (SPCX and CRCL swapped stock slots)
+// leaves a market stored for another asset in this slot.
+// Its stored source is the truth, never claim it as this
+// asset's market. And never pre-create across Lagos
+// midnight, the next epoch starts under a new lock.
+function slotMarketMatchesAsset(storedSourceId: string, asset: string): boolean {
+  if (!storedSourceId) return true;
+  return storedSourceId.trim().toUpperCase() === asset.trim().toUpperCase();
+}
+
+function lagosDateOfTs(tsSecs: number): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(tsSecs * 1000));
+}
+
+function precreateCrossesLockDay(nowSecs: number, nextEpochStartSecs: number): boolean {
+  return lagosDateOfTs(nextEpochStartSecs) > lagosDateOfTs(nowSecs);
+}
+
 function thresholdTextForAsset(asset: string, thresholdUsd: number): string {
   const size = Math.abs(thresholdUsd);
   const decimals = size >= 1000 ? 0 : size >= 100 ? 1 : size >= 10 ? 2 : size >= 1 ? 3 : size >= 0.1 ? 4 : size >= 0.01 ? 5 : size >= 0.001 ? 6 : 7;
@@ -2131,7 +2153,8 @@ export default async function handler(req: any, res: any): Promise<void> {
         // Pre-create: the next 30m, 1h and 4h market, when the
         // current epoch closes within 5 minutes. At close the
         // pass then only has to settle. 1d is never pre-created.
-        if (s.seconds <= 14400 && (epoch + 1) * s.seconds - now <= PRECREATE_SECS) {
+        if (s.seconds <= 14400 && (epoch + 1) * s.seconds - now <= PRECREATE_SECS
+          && !precreateCrossesLockDay(now, (epoch + 1) * s.seconds)) {
           checkList.push({ kind: 'precreate', series: s, marketId: s.baseId + epoch + 1, closeTs: (epoch + 2) * s.seconds, address: marketPda(keeper.publicKey, s.baseId + epoch + 1)[0] });
         }
       }
@@ -2149,7 +2172,12 @@ export default async function handler(req: any, res: any): Promise<void> {
             'getMultipleAccountsInfo',
           );
           infos.forEach((info, i) => {
-            if (info) existing.add(batch[i].address.toBase58());
+            if (!info) return;
+            existing.add(batch[i].address.toBase58());
+            const m = decodeMarket(info.data);
+            if (!slotMarketMatchesAsset(m.sourceId, batch[i].series.asset)) {
+              skipped.push({ series: batch[i].series.label, asset: batch[i].series.asset, id: batch[i].marketId, action: `slot market belongs to ${m.sourceId}, lock reorder, no market for this asset this epoch` });
+            }
           });
         }));
       } catch (e: any) {
@@ -2197,6 +2225,11 @@ export default async function handler(req: any, res: any): Promise<void> {
           try {
             const already = await withRpcRetry(() => connection.getAccountInfo(c.address), `re-check ${s.asset} ${c.marketId}`);
             if (already) {
+              const alreadyMarket = decodeMarket(already.data);
+              if (!slotMarketMatchesAsset(alreadyMarket.sourceId, s.asset)) {
+                skipped.push({ series: s.label, asset: s.asset, id: c.marketId, action: `slot market belongs to ${alreadyMarket.sourceId}, lock reorder, not created for this asset` });
+                return;
+              }
               created.push({ series: s.label, asset: s.asset, id: c.marketId, signature: null, threshold, precreated: c.kind === 'precreate', alreadyCreated: true });
               log({ action: 'already created by the other keeper', asset: s.asset, id: c.marketId });
               return;
@@ -2224,6 +2257,11 @@ export default async function handler(req: any, res: any): Promise<void> {
               log({ action: 'create failed, verification read failed', asset: s.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
             }
             if (existsNow) {
+              const existsMarket = decodeMarket(existsNow.data);
+              if (!slotMarketMatchesAsset(existsMarket.sourceId, s.asset)) {
+                skipped.push({ series: s.label, asset: s.asset, id: c.marketId, action: `slot market belongs to ${existsMarket.sourceId}, lock reorder, not created for this asset` });
+                return;
+              }
               created.push({ series: s.label, asset: s.asset, id: c.marketId, signature: null, threshold, precreated: c.kind === 'precreate', alreadyCreated: true });
               log({ action: 'already created by the other keeper', asset: s.asset, id: c.marketId, error: String(e && e.message ? e.message : e) });
               return;

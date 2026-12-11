@@ -13,7 +13,7 @@ import {
 } from '@solana/web3.js';
 import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { ed25519 } from '@noble/curves/ed25519';
-import { droppedMembers, settleSeriesForStored, closePriceInsane } from './lock-rollover.mjs';
+import { droppedMembers, settleSeriesForStored, closePriceInsane, slotMarketMatchesAsset, precreateCrossesLockDay } from './lock-rollover.mjs';
 
 // Agora recurring market keeper, devnet only, no real money.
 // Prices come from CoinGecko, never from an on-chain oracle.
@@ -1925,9 +1925,20 @@ async function createPhase(connection, keeper, allSeries, now, dryRun, prices) {
     // current epoch closes within 5 minutes. At close the pass
     // then only has to settle. 1d is never pre-created.
     if (series.seconds <= 14400 && closeTs - now <= PRECREATE_SECS) {
-      const nextId = series.baseId + epoch + 1;
-      const nextClose = (epoch + 2) * series.seconds;
-      checkList.push({ kind: 'precreate', series, marketId: nextId, closeTs: nextClose, address: marketPda(keeper.publicKey, nextId)[0] });
+      // Never pre-create across Lagos midnight, 12 Dec 2026:
+      // the next epoch starts under a new daily lock, which
+      // may give this slot to another asset (SPCX and CRCL
+      // swapped stock slots). Baking today's asset into that
+      // slot showed CRCL's $44.56 threshold under SPCX at
+      // $143.7. The first create pass of the new Lagos day
+      // creates it under the new lock instead.
+      if (precreateCrossesLockDay(now, closeTs)) {
+        log({ series: series.label, asset: series.asset, action: 'pre-create skipped, next epoch starts on a new Lagos lock day' });
+      } else {
+        const nextId = series.baseId + epoch + 1;
+        const nextClose = (epoch + 2) * series.seconds;
+        checkList.push({ kind: 'precreate', series, marketId: nextId, closeTs: nextClose, address: marketPda(keeper.publicKey, nextId)[0] });
+      }
     }
   }
   let existingInfos;
@@ -1948,6 +1959,20 @@ async function createPhase(connection, keeper, allSeries, now, dryRun, prices) {
     checkList.forEach((c, i) => {
       if (existingInfos[i]) {
         const m = decodeMarket(existingInfos[i].data);
+        // Slot identity guard, 12 Dec 2026: an existing slot
+        // market stored for another asset (lock reorder,
+        // SPCX/CRCL swap) is not this asset's market. The
+        // PDA is taken, so this asset has no market this
+        // epoch and creation cannot fix it; log it plainly
+        // instead of claiming the market exists, and never
+        // price or show it under this asset. Settle already
+        // follows the stored source, so it closes correctly
+        // as its own asset, and the next epoch is created
+        // under the new lock.
+        if (!slotMarketMatchesAsset(m.sourceId, c.series.asset)) {
+          log({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'slot market belongs to another asset, lock reorder, no market for this asset this epoch', storedSourceId: m.sourceId, status: m.status, closeTs: Number(m.closeTs) });
+          return;
+        }
         log({ series: c.series.label, id: c.marketId, action: c.kind === 'precreate' ? 'pre-created market exists' : 'exists', status: m.status, closeTs: Number(m.closeTs) });
         return;
       }
@@ -1991,6 +2016,11 @@ async function createPhase(connection, keeper, allSeries, now, dryRun, prices) {
     try {
       const already = await withRpcRetry(() => connection.getAccountInfo(c.address), `re-check ${series.asset} ${c.marketId}`);
       if (already) {
+        const alreadyMarket = decodeMarket(already.data);
+        if (!slotMarketMatchesAsset(alreadyMarket.sourceId, series.asset)) {
+          log({ series: series.label, asset: series.asset, id: c.marketId, action: 'slot market belongs to another asset, lock reorder, not created for this asset', storedSourceId: alreadyMarket.sourceId });
+          return;
+        }
         log({ series: series.label, id: c.marketId, action: 'already created by the other keeper' });
         created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: null, threshold: thresholdUsd, precreated: c.kind === 'precreate', alreadyCreated: true });
         return;
@@ -2018,6 +2048,11 @@ async function createPhase(connection, keeper, allSeries, now, dryRun, prices) {
         log({ series: series.label, asset: series.asset, id: c.marketId, action: 'create failed, verification read failed', error: String(e && e.message ? e.message : e) });
       }
       if (existsNow) {
+        const existsMarket = decodeMarket(existsNow.data);
+        if (!slotMarketMatchesAsset(existsMarket.sourceId, series.asset)) {
+          log({ series: series.label, asset: series.asset, id: c.marketId, action: 'slot market belongs to another asset, lock reorder, not created for this asset', storedSourceId: existsMarket.sourceId, error: String(e && e.message ? e.message : e) });
+          return;
+        }
         log({ series: series.label, id: c.marketId, action: 'already created by the other keeper', error: String(e && e.message ? e.message : e) });
         created.push({ series: series.label, asset: series.asset, id: c.marketId, closeTs: c.closeTs, signature: null, threshold: thresholdUsd, precreated: c.kind === 'precreate', alreadyCreated: true });
         return;

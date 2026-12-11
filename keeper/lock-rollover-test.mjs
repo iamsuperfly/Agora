@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { droppedMembers, settleSeriesForStored, closePriceInsane } from './lock-rollover.mjs';
+import { droppedMembers, settleSeriesForStored, closePriceInsane, slotMarketMatchesAsset, precreateCrossesLockDay, lagosDateOfTs } from './lock-rollover.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -45,6 +45,25 @@ assert.equal(closePriceInsane(113.41, [{ thresholdUsd: 5.67 }]), true, 'past 20x
 assert.equal(closePriceInsane(0.2835, [{ thresholdUsd: 5.67 }]), false, 'exactly twentieth allowed');
 assert.equal(closePriceInsane(0.28, [{ thresholdUsd: 5.67 }]), true, 'below twentieth refused');
 assert.equal(closePriceInsane(100, [{ thresholdUsd: 0 }]), false, 'no threshold, no guard');
+
+// Creation identity: SPCX and CRCL swapped stock slots on
+// 12 Dec 2026. The 1h slot market stored CRCL at $44.56
+// while the SPCX row read it as SPCX at $143.7.
+assert.equal(slotMarketMatchesAsset('CRCL', 'SPCX'), false, 'stored CRCL is not the SPCX market');
+assert.equal(slotMarketMatchesAsset('SPCX', 'CRCL'), false, 'stored SPCX is not the CRCL market');
+assert.equal(slotMarketMatchesAsset('SPCX', 'SPCX'), true);
+assert.equal(slotMarketMatchesAsset('', 'SPCX'), true, 'legacy market, no stored source');
+assert.equal(slotMarketMatchesAsset(' spcx ', 'SPCX'), true, 'stored source normalised');
+
+// Pre-create across Lagos midnight bakes the old lock asset
+// into the new day slot. 22:55 UTC is 23:55 Lagos 11 Dec,
+// next 30m epoch starts 23:00 UTC, 00:00 Lagos 12 Dec.
+const dec11_2255utc = Math.floor(Date.UTC(2026, 11, 11, 22, 55) / 1000);
+assert.equal(lagosDateOfTs(dec11_2255utc), '2026-12-11');
+assert.equal(precreateCrossesLockDay(dec11_2255utc, dec11_2255utc + 300), true,
+  'pre-create into the new Lagos day refused');
+assert.equal(precreateCrossesLockDay(dec11_2255utc, dec11_2255utc - 1500), false,
+  'same Lagos day pre-create allowed');
 
 // Cash out preview exactness: transpile the frontend module
 // and check the integer helpers against hand-worked program

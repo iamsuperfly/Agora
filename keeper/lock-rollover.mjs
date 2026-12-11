@@ -55,3 +55,36 @@ export function closePriceInsane(priceUsd, list) {
     (c) => c.thresholdUsd > 0 && (priceUsd > c.thresholdUsd * 20 || priceUsd < c.thresholdUsd / 20),
   );
 }
+
+/** Creation identity, 12 Dec 2026: market ids are slot based,
+ * so when the daily lock reorders (SPCX and CRCL swapped
+ * stock slots 1 and 2 on 12 Dec), a market created before
+ * Lagos midnight for an epoch closing after it sits in the
+ * slot the new lock gives another asset. Its stored source
+ * is the truth. A slot market whose stored source is not
+ * the series asset is not this asset's market: creation
+ * must not claim it exists for this asset, and no screen
+ * may show its threshold under this asset's name. Empty
+ * stored source is a legacy market, treated as matching. */
+export function slotMarketMatchesAsset(storedSourceId, asset) {
+  if (!storedSourceId) return true;
+  return storedSourceId.trim().toUpperCase() === String(asset).trim().toUpperCase();
+}
+
+/** Lagos calendar date of a unix second, YYYY-MM-DD. The
+ * daily lock flips at Lagos midnight, 23:00 UTC. */
+export function lagosDateOfTs(tsSecs) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date(tsSecs * 1000));
+}
+
+/** True when pre-creating the next epoch now would bake
+ * today's lock asset into a slot epoch that starts on a
+ * later Lagos day, when the lock may give that slot to
+ * another asset (SPCX/CRCL swap, 12 Dec 2026). Skip the
+ * pre-create; the first create pass of the new Lagos day
+ * creates it under the new lock. */
+export function precreateCrossesLockDay(nowSecs, nextEpochStartSecs) {
+  return lagosDateOfTs(nextEpochStartSecs) > lagosDateOfTs(nowSecs);
+}

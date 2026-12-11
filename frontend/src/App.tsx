@@ -284,6 +284,22 @@ function assetForMarketId(marketId: number): string {
   return marketId >= 11_000_000 && marketId <= 18_999_999 ? 'ETH' : 'SOL';
 }
 
+/** Slot identity guard, 12 Dec 2026: market ids are slot
+ * based, so when the daily Top 20 lock reorders (SPCX and
+ * CRCL swapped stock slots 1 and 2), a market created
+ * before Lagos midnight sits in the slot the new lock
+ * gives another asset. Its stored source is the truth:
+ * the SPCX row read CRCL's $44.56 threshold against the
+ * SPCX price $143.7. A slot market stored for another
+ * asset shows no question, no odds, and cannot be picked;
+ * it settles as its own asset and the next epoch is
+ * created under the new lock. Empty stored source is a
+ * legacy market and matches. */
+function slotMarketMatchesAsset(sourceId: string, symbol: string): boolean {
+  if (!sourceId) return true;
+  return assetForSourceId(sourceId) === symbol;
+}
+
 function betInputFor(found: FoundBet): BetInput {
   return {
     market_address: found.address.toBase58(),
@@ -769,6 +785,17 @@ export default function App() {
         return;
       }
       if (!stillCurrent()) return;
+      // Slot identity guard, 12 Dec 2026: after a lock
+      // reorder the slot market can belong to another asset
+      // (SPCX/CRCL swap). Never show its threshold under
+      // this asset or let a bet land on it from here.
+      if (!slotMarketMatchesAsset(decoded.sourceId, series.asset)) {
+        setMarket(null);
+        setSiblingMarkets([]);
+        setPosition(null);
+        setMarketError(`${series.asset} market opens next round.`);
+        return;
+      }
       setMarketError('');
       setMarket(decoded);
       // Live limits from the config account, best effort:
@@ -825,7 +852,7 @@ export default function App() {
     } finally {
       if (loadInFlightAddr.current === addr.toBase58()) loadInFlightAddr.current = null;
     }
-  }, [marketAddress, publicKey]);
+  }, [marketAddress, publicKey, series.asset]);
 
   useEffect(() => {
     let stop = false;
@@ -2116,6 +2143,10 @@ export default function App() {
     // only when it is the same market address as this row.
     const rowM = rowMarkets[rm.marketAddress] ?? (symbol === asset && market && marketAddress && marketAddress.toBase58() === rm.marketAddress ? market : null);
     if (!rowM) return;
+    // Slot identity guard, 12 Dec 2026: never put a slot
+    // market stored for another asset on the slip under
+    // this symbol after a lock reorder.
+    if (!slotMarketMatchesAsset(rowM.sourceId, symbol)) return;
     const thresholdUsd = Number(rowM.thresholdMicroUsd) / 1000000;
     const leg: SlipLeg = {
       marketAddress: rm.marketAddress,
@@ -4068,6 +4099,11 @@ export default function App() {
     if (!rmAddr) return null;
     const rm = rowMarkets[rmAddr.marketAddress];
     if (!rm || rm.status !== 0) return null;
+    // Slot identity guard, 12 Dec 2026: a slot market stored
+    // for another asset after a lock reorder (SPCX/CRCL
+    // swap) has no odds on this row, never odds priced from
+    // this asset's price against that asset's threshold.
+    if (!slotMarketMatchesAsset(rm.sourceId, symbol)) return null;
     const timeLeftRow = Number(rm.closeTs) - nowSecs;
     if (timeLeftRow <= 0) return null;
     const isStock = tierStocks.some((r) => r.symbol === symbol);
@@ -4258,9 +4294,12 @@ export default function App() {
           // duration or another epoch. The featured market is used
           // only when it is the same market address as this row.
           const rowQuestionMarket = rowRm ? (rowMarkets[rowRm.marketAddress] ?? (row.symbol === asset && market && marketAddress && marketAddress.toBase58() === rowRm.marketAddress ? market : null)) : null;
-          const rowQuestion = rowRm && rowQuestionMarket && rowQuestionMarket.status === 0 && Number(rowRm.closeTs) - nowSecs > 0
+          const rowSlotMismatch = !!(rowQuestionMarket && !slotMarketMatchesAsset(rowQuestionMarket.sourceId, row.symbol));
+          const rowQuestion = rowRm && rowQuestionMarket && !rowSlotMismatch && rowQuestionMarket.status === 0 && Number(rowRm.closeTs) - nowSecs > 0
             ? `${questionFor(rowRm.series, Number(rowQuestionMarket.thresholdMicroUsd) / 1000000, row.priceUsd ?? undefined)} Closes ${formatCloseTime(rowRm.closeTs)}`
-            : null;
+            : rowSlotMismatch
+              ? `${row.symbol} market opens next round`
+              : null;
           return (
             <div key={row.id} className="market-row">
               {rowQuestion ? <p className="market-question">{rowQuestion}</p> : null}
@@ -4290,8 +4329,8 @@ export default function App() {
                   which can lag the row. Show plain disabled Yes
                   and No buttons straight away, odds fill in when
                   ready, never a blank gap where buttons belong. */}
-              <button type="button" disabled={!!busy || rowStaleYes || !odds} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : !odds ? 'Odds loading' : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : odds ? `Yes ${formatOdds(odds.yes)}` : 'Yes'}</button>
-              <button type="button" disabled={!!busy || rowStaleNo || !odds} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : !odds ? 'Odds loading' : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : odds ? `No ${formatOdds(odds.no)}` : 'No'}</button>
+              <button type="button" disabled={!!busy || rowStaleYes || !odds} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : rowSlotMismatch ? `${row.symbol} market opens next round` : !odds ? 'Odds loading' : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : odds ? `Yes ${formatOdds(odds.yes)}` : 'Yes'}</button>
+              <button type="button" disabled={!!busy || rowStaleNo || !odds} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : rowSlotMismatch ? `${row.symbol} market opens next round` : !odds ? 'Odds loading' : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : odds ? `No ${formatOdds(odds.no)}` : 'No'}</button>
             </div>
           );
         })}
