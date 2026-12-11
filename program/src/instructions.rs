@@ -208,6 +208,11 @@ pub enum PredictionMarketInstruction {
     /// scale_usdc whole USDC liability at half max shift.
     /// Accounts: admin, config PDA.
     UpdateSkew { max_bps: u16, scale_usdc: u32 },
+    /// Set calmer odds sigma floors per asset class and the
+    /// massive shift threshold, config reserved[15..27].
+    /// Admin only. Grows a 121 byte config account to 137.
+    /// Accounts: admin, config PDA, SystemProgram.
+    UpdateSigma { btc_bps: u16, eth_bps: u16, sol_bps: u16, crypto_bps: u16, stock_bps: u16, massive_shift_bps: u16 },
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -288,6 +293,8 @@ pub fn process_instruction(
             update_book_cap(program_id, accounts, percent, total_liability_base, set_total),
         PredictionMarketInstruction::UpdateSkew { max_bps, scale_usdc } =>
             update_skew(program_id, accounts, max_bps, scale_usdc),
+        PredictionMarketInstruction::UpdateSigma { btc_bps, eth_bps, sol_bps, crypto_bps, stock_bps, massive_shift_bps } =>
+            update_sigma(program_id, accounts, btc_bps, eth_bps, sol_bps, crypto_bps, stock_bps, massive_shift_bps),
     }
 }
 
@@ -300,10 +307,16 @@ fn load_config(program_id: &Pubkey, account: &AccountInfo) -> Result<Config, Pro
         return Err(PredictionMarketError::BadConfig.into());
     }
     let data = account.try_borrow_data()?;
-    if data.len() < CONFIG_LEN {
+    if data.len() < 121 {
         return Err(PredictionMarketError::BadConfig.into());
     }
-    let config = Config::try_from_slice(&data[..CONFIG_LEN])
+    // Old 121 byte accounts pad with zeros, sigma floors and
+    // massive shift then read their defaults until UpdateSigma
+    // grows the account and sets them.
+    let mut buf = vec![0u8; CONFIG_LEN];
+    let n = data.len().min(CONFIG_LEN);
+    buf[..n].copy_from_slice(&data[..n]);
+    let config = Config::try_from_slice(&buf)
         .map_err(|_| ProgramError::InvalidAccountData)?;
     if config.discriminator != Config::DISCRIMINATOR {
         return Err(PredictionMarketError::BadConfig.into());
@@ -312,10 +325,10 @@ fn load_config(program_id: &Pubkey, account: &AccountInfo) -> Result<Config, Pro
 }
 
 fn save_config(account: &AccountInfo, config: &Config) -> ProgramResult {
+    let bytes = borsh::to_vec(config).map_err(|_| ProgramError::InvalidAccountData)?;
     let mut data = account.try_borrow_mut_data()?;
-    config
-        .serialize(&mut &mut data[..CONFIG_LEN])
-        .map_err(|_| ProgramError::InvalidAccountData)?;
+    let n = data.len().min(bytes.len());
+    data[..n].copy_from_slice(&bytes[..n]);
     Ok(())
 }
 
@@ -451,6 +464,39 @@ fn update_skew(program_id: &Pubkey, accounts: &[AccountInfo], max_bps: u16, scal
     config.set_skew_scale_usdc(scale_usdc);
     save_config(config_account, &config)?;
     msg!("Skew updated: max {} bps scale {} USDC", config.skew_max_bps(), config.skew_scale_usdc());
+    Ok(())
+}
+
+fn update_sigma(program_id: &Pubkey, accounts: &[AccountInfo], btc_bps: u16, eth_bps: u16, sol_bps: u16, crypto_bps: u16, stock_bps: u16, massive_shift_bps: u16) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+    if !admin.is_signer { return Err(PredictionMarketError::Unauthorized.into()); }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin { return Err(PredictionMarketError::Unauthorized.into()); }
+    for v in [btc_bps, eth_bps, sol_bps, crypto_bps, stock_bps] {
+        if v == 0 || v > 2000 { return Err(PredictionMarketError::InvalidAmount.into()); }
+    }
+    if massive_shift_bps == 0 || massive_shift_bps > 10000 {
+        return Err(PredictionMarketError::InvalidAmount.into());
+    }
+    // Grow old 121 byte config, admin funds rent difference.
+    if config_account.data_len() < CONFIG_LEN {
+        let rent = Rent::get()?;
+        let needed = rent.minimum_balance(CONFIG_LEN);
+        if config_account.lamports() < needed {
+            invoke(
+                &system_instruction::transfer(admin.key, config_account.key, needed - config_account.lamports()),
+                &[admin.clone(), config_account.clone(), system_program.clone()],
+            )?;
+        }
+        config_account.realloc(CONFIG_LEN, false)?;
+    }
+    config.set_sigma_floors_bps(btc_bps, eth_bps, sol_bps, crypto_bps, stock_bps);
+    config.set_massive_shift_bps(massive_shift_bps);
+    save_config(config_account, &config)?;
+    msg!("Sigma floors updated: btc {} eth {} sol {} crypto {} stock {} massive shift {}", btc_bps, eth_bps, sol_bps, crypto_bps, stock_bps, massive_shift_bps);
     Ok(())
 }
 
@@ -1030,7 +1076,7 @@ fn place_bet(
         agg_yes,
         agg_no,
         side,
-        market.sigma_hourly_bps(),
+        config.effective_sigma_bps(&market),
         config.skew_max_bps(),
         config.skew_scale_usdc() as u64 * 1_000_000,
     )?;
@@ -1552,7 +1598,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         yes_liability_ex,
         no_liability_ex,
         position.side,
-        market.sigma_hourly_bps(),
+        config.effective_sigma_bps(&market),
         config.skew_max_bps(),
         config.skew_scale_usdc() as u64 * 1_000_000,
     )?;
@@ -1940,7 +1986,7 @@ fn place_multi_bet(
             agg_yes,
             agg_no,
             leg.side,
-            market.sigma_hourly_bps(),
+            config.effective_sigma_bps(market),
             config.skew_max_bps(),
             config.skew_scale_usdc() as u64 * 1_000_000,
         )?;
@@ -2334,14 +2380,15 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     }
     // Soft skew params from config when the trailing config
     // account is passed, soft defaults for old clients.
-    let (skew_max_bps, skew_scale_base) = match book_config_account {
+    let (skew_max_bps, skew_scale_base, sigma_config) = match book_config_account {
         Some(a) => {
             let cfg = load_config(program_id, a)?;
-            (cfg.skew_max_bps(), cfg.skew_scale_usdc() as u64 * 1_000_000)
+            (cfg.skew_max_bps(), cfg.skew_scale_usdc() as u64 * 1_000_000, cfg)
         }
         None => (
             crate::state::DEFAULT_SKEW_MAX_BPS,
             crate::state::DEFAULT_SKEW_SCALE_USDC as u64 * 1_000_000,
+            Config::new(crate::state::keeper_pubkey(), crate::state::keeper_pubkey()),
         ),
     };
     let mut sibling_labs: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(expected_siblings.len());
@@ -2470,7 +2517,7 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                     yes_liability_ex,
                     no_liability_ex,
                     leg_side,
-                    market.sigma_hourly_bps(),
+                    sigma_config.effective_sigma_bps(&market),
                     skew_max_bps,
                     skew_scale_base,
                 )?;

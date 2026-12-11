@@ -661,6 +661,33 @@ mod tests {
     }
 
     #[test]
+    fn calmer_sigma_moves_probability_less_per_tick() {
+        // 0.5 percent price tick above threshold, 30m left.
+        // Old Tier crypto sigma 150 bps vs calmer floor 225:
+        // implied probability move from even money shrinks by
+        // about a third, ratio near 1.5. Overround preserved:
+        // yes plus no implied stays near 1.05 at the money.
+        let prob = |sigma_bps: u64, price: i64| {
+            let o = house_odds_milli_with_sigma_and_skew(price, 100_000_000, 1800, 0, 0, SIDE_YES, sigma_bps, 600, 200_000_000).unwrap() as f64 / 1000.0;
+            1.0 / (o * 1.05)
+        };
+        let old_move = prob(150, 100_500_000) - 0.5;
+        let new_move = prob(225, 100_500_000) - 0.5;
+        assert!(old_move > 0.10 && new_move > 0.05, "old {old_move} new {new_move}");
+        let ratio = old_move / new_move;
+        assert!(ratio > 1.35 && ratio < 1.65, "ratio {ratio}");
+        // Stock class 60 to 90, same calming.
+        let old_s = prob(60, 100_200_000) - 0.5;
+        let new_s = prob(90, 100_200_000) - 0.5;
+        assert!(old_s / new_s > 1.35 && old_s / new_s < 1.65);
+        // Overround at the money unchanged by sigma.
+        let yes = house_odds_milli_with_sigma_and_skew(100_000_000, 100_000_000, 1800, 0, 0, SIDE_YES, 225, 600, 200_000_000).unwrap() as f64 / 1000.0;
+        let no = house_odds_milli_with_sigma_and_skew(100_000_000, 100_000_000, 1800, 0, 0, SIDE_NO, 225, 600, 200_000_000).unwrap() as f64 / 1000.0;
+        let over = 1.0 / yes + 1.0 / no;
+        assert!(over > 1.04 && over < 1.06, "overround {over}");
+    }
+
+    #[test]
     fn aggregate_cap_check() {
         // Default aggregate cap, 1500 USDC, passed in by the
         // caller from the config account, not a constant here.

@@ -58,11 +58,39 @@ export const REALISED_VOL_MAX_HOURLY = 0.02; // horizon fix 5 Dec 2026: was 0.08
  * for the asset, the same fallback the program uses, so the
  * preview and the locked odds agree. sigmaBps is the stored
  * value from the market account, reserved[25..29], 0 when unset. */
-export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: string, isStock = false): number {
-  if (typeof sigmaBps === 'number' && sigmaBps >= 50 && sigmaBps <= 200) {
-    return sigmaBps / 10000;
-  }
-  return sigmaForAsset(asset, isStock);
+/** Calmer odds sigma floors per asset class, bps x10000 per
+ * hour, 12 Dec 2026. Defaults only, live values come from the
+ * config account reserved[15..25], same values the program
+ * reads in Config::sigma_floor_bps_for_source. Each floor is
+ * 1.5x the sigma that class priced at before, so a price tick
+ * moves probability about a third less. Overround untouched. */
+export interface SigmaFloorsBps { btc: number; eth: number; sol: number; crypto: number; stock: number }
+export const DEFAULT_SIGMA_FLOORS_BPS: SigmaFloorsBps = { btc: 120, eth: 150, sol: 450, crypto: 225, stock: 90 };
+export const DEFAULT_MASSIVE_SHIFT_BPS = 2500;
+
+export function sigmaFloorBpsFor(asset: string, isStock: boolean, floors: SigmaFloorsBps = DEFAULT_SIGMA_FLOORS_BPS, sourceId = ''): number {
+  if (asset === 'BTC') return floors.btc;
+  if (asset === 'ETH') return floors.eth;
+  if (asset === 'SOL') return floors.sol;
+  if (isStock || sourceId.includes('tokenized') || sourceId.includes('bstocks')) return floors.stock;
+  return floors.crypto;
+}
+
+/** Effective sigma mirrors program Config::effective_sigma_bps:
+ * stored sigma or class fallback, raised to the config floor. */
+export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: string, isStock = false, floors: SigmaFloorsBps = DEFAULT_SIGMA_FLOORS_BPS, sourceId = ''): number {
+  const base = (typeof sigmaBps === 'number' && sigmaBps >= 50 && sigmaBps <= 200)
+    ? sigmaBps / 10000
+    : sigmaForAsset(asset, isStock || sourceId.includes('tokenized') || sourceId.includes('bstocks'));
+  return Math.max(base, sigmaFloorBpsFor(asset, isStock, floors, sourceId) / 10000);
+}
+
+/** Massive shift guard: true only when live combined odds
+ * moved more than the config threshold from the odds shown
+ * at confirm. Small moves place at live odds. */
+export function massiveOddsShift(shownOdds: number, liveOdds: number, thresholdBps: number = DEFAULT_MASSIVE_SHIFT_BPS): boolean {
+  if (!(shownOdds > 0) || !(liveOdds > 0)) return false;
+  return Math.abs(liveOdds / shownOdds - 1) * 10000 > thresholdBps;
 }
 export const HOUSE_OVERROUND = 1.05;
 // Soft skew, 11 Dec 2026: the old weight 0.35 at 50 USDC

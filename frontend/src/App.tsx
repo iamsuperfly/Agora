@@ -52,7 +52,7 @@ import {
 } from './lib/recurring';
 import { formatPriceUsd } from './lib/priceFormat';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchPostedPrices, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, massiveOddsShift, sigmaUsdForMarket } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -575,6 +575,11 @@ export default function App() {
   // One pick on the slip places as a single bet, two or more
   // place as one slip.
   const [slipLegs, setSlipLegs] = useState<SlipLeg[]>([]);
+  // Live slip odds, 12 Dec 2026: every slip leg reprices
+  // automatically while the slip is being built, loaded code
+  // or hand built, no refresh button. Odds lock only when
+  // the bet is placed. Keyed by market address plus side.
+  const [slipLiveOdds, setSlipLiveOdds] = useState<Record<string, number>>({});
   const [multiStake, setMultiStake] = useState('5');
   const [multiConfirm, setMultiConfirm] = useState(false);
   // Bet confirmation, 7 Dec 2026: after a bet lands, show the
@@ -1855,7 +1860,7 @@ export default function App() {
           }
           const agg = aggByAsset.get(asset) ?? { yes: 0, no: 0 };
           if (!postedPrice) { out[l.market_address] = { odds: null, finished: false, result: '', livePriceUsd: null }; return; }
-          const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc, livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset) });
+          const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc, livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset, false, configLimits?.sigmaFloorsBps, m.sourceId) });
           out[l.market_address] = { odds: l.side === SIDE_YES ? o.yesOdds : o.noOdds, finished: false, result: '', livePriceUsd: postedPrice.priceUsd };
         } catch {
           out[l.market_address] = { odds: null, finished: l.close_ts <= now, result: l.close_ts <= now ? 'Finished' : '', livePriceUsd: null };
@@ -1867,6 +1872,53 @@ export default function App() {
     const t = setInterval(() => { void loadLive(); }, 30000);
     return () => { stop = true; clearInterval(t); };
   }, [sharedBet]);
+
+  // Live slip odds updater: price every open slip leg the
+  // same way the confirm reprice prices it, posted price plus
+  // aggregate book, calmer sigma floors from config.
+  const slipLegsKey = slipLegs.map((l) => `${l.marketAddress}:${l.side}`).join(',');
+  useEffect(() => {
+    if (slipLegs.length === 0) { setSlipLiveOdds({}); return; }
+    let stop = false;
+    const legs = slipLegs;
+    async function loadSlipLive(): Promise<void> {
+      const conn = makeConnection();
+      const now = Math.floor(Date.now() / 1000);
+      const aggByAsset = new Map<string, { yes: number; no: number }>();
+      const out: Record<string, number> = {};
+      await Promise.all(legs.map(async (l) => {
+        if (l.closeTs <= now) return;
+        const asset = l.asset ?? 'SOL';
+        try {
+          const [postedPrice, info] = await Promise.all([
+            fetchPostedPrice(asset, conn),
+            fetchAccountInfoWithRetry(conn, new PublicKey(l.marketAddress), 1),
+          ]);
+          if (!postedPrice || !info) return;
+          const m = decodeMarket(new PublicKey(l.marketAddress), info.data);
+          if (m.status !== 0 || Number(m.closeTs) <= now) return;
+          if (!aggByAsset.has(asset)) {
+            const entries = [{ yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, status: m.status, closeTs: Number(m.closeTs) }];
+            try {
+              const sibAddrs = siblingMarketPdas(m.creator, l.marketId, now);
+              const sibInfos = await Promise.all(sibAddrs.map(async (addr) => { try { return { addr, sibInfo: await fetchAccountInfoWithRetry(conn, addr, 1) }; } catch { return { addr, sibInfo: null }; } }));
+              for (const { addr, sibInfo } of sibInfos) if (sibInfo) { const sib = decodeMarket(addr, sibInfo.data); entries.push({ yesLiabilityUsdc: Number(sib.yesLiability) / 1000000, noLiabilityUsdc: Number(sib.noLiability) / 1000000, status: sib.status, closeTs: Number(sib.closeTs) }); }
+            } catch { /* leg market alone */ }
+            aggByAsset.set(asset, aggregateLiabilities(entries, now));
+          }
+          const agg = aggByAsset.get(asset) ?? { yes: 0, no: 0 };
+          const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc, livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset, false, configLimits?.sigmaFloorsBps, m.sourceId) });
+          out[`${l.marketAddress}:${l.side}`] = l.side === SIDE_YES ? o.yesOdds : o.noOdds;
+        } catch { /* keep last shown odds */ }
+      }));
+      if (!stop && Object.keys(out).length > 0) setSlipLiveOdds((prev) => ({ ...prev, ...out }));
+    }
+    void loadSlipLive();
+    const t = setInterval(() => { void loadSlipLive(); }, 15000);
+    return () => { stop = true; clearInterval(t); };
+    // slipLegsKey stands in for slipLegs identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slipLegsKey, configLimits]);
 
   // A shared multi slip is done once its own slip is claimed,
   // cashed out, refunded or lost. The shared card then only shows
@@ -2094,6 +2146,39 @@ export default function App() {
   // is too big and does not confirm. Otherwise the confirm panel
   // opens on the re-priced odds, and the program re-checks the
   // same 1000x limit on the locked odds as a backstop.
+  // Price slip legs live right now, same pricing as confirm
+  // reprice. Null when any leg cannot be priced fresh.
+  async function priceLegsLive(legs: SlipLeg[]): Promise<number[] | null> {
+    const conn = makeConnection();
+    const now = Math.floor(Date.now() / 1000);
+    const aggByAsset = new Map<string, { yes: number; no: number }>();
+    const odds: number[] = [];
+    for (const leg of legs) {
+      const legAsset = leg.asset ?? 'SOL';
+      const [postedPrice, info] = await Promise.all([
+        fetchPostedPrice(legAsset, conn),
+        fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+      ]);
+      if (!postedPrice || postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) return null;
+      const legMarket = decodeMarket(new PublicKey(leg.marketAddress), info.data);
+      const timeLeftLeg = Number(legMarket.closeTs) - now;
+      if (timeLeftLeg <= 0 || legMarket.status !== 0) return null;
+      if (!aggByAsset.has(legAsset)) {
+        const entries = [{ yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000, noLiabilityUsdc: Number(legMarket.noLiability) / 1000000, status: legMarket.status, closeTs: Number(legMarket.closeTs) }];
+        try {
+          const sibAddrs = siblingMarketPdas(legMarket.creator, leg.marketId, now);
+          const sibInfos = await Promise.all(sibAddrs.map(async (addr) => { try { return { addr, sibInfo: await fetchAccountInfoWithRetry(conn, addr, 1) }; } catch { return { addr, sibInfo: null }; } }));
+          for (const { addr, sibInfo } of sibInfos) if (sibInfo) { const sib = decodeMarket(addr, sibInfo.data); entries.push({ yesLiabilityUsdc: Number(sib.yesLiability) / 1000000, noLiabilityUsdc: Number(sib.noLiability) / 1000000, status: sib.status, closeTs: Number(sib.closeTs) }); }
+        } catch { /* leg market alone */ }
+        aggByAsset.set(legAsset, aggregateLiabilities(entries, now));
+      }
+      const agg = aggByAsset.get(legAsset) ?? { yes: 0, no: 0 };
+      const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc, livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000, timeLeftSecs: timeLeftLeg, yesLiabilityUsdc: Number(legMarket.yesLiability) / 1000000, noLiabilityUsdc: Number(legMarket.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset, false, configLimits?.sigmaFloorsBps, legMarket.sourceId) });
+      odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
+    }
+    return odds;
+  }
+
   async function repriceSlipAndConfirm(): Promise<void> {
     // No wallet check here: the reprice only reads prices and
     // market accounts from the chain, so it works without one.
@@ -2187,7 +2272,7 @@ export default function App() {
           noLiabilityUsdc: Number(legMarket.noLiability) / 1000000,
           aggYesLiabilityUsdc: agg.yes,
           aggNoLiabilityUsdc: agg.no,
-          sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
+          sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset, false, configLimits?.sigmaFloorsBps, legMarket.sourceId),
         });
         odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
       }
@@ -2318,6 +2403,11 @@ export default function App() {
       // the bet if the price is still too old, and hands back
       // the exact price the odds locked at. Throws on failure,
       // so run() shows the plain error and no bet is placed.
+      const guardOdds = await priceLegsLive([leg]);
+      if (guardOdds && massiveOddsShift(leg.odds, guardOdds[0], configLimits?.massiveShiftBps)) {
+        setSlipLiveOdds((prev) => ({ ...prev, [`${leg.marketAddress}:${leg.side}`]: guardOdds[0] }));
+        throw new Error(`Odds moved a lot. New odds ${formatOdds(guardOdds[0])}. This bet was not placed, check the slip and place again if you still want it.`);
+      }
       const locked = await refreshLegPricesOrBlock([leg.asset ?? 'SOL']);
       lockedPrice = locked[0] ?? null;
       const tx = new Transaction().add(
@@ -2773,7 +2863,7 @@ export default function App() {
     // Trust UI, 11 Dec 2026: our own plain stale price messages
     // pass through as written, they already say what happened
     // and what to do next.
-    if (err instanceof Error && /was not placed|could not be refreshed/.test(err.message)) {
+    if (err instanceof Error && /was not placed|could not be refreshed|Odds moved a lot/.test(err.message)) {
       return err.message;
     }
     if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
@@ -2972,7 +3062,7 @@ export default function App() {
         noLiabilityUsdc: liveMarket ? Number(liveMarket.noLiability) / 1000000 : 0,
         aggYesLiabilityUsdc: aggBook.yes,
         aggNoLiabilityUsdc: aggBook.no,
-        sigmaUsd: sigmaUsdForMarket(liveMarket?.sigmaBps, marketAsset, marketIsStock),
+        sigmaUsd: sigmaUsdForMarket(liveMarket?.sigmaBps, marketAsset, marketIsStock, configLimits?.sigmaFloorsBps, liveMarket?.sourceId ?? ''),
       })
     : null;
   // Odds on the ticket, from the position the program wrote
@@ -3005,7 +3095,7 @@ export default function App() {
           noLiabilityUsdc: Math.max(0, Number(liveMarket.noLiability) / 1000000 - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
           aggYesLiabilityUsdc: Math.max(0, aggBook.yes - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
           aggNoLiabilityUsdc: Math.max(0, aggBook.no - (position.side === SIDE_NO ? ownLiabilityUsdc : 0)),
-          sigmaUsd: sigmaUsdForMarket(liveMarket.sigmaBps, marketAsset, marketIsStock),
+          sigmaUsd: sigmaUsdForMarket(liveMarket.sigmaBps, marketAsset, marketIsStock, configLimits?.sigmaFloorsBps, liveMarket.sourceId),
         })
       : null;
   const positionCurrentOdds =
@@ -3087,6 +3177,8 @@ export default function App() {
   const prunedSlipCount = slipLegs.filter((l) => l.closeTs <= nowSecs).length;
   const liveSlipLegs = slipLegs.filter((l) => l.closeTs > nowSecs);
   const displaySlipLegs = liveSlipLegs.map((l) => {
+    const live = slipLiveOdds[`${l.marketAddress}:${l.side}`];
+    if (live && live > 0) return { ...l, odds: live };
     if (liveMarket && l.marketAddress === liveMarket.address.toBase58() && house) {
       return { ...l, odds: l.side === SIDE_YES ? house.yesOdds : house.noOdds };
     }
@@ -3411,7 +3503,7 @@ export default function App() {
                     noLiabilityUsdc: Math.max(0, Number(prev.noLiability) / 1000000 - (prevPos.side === SIDE_NO ? prevOwnLiability : 0)),
                     aggYesLiabilityUsdc: Math.max(0, prevAggYes - (prevPos.side === SIDE_YES ? prevOwnLiability : 0)),
                     aggNoLiabilityUsdc: Math.max(0, prevAggNo - (prevPos.side === SIDE_NO ? prevOwnLiability : 0)),
-                    sigmaUsd: sigmaUsdForMarket(prev.sigmaBps, prevAsset, prevIsStock),
+                    sigmaUsd: sigmaUsdForMarket(prev.sigmaBps, prevAsset, prevIsStock, configLimits?.sigmaFloorsBps, prev.sourceId),
                   })
                 : null;
             const prevCurrentOdds =
@@ -3601,7 +3693,7 @@ export default function App() {
                 noLiabilityUsdc: Math.max(0, Number(legMarket.noLiability) / 1000000 - (leg.side === SIDE_NO ? (row.capped_payout_usdc ?? 0) : 0)),
                 aggYesLiabilityUsdc: Math.max(0, aggYesLeg - (leg.side === SIDE_YES ? ownInAgg : 0)),
                 aggNoLiabilityUsdc: Math.max(0, aggNoLeg - (leg.side === SIDE_NO ? ownInAgg : 0)),
-                sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset),
+                sigmaUsd: sigmaUsdForMarket(legMarket.sigmaBps, legAsset, false, configLimits?.sigmaFloorsBps, legMarket.sourceId),
               });
               return leg.side === SIDE_YES ? o.yesOdds : o.noOdds;
             });
@@ -3946,7 +4038,7 @@ export default function App() {
       timeLeftSecs: timeLeftRow,
       yesLiabilityUsdc: Number(rm.yesLiability) / 1000000,
       noLiabilityUsdc: Number(rm.noLiability) / 1000000,
-      sigmaUsd: sigmaUsdForMarket(rm.sigmaBps, symbol, isStock),
+      sigmaUsd: sigmaUsdForMarket(rm.sigmaBps, symbol, isStock, configLimits?.sigmaFloorsBps, rm.sourceId),
     });
     return { yes: o.yesOdds, no: o.noOdds };
   };
@@ -4333,6 +4425,18 @@ export default function App() {
                       // exact price each leg locked at. Throws on
                       // failure, so no slip is placed on a stale
                       // price.
+                      // Massive shift guard: refuse only when
+                      // live total odds moved more than the
+                      // config threshold since confirm showed
+                      // them. New odds go on the confirm panel.
+                      const guardOdds = await priceLegsLive(liveSlipLegs);
+                      if (guardOdds) {
+                        const liveCombined = combinedOdds(guardOdds);
+                        if (massiveOddsShift(confirmOdds, liveCombined, configLimits?.massiveShiftBps)) {
+                          setSlipReprice((prev) => (prev ? { ...prev, combined: liveCombined, maxStake: maxStakeForCap(guardOdds) } : prev));
+                          throw new Error(`Odds moved a lot. New total odds ${formatOdds(liveCombined)}. This bet was not placed, check the slip and place again if you still want it.`);
+                        }
+                      }
                       lockedPrices = await refreshLegPricesOrBlock(liveSlipLegs.map((l) => l.asset ?? 'SOL'));
                       const tx = new Transaction().add(
                         await placeMultiBetIx(publicKey!, id, usdcToBaseUnits(multiStake), legs, siblings),

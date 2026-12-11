@@ -544,6 +544,8 @@ export interface ConfigState {
   totalLiabilityBase: bigint;
   skewMaxBps: number;
   skewScaleUsdc: number;
+  sigmaFloorsBps: { btc: number; eth: number; sol: number; crypto: number; stock: number };
+  massiveShiftBps: number;
 }
 
 export function decodeConfig(data: Uint8Array): ConfigState | null {
@@ -564,6 +566,18 @@ export function decodeConfig(data: Uint8Array): ConfigState | null {
     // soft defaults match the program defaults.
     skewMaxBps: d.getUint16(114, true) || 600,
     skewScaleUsdc: d.getUint32(116, true) || 200,
+    // Sigma floors reserved[15..25] at offsets 120..130 and
+    // massive shift reserved[25..27] at 130, present once the
+    // config account is grown to 137 bytes. Defaults match
+    // program defaults until then.
+    sigmaFloorsBps: {
+      btc: (data.length >= 122 ? d.getUint16(120, true) : 0) || 120,
+      eth: (data.length >= 124 ? d.getUint16(122, true) : 0) || 150,
+      sol: (data.length >= 126 ? d.getUint16(124, true) : 0) || 450,
+      crypto: (data.length >= 128 ? d.getUint16(126, true) : 0) || 225,
+      stock: (data.length >= 130 ? d.getUint16(128, true) : 0) || 90,
+    },
+    massiveShiftBps: (data.length >= 132 ? d.getUint16(130, true) : 0) || 2500,
   };
 }
 

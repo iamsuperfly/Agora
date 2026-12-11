@@ -192,10 +192,11 @@ pub fn feed_id_for_source_id(source_id: &[u8; 32]) -> Option<[u8; 32]> {
 /// Config account seed and size. The config holds the limits, so
 /// they can change without a redeploy. 8 discriminator + 32 admin
 /// + 32 keeper + 8 max payout + 8 max single stake + 1 max multi
-/// legs + 8 max multi stake + 8 aggregate max liability + 16
-/// reserved = 121 bytes.
+/// legs + 8 max multi stake + 8 aggregate max liability + 32
+/// reserved = 137 bytes. Accounts created at the old 121 byte
+/// size are padded on load and grown by UpdateSigma.
 pub const CONFIG_SEED: &[u8] = b"config";
-pub const CONFIG_LEN: usize = 121;
+pub const CONFIG_LEN: usize = 137;
 
 /// Default limits, used when the config account is created.
 /// Payout cap 1000 USDC per bet and per slip, single max stake
@@ -319,6 +320,25 @@ pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 300; // 3.0 percent per hour, x10000, ca
 /// gentle nudge pulling later money the other way.
 pub const DEFAULT_SKEW_MAX_BPS: u16 = 600; // 0.06 probability points max
 pub const DEFAULT_SKEW_SCALE_USDC: u32 = 200; // half max shift at 200 USDC liability
+/// Calmer odds sigma floors, 12 Dec 2026, per asset class in
+/// bps x10000 per hour. Each floor is 1.5x the sigma that class
+/// priced at before: BTC 80 to 120, ETH 100 to 150, SOL 300 to
+/// 450, Tier crypto 150 to 225, Tier stock 60 to 90. Effective
+/// sigma is the larger of the market stored sigma and its class
+/// floor, so a price tick moves probability about a third less
+/// than before while the 1.05 overround, the house margin, is
+/// untouched. Defaults only: live values live in config
+/// reserved[15..25], set by UpdateSigma, no redeploy to tune.
+pub const DEFAULT_SIGMA_FLOOR_BTC_BPS: u16 = 120;
+pub const DEFAULT_SIGMA_FLOOR_ETH_BPS: u16 = 150;
+pub const DEFAULT_SIGMA_FLOOR_SOL_BPS: u16 = 450;
+pub const DEFAULT_SIGMA_FLOOR_CRYPTO_BPS: u16 = 225;
+pub const DEFAULT_SIGMA_FLOOR_STOCK_BPS: u16 = 90;
+/// Massive shift guard default, 12 Dec 2026: confirm refuses
+/// only when live combined odds moved more than 25 percent
+/// between the confirm tap and signing. Small moves place at
+/// the live odds shown. Live value in config reserved[25..27].
+pub const DEFAULT_MASSIVE_SHIFT_BPS: u16 = 2500;
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 
 /// Aggregate exposure cap, fix 3, 5 Dec 2026, raised to 1500
@@ -965,7 +985,7 @@ pub struct Config {
     pub max_multi_legs: u8,
     pub max_multi_stake_base: u64,
     pub aggregate_max_liability_base: u64,
-    pub reserved: [u8; 16],
+    pub reserved: [u8; 32],
 }
 
 impl Config {
@@ -980,7 +1000,7 @@ impl Config {
             max_multi_legs: DEFAULT_MAX_MULTI_LEGS,
             max_multi_stake_base: DEFAULT_MAX_MULTI_STAKE_BASE,
             aggregate_max_liability_base: DEFAULT_AGGREGATE_MAX_LIABILITY_BASE,
-            reserved: [0u8; 16],
+            reserved: [0u8; 32],
         }
     }
     pub fn config_pda(program_id: &Pubkey) -> (Pubkey, u8) {
@@ -1015,6 +1035,54 @@ impl Config {
     }
     pub fn set_skew_scale_usdc(&mut self, v: u32) {
         self.reserved[11..15].copy_from_slice(&v.to_le_bytes());
+    }
+    fn sigma_floor_at(&self, off: usize, default: u16) -> u16 {
+        let v = u16::from_le_bytes(self.reserved[off..off + 2].try_into().unwrap());
+        if v == 0 { default } else { v }
+    }
+    /// Sigma floor for a market source id, reserved[15..25]:
+    /// BTC, ETH, SOL, Tier crypto, Tier stock, u16 bps each.
+    /// Stock is read from the stored source id, tokenized or
+    /// bstocks, the same ids the keeper creates stock markets
+    /// with, never a hardcoded asset list.
+    pub fn sigma_floor_bps_for_source(&self, source_id: &[u8; 32]) -> u64 {
+        let name = source_id_str(source_id);
+        let v = if name == "BTC" || name == "bitcoin" {
+            self.sigma_floor_at(15, DEFAULT_SIGMA_FLOOR_BTC_BPS)
+        } else if name == "ETH" || name == "ethereum" {
+            self.sigma_floor_at(17, DEFAULT_SIGMA_FLOOR_ETH_BPS)
+        } else if name == "SOL" || name == "solana" {
+            self.sigma_floor_at(19, DEFAULT_SIGMA_FLOOR_SOL_BPS)
+        } else if name.contains("tokenized") || name.contains("bstocks") {
+            self.sigma_floor_at(23, DEFAULT_SIGMA_FLOOR_STOCK_BPS)
+        } else {
+            self.sigma_floor_at(21, DEFAULT_SIGMA_FLOOR_CRYPTO_BPS)
+        };
+        v as u64
+    }
+    pub fn set_sigma_floors_bps(&mut self, btc: u16, eth: u16, sol: u16, crypto: u16, stock: u16) {
+        self.reserved[15..17].copy_from_slice(&btc.to_le_bytes());
+        self.reserved[17..19].copy_from_slice(&eth.to_le_bytes());
+        self.reserved[19..21].copy_from_slice(&sol.to_le_bytes());
+        self.reserved[21..23].copy_from_slice(&crypto.to_le_bytes());
+        self.reserved[23..25].copy_from_slice(&stock.to_le_bytes());
+    }
+    /// Massive shift threshold, reserved[25..27], bps of
+    /// combined odds movement. 0 means unset, default applies.
+    pub fn massive_shift_bps(&self) -> u16 {
+        let v = u16::from_le_bytes(self.reserved[25..27].try_into().unwrap());
+        if v == 0 { DEFAULT_MASSIVE_SHIFT_BPS } else { v }
+    }
+    pub fn set_massive_shift_bps(&mut self, v: u16) {
+        self.reserved[25..27].copy_from_slice(&v.to_le_bytes());
+    }
+    /// Effective sigma for a market: stored sigma or class
+    /// fallback, raised to the config class floor. This is the
+    /// one sigma every odds path prices with.
+    pub fn effective_sigma_bps(&self, market: &Market) -> u64 {
+        market
+            .sigma_hourly_bps()
+            .max(self.sigma_floor_bps_for_source(&market.source_id))
     }
 }
 
@@ -1101,5 +1169,28 @@ mod book_cap_tests {
         assert_eq!(back2.skew_scale_usdc(), 200);
         assert_eq!(back2.book_cap_percent(), 70);
         assert_eq!(back2.total_liability_base(), 1_843_559_368);
+        // Sigma floors unset read calmer defaults per class,
+        // set values round trip, book fields untouched.
+        assert_eq!(back2.sigma_floor_bps_for_source(&source_id_from_str("bitcoin")), 120);
+        assert_eq!(back2.sigma_floor_bps_for_source(&source_id_from_str("ethereum")), 150);
+        assert_eq!(back2.sigma_floor_bps_for_source(&source_id_from_str("solana")), 450);
+        assert_eq!(back2.sigma_floor_bps_for_source(&source_id_from_str("dogecoin")), 225);
+        assert_eq!(back2.sigma_floor_bps_for_source(&source_id_from_str("apple-tokenized-stock")), 90);
+        assert_eq!(back2.massive_shift_bps(), DEFAULT_MASSIVE_SHIFT_BPS);
+        let mut c3 = back2.clone();
+        c3.set_sigma_floors_bps(120, 150, 450, 225, 90);
+        c3.set_massive_shift_bps(2500);
+        let back3 = Config::try_from_slice(&borsh::to_vec(&c3).unwrap()).unwrap();
+        assert_eq!(back3.sigma_floor_bps_for_source(&source_id_from_str("dogecoin")), 225);
+        assert_eq!(back3.massive_shift_bps(), 2500);
+        assert_eq!(back3.book_cap_percent(), 70);
+        // Effective sigma: stored 150 crypto raised to floor
+        // 225, stored 200 stock raised to 90 floor stays 200.
+        let mut m = Market::new(Pubkey::new_unique(), "q", 1, 1, 1, 1, source_id_from_str("dogecoin"));
+        m.set_sigma_bps(150);
+        assert_eq!(back3.effective_sigma_bps(&m), 225);
+        let mut ms = Market::new(Pubkey::new_unique(), "q", 1, 1, 1, 1, source_id_from_str("apple-tokenized-stock"));
+        ms.set_sigma_bps(60);
+        assert_eq!(back3.effective_sigma_bps(&ms), 90);
     }
 }
