@@ -1,0 +1,607 @@
+// /api/tier2: Tier 2 user-created pool markets on memecoins,
+// one function for both actions because the Hobby plan allows
+// 12 serverless functions and api/ was at 13 with the check
+// and markets endpoints split (deployment failed 11 Dec 2026,
+// exceeded_serverless_functions_per_deployment).
+//
+// POST /api/tier2?action=check { mint, creator? }: can this
+// token have a Tier 2 market? Rules agreed 11 Dec 2026, checked
+// server side because the program cannot read CoinGecko: token
+// listed on CoinGecko, DEX liquidity at least 50,000 USD, 24h
+// DEX volume at least 10,000 USD, GT score at least 60, mint
+// and freeze authority revoked, one live market per token, max
+// 3 live created markets per wallet. Answer is always JSON
+// with ok and plain English reasons, one per failed check.
+// Upstream failure is ok false with a retry reason, never a
+// 500 stack. This action only checks, it creates nothing.
+//
+// GET /api/tier2?action=markets: live markets (open, close in
+// the future) and recently closed ones (closed in the last 7
+// days) from Supabase user_markets, newest close first. Pool
+// totals and live price are read from chain and CoinGecko by
+// the site, this list is the index of which markets exist.
+//
+// POST /api/tier2?action=markets: records a market after the
+// creator signed the create transaction. The record is never
+// taken on trust: the market account is read from devnet and
+// must belong to the Tier 2 program, and creator, token mint,
+// start price, close time and market id must match what is on
+// chain. One live market per token and max 3 live created
+// markets per wallet are checked again here, and a duplicate
+// market address is rejected. The keeper settles from this
+// table, so a market that is not recorded here does not settle.
+//
+// Sources: CoinGecko onchain token and token info endpoints,
+// Solana mainnet mint account (mint and freeze authority),
+// devnet market account, Supabase user_markets. Keys come from
+// env, server only, never returned, never logged.
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const HELIUS_API_KEY = process.env.HELIUS_API_KEY || '';
+const DEVNET_RPC = HELIUS_API_KEY
+  ? `https://devnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`
+  : 'https://api.devnet.solana.com';
+const TIER2_PROGRAM_ID = 'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL';
+const MAX_LIVE_PER_CREATOR = 3;
+const RECENT_CLOSED_SECS = 7 * 24 * 3600;
+
+function json(res: any, status: number, body: unknown): void {
+  res.setHeader('content-type', 'application/json');
+  res.status(status).json(body);
+}
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function base58Decode(s: string): Uint8Array {
+  let n = 0n;
+  for (const ch of s) {
+    const v = B58_ALPHABET.indexOf(ch);
+    if (v < 0) throw new Error('bad base58');
+    n = n * 58n + BigInt(v);
+  }
+  let leading = 0;
+  for (const ch of s) {
+    if (ch !== '1') break;
+    leading += 1;
+  }
+  const body: number[] = [];
+  while (n > 0n) {
+    body.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  const out = new Uint8Array(leading + body.length);
+  out.set(body, leading);
+  return out;
+}
+
+function base58Encode(bytes: Uint8Array): string {
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let s = '';
+  while (n > 0n) {
+    s = B58_ALPHABET[Number(n % 58n)] + s;
+    n /= 58n;
+  }
+  for (const b of bytes) {
+    if (b === 0) s = '1' + s;
+    else break;
+  }
+  return s || '1';
+}
+
+function isPubkey(s: unknown): s is string {
+  if (typeof s !== 'string') return false;
+  const t = s.trim();
+  if (t.length < 32 || t.length > 44) return false;
+  try {
+    return base58Decode(t).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+async function sb(path: string, method = 'GET', body?: unknown, prefer?: string): Promise<any> {
+  if (!SUPABASE_URL || !SERVICE_KEY) throw new Error('Supabase not configured');
+  const headers: Record<string, string> = {
+    apikey: SERVICE_KEY,
+    Authorization: `Bearer ${SERVICE_KEY}`,
+    'content-type': 'application/json',
+  };
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(text);
+      const code = typeof parsed.code === 'string' ? parsed.code : '';
+      const msg = typeof parsed.message === 'string' ? parsed.message : '';
+      detail = [code, msg].filter(Boolean).join(' ');
+    } catch {
+      detail = '';
+    }
+    throw new Error(`Supabase request failed (${res.status})${detail ? `: ${detail}` : ''}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+const SELECT =
+  'market_id,market_address,token_mint,coingecko_id,token_name,token_symbol,token_image,' +
+  'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at';
+
+function shapeMarket(row: any): any {
+  return {
+    marketId: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
+    address: row.market_address || null,
+    mint: row.token_mint,
+    coingeckoId: row.coingecko_id,
+    name: row.token_name || null,
+    symbol: row.token_symbol || null,
+    image: row.token_image || null,
+    creator: row.creator_wallet,
+    startPriceUsd: row.threshold_usd === null ? null : Number(row.threshold_usd),
+    closeTs: Number(row.close_ts),
+    status: row.status,
+    winningSide: row.winner_side === null || row.winner_side === undefined ? null : Number(row.winner_side),
+    closePriceUsd:
+      row.close_price_usd === null || row.close_price_usd === undefined
+        ? null
+        : Number(row.close_price_usd),
+    createTx: row.create_tx || null,
+    createdAt: row.created_at || null,
+  };
+}
+
+// Tier 2 market account, 220 bytes: discriminator 0, creator 8,
+// token_mint 40, coingecko_id 72, start_price_micro_usd 104,
+// close_price_micro_usd 112, created_ts 120, close_ts 128,
+// seed_base 136, yes_total 144, no_total 152, distributable 160,
+// resolved_ts 168, market_id 176, status 184, winning_side 185.
+async function readTier2Market(address: string): Promise<any | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 10_000);
+  try {
+    const res = await fetch(DEVNET_RPC, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getAccountInfo',
+        params: [address, { encoding: 'base64' }],
+      }),
+      signal: ctrl.signal,
+    });
+    const data: any = await res.json();
+    if (!res.ok || data.error) throw new Error('Chain read failed');
+    const info = data.result?.value;
+    if (!info) return null;
+    if (info.owner !== TIER2_PROGRAM_ID) return null;
+    const buf = Buffer.from(info.data[0], 'base64');
+    if (buf.length < 220) return null;
+    if (buf.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
+    return {
+      creator: base58Encode(buf.subarray(8, 40)),
+      tokenMint: base58Encode(buf.subarray(40, 72)),
+      startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
+      closeTs: Number(buf.readBigInt64LE(128)),
+      marketId: Number(buf.readBigUInt64LE(176)),
+      status: buf[184],
+    };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function handleGet(res: any): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  const [live, recent] = await Promise.all([
+    sb(
+      `user_markets?status=eq.open&close_ts=gt.${now}&select=${SELECT}` +
+        `&order=close_ts.asc&limit=100`,
+    ),
+    sb(
+      `user_markets?close_ts=lte.${now}&close_ts=gt.${now - RECENT_CLOSED_SECS}&select=${SELECT}` +
+        `&order=close_ts.desc&limit=50`,
+    ),
+  ]);
+  json(res, 200, {
+    ok: true,
+    live: (Array.isArray(live) ? live : []).map(shapeMarket),
+    recentlyClosed: (Array.isArray(recent) ? recent : []).map(shapeMarket),
+  });
+}
+
+async function handlePost(req: any, res: any): Promise<void> {
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const marketId = Number(body.marketId);
+  const address = typeof body.address === 'string' ? body.address.trim() : '';
+  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+  const coingeckoId = typeof body.coingeckoId === 'string' ? body.coingeckoId.trim() : '';
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+  const symbol = typeof body.symbol === 'string' ? body.symbol.trim().slice(0, 20) : '';
+  const image = typeof body.image === 'string' ? body.image.trim().slice(0, 500) : '';
+  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+  const startPriceUsd = Number(body.startPriceUsd);
+  const closeTs = Number(body.closeTs);
+  const createTx = typeof body.createTx === 'string' ? body.createTx.trim() : '';
+
+  if (!Number.isInteger(marketId) || marketId <= 0) {
+    json(res, 400, { ok: false, error: 'marketId is required' });
+    return;
+  }
+  if (!isPubkey(address) || !isPubkey(mint) || !isPubkey(creator)) {
+    json(res, 400, { ok: false, error: 'address, mint and creator must be Solana addresses' });
+    return;
+  }
+  if (!coingeckoId || coingeckoId.length > 100) {
+    json(res, 400, { ok: false, error: 'coingeckoId is required' });
+    return;
+  }
+  if (!Number.isFinite(startPriceUsd) || startPriceUsd <= 0) {
+    json(res, 400, { ok: false, error: 'startPriceUsd must be above zero' });
+    return;
+  }
+  if (!Number.isInteger(closeTs) || closeTs <= 0) {
+    json(res, 400, { ok: false, error: 'closeTs is required' });
+    return;
+  }
+  if (createTx && !/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(createTx)) {
+    json(res, 400, { ok: false, error: 'createTx is not a transaction signature' });
+    return;
+  }
+
+  // Chain truth first: the market must exist, belong to the
+  // Tier 2 program, and match the record being saved.
+  let onChain: any;
+  try {
+    onChain = await readTier2Market(address);
+  } catch {
+    json(res, 502, { ok: false, error: 'Could not read the market on chain. Try again in a moment.' });
+    return;
+  }
+  if (!onChain) {
+    json(res, 400, { ok: false, error: 'That market was not found on chain' });
+    return;
+  }
+  if (
+    onChain.marketId !== marketId ||
+    onChain.creator !== creator ||
+    onChain.tokenMint !== mint ||
+    onChain.closeTs !== closeTs ||
+    Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1
+  ) {
+    json(res, 400, { ok: false, error: 'Market details do not match the chain' });
+    return;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const [dup, liveForToken, creatorLive] = await Promise.all([
+    sb(`user_markets?market_address=eq.${encodeURIComponent(address)}&select=id&limit=1`),
+    sb(
+      `user_markets?token_mint=eq.${encodeURIComponent(mint)}&status=eq.open&close_ts=gt.${now}` +
+        `&select=market_address&limit=1`,
+    ),
+    sb(
+      `user_markets?creator_wallet=eq.${encodeURIComponent(creator)}&status=eq.open&close_ts=gt.${now}` +
+        `&select=id&limit=10`,
+    ),
+  ]);
+  if (Array.isArray(dup) && dup.length > 0) {
+    json(res, 409, { ok: false, error: 'This market is already recorded' });
+    return;
+  }
+  if (Array.isArray(liveForToken) && liveForToken.length > 0) {
+    json(res, 409, { ok: false, error: 'This token already has a live market' });
+    return;
+  }
+  if (Array.isArray(creatorLive) && creatorLive.length >= MAX_LIVE_PER_CREATOR) {
+    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_PER_CREATOR} live markets` });
+    return;
+  }
+
+  // user_markets.creator_wallet references users, so make sure
+  // the creator row exists before inserting the market.
+  await sb('users', 'POST', { wallet_address: creator }, 'resolution=ignore-duplicates');
+
+  const row = {
+    creator_wallet: creator,
+    coingecko_id: coingeckoId,
+    token_mint: mint,
+    direction: 'yes',
+    threshold_usd: startPriceUsd,
+    close_ts: closeTs,
+    status: 'open',
+    market_id: marketId,
+    market_address: address,
+    token_name: name || null,
+    token_symbol: symbol || null,
+    token_image: image || null,
+    create_tx: createTx || null,
+  };
+  const saved = await sb('user_markets', 'POST', row, 'return=representation');
+  const savedRow = Array.isArray(saved) ? saved[0] : saved;
+  json(res, 200, { ok: true, market: savedRow ? shapeMarket({ ...row, ...savedRow }) : shapeMarket(row) });
+}
+
+async function handleMarkets(req: any, res: any): Promise<void> {
+  try {
+    if (req.method === 'GET') {
+      await handleGet(res);
+      return;
+    }
+    if (req.method === 'POST') {
+      await handlePost(req, res);
+      return;
+    }
+    json(res, 405, { error: 'GET or POST only' });
+  } catch (e) {
+    json(res, 502, {
+      ok: false,
+      error: 'Tier 2 markets are unavailable right now. Try again in a moment.',
+    });
+    void e;
+  }
+}
+
+const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY;
+const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
+const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
+const MAINNET_RPC = 'https://api.mainnet-beta.solana.com';
+const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+
+const MIN_LIQUIDITY_USD = 50_000;
+const MIN_VOLUME_24H_USD = 10_000;
+const MIN_GT_SCORE = 60;
+
+function usd(n: number): string {
+  return '$' + Math.round(n).toLocaleString('en-US');
+}
+
+async function fetchJson(url: string, init?: any): Promise<{ status: number; data: any }> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 10_000);
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const text = await res.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function coingecko(path: string): Promise<{ status: number; data: any }> {
+  const base = COINGECKO_API_KEY ? COINGECKO_PRO_BASE : COINGECKO_PUBLIC_BASE;
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (COINGECKO_API_KEY) headers['x-cg-pro-api-key'] = COINGECKO_API_KEY;
+  return fetchJson(`${base}${path}`, { headers });
+}
+
+// Mint and freeze authority from the mainnet mint account.
+// SPL mint layout: mintAuthorityOption u32 at 0, supply u64 at
+// 36, decimals at 44, isInitialized at 45, freezeAuthorityOption
+// u32 at 46. Token-2022 mints keep the same first 82 bytes.
+async function mintAuthorities(mint: string): Promise<
+  | { kind: 'ok'; mintRevoked: boolean; freezeRevoked: boolean }
+  | { kind: 'missing' }
+  | { kind: 'not-a-mint' }
+  | { kind: 'error' }
+> {
+  try {
+    const { status, data } = await fetchJson(MAINNET_RPC, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getAccountInfo',
+        params: [mint, { encoding: 'base64' }],
+      }),
+    });
+    if (status !== 200 || !data || data.error) return { kind: 'error' };
+    const info = data.result?.value;
+    if (!info) return { kind: 'missing' };
+    if (info.owner !== TOKEN_PROGRAM && info.owner !== TOKEN_2022_PROGRAM) {
+      return { kind: 'not-a-mint' };
+    }
+    const buf = Buffer.from(info.data[0], 'base64');
+    if (buf.length < 82) return { kind: 'not-a-mint' };
+    return {
+      kind: 'ok',
+      mintRevoked: buf.readUInt32LE(0) === 0,
+      freezeRevoked: buf.readUInt32LE(46) === 0,
+    };
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+async function handleCheck(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+  if (!isPubkey(mint)) {
+    json(res, 200, {
+      ok: false,
+      reasons: ['That is not a valid Solana contract address. Paste the token mint address and try again.'],
+      token: null,
+      liveMarket: null,
+      creatorLiveCount: null,
+    });
+    return;
+  }
+  if (creator && !isPubkey(creator)) {
+    json(res, 200, {
+      ok: false,
+      reasons: ['That creator wallet address is not valid.'],
+      token: null,
+      liveMarket: null,
+      creatorLiveCount: null,
+    });
+    return;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const reasons: string[] = [];
+  let token: any = null;
+  let liveMarket: any = null;
+  let creatorLiveCount: number | null = null;
+
+  const [cgToken, cgInfo, auth, liveRows, creatorRows] = await Promise.all([
+    coingecko(`/onchain/networks/solana/tokens/${mint}`).catch(() => ({ status: 0, data: null })),
+    coingecko(`/onchain/networks/solana/tokens/${mint}/info`).catch(() => ({ status: 0, data: null })),
+    mintAuthorities(mint),
+    sb(
+      `user_markets?token_mint=eq.${encodeURIComponent(mint)}&status=eq.open&close_ts=gt.${now}` +
+        `&select=market_id,market_address,close_ts&order=close_ts.asc&limit=1`,
+    ).catch(() => null),
+    creator
+      ? sb(
+          `user_markets?creator_wallet=eq.${encodeURIComponent(creator)}&status=eq.open&close_ts=gt.${now}` +
+            `&select=id&limit=10`,
+        ).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  // CoinGecko token: listing, liquidity, volume, price.
+  const attrs = cgToken.data?.data?.attributes;
+  if (cgToken.status === 404) {
+    reasons.push('This token is not listed on CoinGecko, so it cannot have a market yet.');
+  } else if (cgToken.status !== 200 || !attrs) {
+    reasons.push('Could not check this token on CoinGecko right now. Try again in a moment.');
+  } else {
+    const liquidityUsd = Number(attrs.total_reserve_in_usd);
+    const volume24hUsd = Number(attrs.volume_usd?.h24);
+    const priceUsd = Number(attrs.price_usd);
+    const gtScore = Number(cgInfo.data?.data?.attributes?.gt_score);
+    token = {
+      mint,
+      coingeckoId: typeof attrs.coingecko_coin_id === 'string' ? attrs.coingecko_coin_id : null,
+      name: typeof attrs.name === 'string' ? attrs.name : null,
+      symbol: typeof attrs.symbol === 'string' ? attrs.symbol : null,
+      image: typeof attrs.image_url === 'string' ? attrs.image_url : null,
+      priceUsd: Number.isFinite(priceUsd) && priceUsd > 0 ? priceUsd : null,
+      liquidityUsd: Number.isFinite(liquidityUsd) ? liquidityUsd : null,
+      volume24hUsd: Number.isFinite(volume24hUsd) ? volume24hUsd : null,
+      gtScore: Number.isFinite(gtScore) ? gtScore : null,
+      mintAuthorityRevoked: auth.kind === 'ok' ? auth.mintRevoked : null,
+      freezeAuthorityRevoked: auth.kind === 'ok' ? auth.freezeRevoked : null,
+    };
+    if (!token.coingeckoId) {
+      reasons.push('This token is not listed on CoinGecko, so it cannot have a market yet.');
+    }
+    if (token.liquidityUsd === null || token.liquidityUsd < MIN_LIQUIDITY_USD) {
+      reasons.push(
+        `Liquidity is ${token.liquidityUsd === null ? 'unknown' : usd(token.liquidityUsd)}, below the ${usd(MIN_LIQUIDITY_USD)} minimum.`,
+      );
+    }
+    if (token.volume24hUsd === null || token.volume24hUsd < MIN_VOLUME_24H_USD) {
+      reasons.push(
+        `24 hour volume is ${token.volume24hUsd === null ? 'unknown' : usd(token.volume24hUsd)}, below the ${usd(MIN_VOLUME_24H_USD)} minimum.`,
+      );
+    }
+    if (token.gtScore === null) {
+      reasons.push('Could not read the safety score for this token. Try again in a moment.');
+    } else if (token.gtScore < MIN_GT_SCORE) {
+      reasons.push(`Safety score is ${Math.round(token.gtScore)}, below the ${MIN_GT_SCORE} minimum.`);
+    }
+    if (token.priceUsd === null) {
+      reasons.push('No live price for this token right now. Try again in a moment.');
+    }
+  }
+
+  // Mint and freeze authority, from chain, not from CoinGecko.
+  if (auth.kind === 'missing') {
+    reasons.push('This contract address was not found on Solana. Check the address and try again.');
+  } else if (auth.kind === 'not-a-mint') {
+    reasons.push('This address is not a token mint. Paste the token contract address.');
+  } else if (auth.kind === 'error') {
+    reasons.push('Could not check this token on chain right now. Try again in a moment.');
+  } else {
+    if (!auth.mintRevoked) {
+      reasons.push('Mint authority is still active, so more of this token can be created. It cannot have a market.');
+    }
+    if (!auth.freezeRevoked) {
+      reasons.push('Freeze authority is still active, so wallets can be frozen. It cannot have a market.');
+    }
+  }
+
+  // One live market per token, max 3 live per creator.
+  if (liveRows === null) {
+    reasons.push('Could not check for an existing market right now. Try again in a moment.');
+  } else if (Array.isArray(liveRows) && liveRows.length > 0) {
+    const row = liveRows[0];
+    liveMarket = {
+      marketId: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
+      address: row.market_address || null,
+      closeTs: Number(row.close_ts),
+    };
+    reasons.push('This token already has a live market. Bet on that one instead.');
+  }
+  if (creator) {
+    if (creatorRows === null) {
+      reasons.push('Could not check your live markets right now. Try again in a moment.');
+    } else if (Array.isArray(creatorRows)) {
+      creatorLiveCount = creatorRows.length;
+      if (creatorLiveCount >= MAX_LIVE_PER_CREATOR) {
+        reasons.push(
+          `You already have ${creatorLiveCount} live markets. The limit is ${MAX_LIVE_PER_CREATOR} at a time, wait for one to close.`,
+        );
+      }
+    }
+  }
+
+  json(res, 200, {
+    ok: reasons.length === 0,
+    reasons,
+    token,
+    liveMarket,
+    creatorLiveCount,
+  });
+}
+
+export default async function handler(req: any, res: any): Promise<void> {
+  let action = '';
+  if (req.query && typeof req.query.action === 'string') {
+    action = req.query.action;
+  } else if (typeof req.url === 'string') {
+    try {
+      action = new URL(req.url, 'http://localhost').searchParams.get('action') || '';
+    } catch {
+      action = '';
+    }
+  }
+  if (action === 'check') {
+    await handleCheck(req, res);
+    return;
+  }
+  if (action === 'markets') {
+    await handleMarkets(req, res);
+    return;
+  }
+  json(res, 400, { ok: false, error: 'Unknown action' });
+}
