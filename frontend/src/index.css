@@ -36,9 +36,16 @@ input, select { font-family: inherit; }
 .asset-tab.active, .duration-tab.active { background: #050505; color: #ffd400; }
 .assetbar .spacer { flex: 1; }
 .live-line { font-size: 13px; color: #333; }
-.layout { display: block; margin-top: 16px; }
-.markets { min-width: 0; }
-.slip-col { min-width: 0; margin-top: 16px; }
+/* Paste a code sits in the slip column on desktop, SportyBet
+   style, 11 Dec 2026: a compact box above the bet slip instead
+   of a full width panel pushing markets down. It is a grid
+   item of the layout, so on mobile it stacks compact above
+   markets and stays reachable, full width of the screen. */
+.layout { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "paste" "markets" "slip"; gap: 16px; margin-top: 16px; align-items: start; }
+.markets { grid-area: markets; min-width: 0; }
+.slip-col { grid-area: slip; min-width: 0; }
+#paste-code { grid-area: paste; margin-bottom: 0; }
+#paste-code .btn { display: block; width: 100%; text-align: center; }
 .tabs { display: flex; border: 1px solid #050505; background: #fff; }
 .tab { flex: 1; border: 0; border-right: 1px solid #050505; background: #fff; color: #050505; padding: 10px 8px; font-size: 14px; font-weight: 700; }
 .tab:last-child { border-right: 0; }
@@ -155,8 +162,7 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
   .footer-powered span { display: block; }
 }
 @media (min-width: 1024px) {
-  .layout { display: grid; grid-template-columns: minmax(0, 7fr) minmax(300px, 5fr); gap: 20px; align-items: start; }
-  .slip-col { margin-top: 0; }
+  .layout { grid-template-columns: minmax(0, 7fr) minmax(300px, 5fr); grid-template-areas: "markets paste" "markets slip"; gap: 20px; }
   .slip-panel { position: sticky; top: 12px; }
   .market-row { grid-template-columns: minmax(0, 1.6fr) auto auto auto auto; }
 }
@@ -230,6 +236,11 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
    borders as Tier 1, no gradients. Rows reuse .market-row, with
    a pool totals cell and a bet panel under the row. */
 .t2-section { margin-top: 16px; }
+/* Create box compact and left aligned on desktop, 11 Dec 2026,
+   not full content width. Mobile is narrower than the cap, so
+   it stays full width there. Buttons full width, tidy. */
+#t2-create { max-width: 520px; }
+#t2-create .btn { display: block; width: 100%; text-align: center; }
 .t2-market { border-bottom: 1px solid #ddd; }
 .t2-market:last-child { border-bottom: 0; }
 .t2-market .market-row { border-bottom: 0; }

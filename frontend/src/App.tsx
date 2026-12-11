@@ -3986,25 +3986,24 @@ export default function App() {
         );
       })()}
 
-      <section className="card" id="paste-code">
-        <h2>Paste a code</h2>
-        <input
-          value={pasteInput}
-          onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') loadPastedCode(); }}
-          placeholder="VKXBRS or agora-alpha-nine.vercel.app/bet/VKXBRS"
-          aria-label="Paste a shared bet code or link"
-        />
-        <button className="btn" type="button" onClick={loadPastedCode}>
-          Load this bet
-        </button>
-        {pasteError && (
-          <p>That code was not found, check it and try again.</p>
-        )}
-      </section>
-
-
       <main className="layout">
+        <section className="card" id="paste-code">
+          <h2>Paste a code</h2>
+          <p>To load a bet, paste its booking code or link.</p>
+          <input
+            value={pasteInput}
+            onChange={(e) => { setPasteInput(e.target.value); setPasteError(false); }}
+            onKeyDown={(e) => { if (e.key === 'Enter') loadPastedCode(); }}
+            placeholder="Booking code"
+            aria-label="Paste a shared bet code or link"
+          />
+          <button className="btn" type="button" onClick={loadPastedCode}>
+            Load this bet
+          </button>
+          {pasteError && (
+            <p>That code was not found, check it and try again.</p>
+          )}
+        </section>
         <div className="markets">
       <section className="market-list" aria-label="Markets">
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>

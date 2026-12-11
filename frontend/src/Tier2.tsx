@@ -543,12 +543,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       <section className="card" id="t2-create">
         <h2>Create a memecoin market</h2>
         <p>
-          Paste a token contract address. Agora checks the token, you sign and pay{' '}
-          {TIER2_CREATOR_FEE_SOL} SOL, and the market goes live for 24 hours: will the price
-          go up or down from where it is now. Agora seeds the pool with {TIER2_SEED_USDC} USDC,
-          half Yes and half No. You earn 0.5 percent of the pool when it settles, and you
-          cannot bet on your own market. One live market per token, up to 3 live markets
-          per wallet.
+          Paste a Solana token contract address. Agora checks it, you sign and pay{' '}
+          {TIER2_CREATOR_FEE_SOL} SOL, and a 24 hour market goes live. Agora seeds the pool
+          with {TIER2_SEED_USDC} USDC, half Yes and half No. You earn 0.5 percent of the
+          pool and cannot bet on your own market. One live market per token, up to 3 per
+          wallet.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
         <input
