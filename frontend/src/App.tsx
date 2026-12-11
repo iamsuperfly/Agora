@@ -3829,7 +3829,7 @@ export default function App() {
       <nav className="assetbar" aria-label="Asset class and market time">
         <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => setAssetClass('crypto')}>Crypto</button>
         <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => setAssetClass('stocks')}>Stocks</button>
-        <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => setAssetClass('memecoins')}>Memecoin markets</button>
+        <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => setAssetClass('memecoins')}>Long Tail</button>
         <span className="spacer" />
         {assetClass !== 'memecoins' && assetSeries.map((s, i) => (
           <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>

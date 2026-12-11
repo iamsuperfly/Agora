@@ -414,7 +414,7 @@ function normalizeStatus(value: unknown): number {
 
 export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
   const res = await fetch('/api/tier2?action=markets');
-  if (!res.ok) throw new Error('Memecoin markets are unavailable right now, retrying.');
+  if (!res.ok) throw new Error('Long Tail markets are unavailable right now, retrying.');
   const data = await res.json();
   const rows = Array.isArray(data)
     ? data

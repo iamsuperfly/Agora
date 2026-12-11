@@ -1,4 +1,4 @@
-// Memecoin markets section, Tier 2, 11 Dec 2026. User-created
+// Long Tail section, Tier 2, 11 Dec 2026. User-created
 // pool markets: will the price go up or down in 24 hours, Yes
 // up, No down. Browsing and token checking need no wallet, the
 // wallet gate sits at create, place bet and claim, same as
@@ -158,7 +158,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       }
       setLivePrices((prev) => ({ ...prev, ...prices }));
     } catch {
-      setListError('Memecoin markets are unavailable right now, retrying.');
+      setListError('Long Tail markets are unavailable right now, retrying.');
     } finally {
       setLoading(false);
       loadInFlight.current = false;
@@ -600,8 +600,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         )}
       </section>
 
-      <section className="market-list" aria-label="Memecoin markets">
-        <h2>Memecoin markets</h2>
+      <section className="market-list" aria-label="Long Tail">
+        <h2>Long Tail</h2>
         <p className="market-note">
           Will the price go up or down in 24 hours. Yes is up, No is down. Bets are{' '}
           {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool after a
