@@ -549,26 +549,6 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
 
-      <section className="market-list" aria-label="Long Tail">
-        <h2>Long Tail</h2>
-        <p className="market-note">
-          Will the price go up or down in 24 hours? Yes is up, No is down. Bets are{' '}
-          {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
-        </p>
-        {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
-        {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
-        {!loading && !listError && liveRows.length === 0 && (
-          <p className="market-note">No live memecoin markets yet. Create the first one below.</p>
-        )}
-        {liveRows.map(renderRow)}
-      </section>
-
-      {closedRows.length > 0 && (
-        <section className="market-list" aria-label="Closed memecoin markets">
-          <h2>Closed memecoin markets</h2>
-          {closedRows.map(renderRow)}
-        </section>
-      )}
       <section className="card" id="t2-create">
         <h2>Create a market</h2>
         <p>
@@ -643,6 +623,28 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           </div>
         )}
       </section>
+
+
+      <section className="market-list" aria-label="Long Tail">
+        <h2>Long Tail</h2>
+        <p className="market-note">
+          Will the price go up or down in 24 hours? Yes is up, No is down. Bets are{' '}
+          {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
+        </p>
+        {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
+        {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
+        {!loading && !listError && liveRows.length === 0 && (
+          <p className="market-note">No live memecoin markets yet. Create the first one above.</p>
+        )}
+        {liveRows.map(renderRow)}
+      </section>
+
+      {closedRows.length > 0 && (
+        <section className="market-list" aria-label="Closed memecoin markets">
+          <h2>Closed memecoin markets</h2>
+          {closedRows.map(renderRow)}
+        </section>
+      )}
 
     </div>
   );

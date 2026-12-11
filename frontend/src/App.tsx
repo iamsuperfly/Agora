@@ -4105,7 +4105,7 @@ export default function App() {
                   {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
                   {m.betCount !== null && m.stakedUsdc !== null
                     ? m.betCount === 0
-                      ? ' · No bets'
+                      ? ''
                       : ` · ${m.betCount} ${m.betCount === 1 ? 'bet' : 'bets'} · ${m.stakedUsdc.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC staked`
                     : ''}
                   {o && (o.yes !== null || o.no !== null)

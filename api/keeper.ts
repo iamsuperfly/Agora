@@ -494,25 +494,18 @@ async function buildLockFromCoinGecko(): Promise<{ crypto: { symbol: string; id:
   return { crypto, stocks };
 }
 
-// Threshold decimals follow price size, never an asset list.
-// Rounding every asset to two decimals put DOGE at $0.0469
-// against a $0.05 threshold, 6 percent away, odds at the cap.
-function thresholdDecimals(priceUsd: number): number {
-  const size = Math.abs(priceUsd);
-  if (size >= 10000) return 0;
-  if (size >= 100) return 2;
-  if (size >= 10) return 3;
-  if (size >= 0.5) return 4;
-  if (size >= 0.1) return 5;
-  return 6;
-}
+// Threshold is the exact live price in micro USD, no rounding
+// by size. Rounding put DOGE at $0.0469 against a $0.05
+// threshold and hid the exact price on small markets.
 function thresholdForAsset(asset: string, priceUsd: number): number {
-  const factor = 10 ** thresholdDecimals(priceUsd);
-  return Math.max(1 / factor, Math.round(priceUsd * factor) / factor);
+  return Math.max(1, Math.round(priceUsd * 1_000_000)) / 1_000_000;
 }
 
 function thresholdTextForAsset(asset: string, thresholdUsd: number): string {
-  return thresholdUsd.toFixed(thresholdDecimals(thresholdUsd));
+  const micro = Math.round(thresholdUsd * 1_000_000);
+  const whole = Math.floor(micro / 1_000_000);
+  const frac = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
 function json(res: any, status: number, body: unknown): void {

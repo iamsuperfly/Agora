@@ -1,5 +1,5 @@
 import { PublicKey } from '@solana/web3.js';
-import { formatPriceUsd, priceDecimals } from './priceFormat';
+import { formatPriceUsd } from './priceFormat';
 
 export const KEEPER_CREATOR = new PublicKey(
   'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9',
@@ -159,15 +159,13 @@ export function questionFor(series: Series, thresholdUsd: number, referenceUsd?:
   return `Will ${series.asset} close above ${formatPriceUsd(thresholdUsd, referenceUsd)} in ${series.label}?`;
 }
 
-// Threshold from the live price, rounded to the decimals its
-// size is shown with, so the preview question matches the
-// price line next to it.
+// Threshold is the exact live price in micro USD, same as the
+// keeper writes on chain. No rounding by size.
 export function roundThresholdUsd(priceUsd: number, _asset: string = 'SOL'): number {
-  const factor = 10 ** priceDecimals(priceUsd);
-  return Math.max(1 / factor, Math.round(priceUsd * factor) / factor);
+  return Math.max(1, Math.round(priceUsd * 1_000_000)) / 1_000_000;
 }
 
-// Threshold as text, decimals by size. Pass the live or close
+// Threshold as text, exact micro value. Pass the live or close
 // price as reference so both sides of the question line up.
 export function formatThresholdUsd(_asset: string, thresholdUsd: number, referenceUsd?: number): string {
   return formatPriceUsd(thresholdUsd, referenceUsd);
