@@ -1468,7 +1468,16 @@ export default async function handler(req: any, res: any): Promise<void> {
     const partitions = new Map<string, { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] }>();
     for (const c of list) {
       const stored = (c.storedSourceId || '').trim() || asset;
-      const series = seriesByAsset.get(stored) || c.series;
+      // Never price a stored asset from the slot series: an
+      // asset that dropped out of today's Top 20 keeps open
+      // markets whose slot now belongs to another asset
+      // (AVAX/CC, 12 Dec 2026). Unknown stored asset skips,
+      // the local keeper settles it from yesterday's lock.
+      const series = seriesByAsset.get(stored) || (stored === asset ? c.series : null);
+      if (!series) {
+        errors.push(`settle skipped for ${stored} ${c.marketId}: stored asset not in today's lock, slot price refused`);
+        continue;
+      }
       if (!partitions.has(stored)) partitions.set(stored, { asset: stored, series, list: [] });
       partitions.get(stored)!.list.push(c);
     }

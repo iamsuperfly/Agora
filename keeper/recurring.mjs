@@ -460,11 +460,16 @@ function parseShardArg(argv) {
 // Returns { crypto, stocks } member lists, or null when the
 // endpoint is down, so the caller can fall back to building
 // the list straight from CoinGecko.
-async function fetchTop20Lock() {
+function lagosDateString(offsetDays = 0) {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+}
+
+async function fetchTop20Lock(date = '') {
   const out = { crypto: null, stocks: null };
   for (const assetClass of ['crypto', 'stocks']) {
     try {
-      const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}`);
+      const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}${date ? `&date=${date}` : ''}`);
       if (!res.ok) continue;
       const data = await res.json();
       if (Array.isArray(data?.members) && data.members.length === 20) out[assetClass] = data.members;
@@ -1272,7 +1277,20 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache, shared
   const partitions = new Map();
   for (const c of list) {
     const stored = (c.storedSourceId || '').trim() || asset;
-    const series = (seriesByAsset && seriesByAsset.get(stored)) || c.series;
+    // A market created under yesterday's lock can carry a
+    // stored asset that dropped out of today's Top 20, while
+    // its market id slot now belongs to a different asset
+    // (AVAX and CC swapped index 19 on 12 Dec 2026, and the
+    // AVAX market settled at CC's price). Price it only from
+    // its own asset's series, today or yesterday's lock,
+    // never from the slot series. Unknown stored asset: skip
+    // the market, a late settle beats a wrong settle.
+    const series = (seriesByAsset && seriesByAsset.get(stored)) || (stored === asset ? c.series : null);
+    if (!series) {
+      log({ series: c.series.label, asset: stored, id: c.marketId, action: 'settle skipped, stored asset not in today or yesterday lock, refusing slot price' });
+      skipped.push({ series: c.series.label, asset: stored, id: c.marketId, action: 'stored asset unknown, slot price refused' });
+      continue;
+    }
     if (!partitions.has(stored)) partitions.set(stored, { asset: stored, series, list: [] });
     partitions.get(stored).list.push(c);
   }
@@ -1425,7 +1443,7 @@ async function settlePartition(connection, keeper, part, closeTs, dryRun, closeC
 // `now` is real current time and every candidate close has
 // already happened, and then the bulk price fetch runs in
 // parallel with the account reads.
-async function prepareSettle(connection, keeper, allSeries, now, shardFilter = '', prefetchPrices = false) {
+async function prepareSettle(connection, keeper, allSeries, now, shardFilter = '', prefetchPrices = false, prevSeries = []) {
   const result = { settled: [], failed: [], skipped: [] };
   const candidates = [];
   for (const s of allSeries) {
@@ -1444,9 +1462,9 @@ async function prepareSettle(connection, keeper, allSeries, now, shardFilter = '
   const shardCandidates = shardFilter
     ? candidates.filter((c) => shardOfSeries(c.series) === shardFilter)
     : candidates;
-  const shared = { rwa: null, crypto: null, cryptoIds: [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
+  const shared = { rwa: null, crypto: null, cryptoIds: [...new Set([...allSeries, ...prevSeries].filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
   const closeCache = new Map();
-  const seriesByAsset = new Map(allSeries.map((s) => [s.asset, s]));
+  const seriesByAsset = new Map([...prevSeries, ...allSeries].map((s) => [s.asset, s]));
   const freshCloseTs = shardCandidates.reduce((m, c) => Math.max(m, c.closeTs), 0);
   if (shardCandidates.length === 0) {
     log({ action: 'settle phase, no closing markets in window', shard: shardFilter || 'all' });
@@ -1698,8 +1716,8 @@ async function executeSettle(connection, keeper, prepared, dryRun, shardFilter =
   return result;
 }
 
-async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardFilter = '') {
-  const prepared = await prepareSettle(connection, keeper, allSeries, now, shardFilter, true);
+async function settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardFilter = '', prevSeries = []) {
+  const prepared = await prepareSettle(connection, keeper, allSeries, now, shardFilter, true, prevSeries);
   return executeSettle(connection, keeper, prepared, dryRun, shardFilter);
 }
 
@@ -1749,7 +1767,7 @@ async function refreshSupabaseMultis(keeper, marketAddress) {
   }
 }
 
-async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter = '') {
+async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter = '', prevSeries = []) {
   const now = Math.floor(Date.now() / 1000);
   await ensureConfig(connection, keeper, dryRun);
   let settleNow = now;
@@ -1774,7 +1792,7 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter
       // Candidates are computed as of the wake time so the
       // fresh close is included. No prices are fetched before
       // close; execution fetches them after waking.
-      const prepared = await prepareSettle(connection, keeper, allSeries, nextClose, shardFilter, false);
+      const prepared = await prepareSettle(connection, keeper, allSeries, nextClose, shardFilter, false, prevSeries);
       await sleep(Math.max(0, nextClose * 1000 - Date.now()));
       const result = await executeSettle(connection, keeper, prepared, dryRun, shardFilter);
       log({ action: 'settle-only pass done', shard: shardFilter || 'all', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
@@ -1786,7 +1804,7 @@ async function settleOnlyPass(connection, keeper, dryRun, allSeries, shardFilter
   // still settles the rollover it was scheduled for, and a
   // missed roll is retried on the next passes until it settles
   // or ages out.
-  const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun, shardFilter);
+  const result = await settleClosingMarkets(connection, keeper, allSeries, settleNow, dryRun, shardFilter, prevSeries);
   log({ action: 'settle-only pass done', shard: shardFilter || 'all', settled: result.settled.length, failed: result.failed.length, skipped: result.skipped.length });
 }
 
@@ -1804,11 +1822,37 @@ async function loadAllSeries() {
   }
   if (!lock) {
     log({ action: 'top20 lock unavailable, running old 12 series only' });
-    return { allSeries: SERIES, lockSource: 'none', tierCount: 0 };
+    return { allSeries: SERIES, prevSeries: [], lockSource: 'none', tierCount: 0 };
   }
   const tier = buildTierSeries(lock.crypto, lock.stocks);
-  log({ action: 'top20 lock loaded', source: lockSource, crypto: lock.crypto.length, stocks: lock.stocks.length, tierSeries: tier.length });
-  return { allSeries: [...SERIES, ...tier], lockSource, tierCount: tier.length };
+  // Yesterday's dropped members, 12 Dec 2026: a market created
+  // under yesterday's lock can still be open after midnight,
+  // and its asset may have dropped out of today's Top 20
+  // (AVAX out, CC in at index 19). Its cash out needs a fresh
+  // posted price and its settle needs its own close price,
+  // so yesterday's members missing from today ride along as
+  // price-only series: never created, never settle candidates
+  // by id, only priced and settled by stored asset.
+  let prevSeries = [];
+  try {
+    const prevLock = await fetchTop20Lock(lagosDateString(-1));
+    if (prevLock) {
+      const todaySymbols = new Set([...lock.crypto, ...lock.stocks].map((m) => m.symbol));
+      const dropped = [
+        ...prevLock.crypto.map((m) => ({ ...m, assetClass: 'crypto' })),
+        ...prevLock.stocks.map((m) => ({ ...m, assetClass: 'stocks' })),
+      ].filter((m) => m.symbol && !todaySymbols.has(m.symbol));
+      prevSeries = dropped.map((m) => ({
+        label: 'prev', seconds: 86400, baseId: -1, mode: 1,
+        asset: m.symbol, coingeckoId: m.id, assetClass: m.assetClass,
+        sigmaBps: m.assetClass === 'stocks' ? 60 : 150,
+      }));
+    }
+  } catch {
+    prevSeries = [];
+  }
+  log({ action: 'top20 lock loaded', source: lockSource, crypto: lock.crypto.length, stocks: lock.stocks.length, tierSeries: tier.length, prevDropped: prevSeries.map((s) => s.asset) });
+  return { allSeries: [...SERIES, ...tier], prevSeries, lockSource, tierCount: tier.length };
 }
 
 // Late settlement, live since the program change of 9 Dec
@@ -2052,8 +2096,8 @@ async function main() {
   // full pass below (no flag) still runs both phases in order
   // for manual use, but no cron runs it.
   if (settleOnly) {
-    const { allSeries } = await seriesPromise;
-    await settleOnlyPass(connection, keeper, dryRun, allSeries, shardArg);
+    const { allSeries, prevSeries } = await seriesPromise;
+    await settleOnlyPass(connection, keeper, dryRun, allSeries, shardArg, prevSeries || []);
     return;
   }
 
@@ -2062,19 +2106,20 @@ async function main() {
   // every asset, so the price accounts stay under 60 seconds
   // old between passes.
   if (pricesOnly) {
-    const { allSeries } = await seriesPromise;
-    const prices = await fetchLivePricesForSeries(allSeries);
-    await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
+    const { allSeries, prevSeries } = await seriesPromise;
+    const priceSeries = [...allSeries, ...(prevSeries || [])];
+    const prices = await fetchLivePricesForSeries(priceSeries);
+    await postLivePricesPhase(connection, keeper, priceSeries, prices, now, dryRun);
     return;
   }
 
   await ensureConfig(connection, keeper, dryRun);
-  const { allSeries } = await seriesPromise;
+  const { allSeries, prevSeries } = await seriesPromise;
 
   if (!createOnly) {
     // Settle phase, only in the full pass. The settle keeper
     // does this on its own schedule instead.
-    const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardArg);
+    const settleResult = await settleClosingMarkets(connection, keeper, allSeries, now, dryRun, shardArg, prevSeries || []);
     log({ action: 'settle phase done', settled: settleResult.settled.length, failed: settleResult.failed.length, skipped: settleResult.skipped.length, settledIds: settleResult.settled.map((m) => m.id) });
   }
 
@@ -2082,8 +2127,9 @@ async function main() {
   // used to delay the price posts, so the posted values were
   // minutes old by the time they went on chain. The create
   // phase takes the same fetched prices for its thresholds.
-  const prices = await fetchLivePricesForSeries(allSeries);
-  await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
+  const priceSeries = [...allSeries, ...(prevSeries || [])];
+  const prices = await fetchLivePricesForSeries(priceSeries);
+  await postLivePricesPhase(connection, keeper, priceSeries, prices, now, dryRun);
   await createPhase(connection, keeper, allSeries, now, dryRun, prices);
 
   // Late settlement lives in the settle phase above: the

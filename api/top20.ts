@@ -286,6 +286,25 @@ export default async function handler(req: any, res: any): Promise<void> {
     json(res, 503, { error: 'Top 20 lock is not configured' });
     return;
   }
+  // A past date reads that day's stored lock only, never
+  // builds one: the keeper prices yesterday's dropped assets
+  // from yesterday's lock, so a market still open after
+  // midnight keeps its own asset's price (AVAX dropped out
+  // 12 Dec 2026 and its cash out vanished).
+  const askedDate = params.get('date');
+  if (askedDate && /^\d{4}-\d{2}-\d{2}$/.test(askedDate) && askedDate !== lagosToday()) {
+    try {
+      const storedPast = await readLock(askedDate, assetClass);
+      if (storedPast) {
+        json(res, 200, storedPast);
+        return;
+      }
+    } catch {
+      // Fall through to the 404 below.
+    }
+    json(res, 404, { error: 'No stored Top 20 lock for that date' });
+    return;
+  }
   const date = lagosToday();
   try {
     const stored = await readLock(date, assetClass);

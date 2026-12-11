@@ -134,26 +134,53 @@ async function readPostedPrice(connection: Connection, asset: string): Promise<{
   return { priceUsd, ageSecs: Math.floor(Date.now() / 1000) - priceTs };
 }
 
+function lagosDateString(offsetDays: number): string {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+}
+
 async function fetchTop20Price(asset: string): Promise<number | null> {
+  // Today first, then yesterday: an asset that dropped out of
+  // today's Top 20 can still have open markets and a cash out
+  // to price (AVAX, 12 Dec 2026).
+  for (const date of ['', lagosDateString(-1)]) {
   for (const assetClass of ['crypto', 'stocks']) {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 8000);
       try {
-        const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}`, { signal: ctrl.signal });
+        const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}${date ? `&date=${date}` : ''}`, { signal: ctrl.signal });
         if (!res.ok) continue;
         const data: any = await res.json();
         const member = (data?.members || []).find((m: any) => m?.symbol === asset);
         if (!member) continue;
-        const price = data?.prices?.[member.id]?.priceUsd;
-        if (typeof price === 'number' && price > 0) return price;
-        return null;
+        if (!date) {
+          const price = data?.prices?.[member.id]?.priceUsd;
+          if (typeof price === 'number' && price > 0) return price;
+          return null;
+        }
+        // Yesterday's stored price is frozen at lock time, so
+        // a dropped asset is priced live by its member id.
+        const liveUrl = assetClass === 'crypto'
+          ? `${SITE_URL}/api/coingecko?endpoint=/simple/price&ids=${encodeURIComponent(member.id)}&vs_currencies=usd`
+          : `${SITE_URL}/api/coingecko?endpoint=/rwas/markets&asset_type=stock&per_page=100`;
+        const liveRes = await fetch(liveUrl, { signal: ctrl.signal });
+        if (!liveRes.ok) return null;
+        const live: any = await liveRes.json();
+        if (assetClass === 'crypto') {
+          const price = live?.[member.id]?.usd;
+          return typeof price === 'number' && price > 0 ? price : null;
+        }
+        const item = (Array.isArray(live) ? live : []).find((r: any) => typeof r?.symbol === 'string' && r.symbol.toUpperCase() === asset);
+        const price = item?.tokenized_market_data?.current_price;
+        return typeof price === 'number' && price > 0 ? price : null;
       } finally {
         clearTimeout(t);
       }
     } catch {
       continue;
     }
+  }
   }
   return null;
 }

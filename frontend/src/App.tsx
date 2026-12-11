@@ -981,6 +981,12 @@ export default function App() {
       'SOL', 'ETH', 'BTC',
       ...tierCrypto.map((r) => r.symbol),
       ...tierStocks.map((r) => r.symbol),
+      // Leg assets from yesterday's lock can drop out of
+      // today's Top 20 while the slip is still open (AVAX,
+      // 12 Dec 2026). Their cash out prices from the posted
+      // on-chain price, so poll those accounts too.
+      ...myMultis.flatMap((m) => m.row.legs.map((l) => l.asset ?? 'SOL')),
+      ...myBets.map((b) => assetForSourceId(b.market.sourceId)),
     ])];
     let stop = false;
     const tick = async () => {
@@ -1007,7 +1013,7 @@ export default function App() {
       stop = true;
       clearInterval(t);
     };
-  }, [tierCrypto, tierStocks]);
+  }, [tierCrypto, tierStocks, myMultis, myBets]);
 
   useEffect(() => {
     livePriceRef.current = livePrice;
@@ -3484,7 +3490,8 @@ export default function App() {
             // multiSibAggByAsset plus this market's own
             // liabilities, same pattern as a multi leg.
             const prevAsset = assetForSourceId(prev.sourceId);
-            const prevPrice = liveByAsset[prevAsset] ?? null;
+            const prevPrice = liveByAsset[prevAsset]
+              ?? (postedPrices[prevAsset] ? { priceUsd: postedPrices[prevAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[prevAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' } : null);
             const prevTimeLeft = Number(prev.closeTs) - nowSecs;
             const prevThreshold = Number(prev.thresholdMicroUsd) / 1000000;
             const prevOwnLiability =
@@ -3669,7 +3676,8 @@ export default function App() {
               // each leg right. The leg asset comes from the saved
               // row, old rows without it are SOL.
               const legAsset = leg.asset ?? 'SOL';
-              const legPrice = liveByAsset[legAsset] ?? null;
+              const legPrice = liveByAsset[legAsset]
+                ?? (postedPrices[legAsset] ? { priceUsd: postedPrices[legAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[legAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' } : null);
               if (!legPrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
@@ -3731,7 +3739,7 @@ export default function App() {
                 ) : (
                   <p>Result: {progressText(progress)}</p>
                 )}
-                {row.status === 'open' && !results.includes('lost') && multiPriceStale && multiCashOutValue === null && (
+                {row.status === 'open' && !results.includes('lost') && multiCashOutValue === null && (
                   <p>Cash out is paused while the price updates, try again in a moment.</p>
                 )}
                 {multiCanCashOut && multiCashOutValue !== null && (
