@@ -4367,14 +4367,17 @@ export default function App() {
 
       <footer>
         <div className="footer-inner">
-          <div className="footer-signature">
-            <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
-            <a className="footer-brand" href="/">AGORA</a>
-            <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
+          <div className="footer-top">
+            <div className="footer-signature">
+              <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
+              <a className="footer-brand" href="/">AGORA</a>
+              <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
+            </div>
+            <nav aria-label="Footer navigation"><a href="#slip">Bet Slip</a><a href="/profile">Profile</a></nav>
           </div>
-          <nav aria-label="Footer navigation"><a href="#slip">Bet Slip</a><a href="/profile">Profile</a></nav>
         </div>
-        <p className="footer-powered">Data by CoinGecko API. Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
+        <div className="footer-giant" aria-hidden="true">AGORA</div>
+        <p className="footer-powered"><span>Data by CoinGecko API.</span> <span>Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></span></p>
       </footer>
       {displaySlipLegs.length > 0 && (
         <button type="button" className="slip-fab" aria-label={`Open your bet slip, ${displaySlipLegs.length} ${displaySlipLegs.length === 1 ? 'pick' : 'picks'}`} onClick={() => {

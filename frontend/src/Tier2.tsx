@@ -401,7 +401,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
 
     return (
       <div key={row.address} className="t2-market" id={`t2-${row.address}`}>
-        <div className="market-row t2-row">
+        <div className={`market-row t2-row${isLive ? '' : ' t2-row-closed'}`}>
           <p className="market-question">
             Will {row.symbol} go up or down in 24 hours? Yes is up, No is down.{' '}
             {isLive

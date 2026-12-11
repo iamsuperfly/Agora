@@ -128,25 +128,36 @@ input, select { font-family: inherit; }
 .bets-filter-option { display: block; width: 100%; text-align: left; background: #0d0d0d; color: #f5f5f0; border: 0; border-bottom: 1px solid #000; padding: 12px 14px; font-size: 14px; font-weight: 700; white-space: nowrap; }
 .bets-filter-option:last-child { border-bottom: 0; }
 .bets-filter-option.selected { background: #ffd400; color: #000; }
-footer { background: #050505; color: #f5f5f0; margin: 32px -16px 0; padding: 20px 16px; }
-@media (min-width: 1024px) {
-  /* The footer sits under the main content column, not the full
-     page width: the market, bet and settled boxes above it end
-     at the left grid column, so a full-width footer sticks out
-     to the right of them. The left column is 7 of the 12 grid
-     parts, minus the 20px gap, of the page content width. */
-  footer { max-width: calc((100% - 20px) * 7 / 12); margin: 32px 0 0; }
-}
-.footer-inner { max-width: 1240px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
-.footer-signature { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.footer-signature img { display: block; width: 28px; height: 28px; }
-.footer-brand { font-size: 16px; font-weight: 700; color: #ffd400; text-decoration: none; }
-.footer-signature span { color: #bdbdbd; font-size: 13px; }
+/* Footer matches Gerda, 11 Dec 2026: full width of the page
+   container, yellow top border, signature and links on one
+   top row over a hairline, giant faded AGORA, then the
+   centred powered line. */
+footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; margin: 56px -16px 0; overflow: hidden; }
+.footer-inner { max-width: 1240px; margin: 0 auto; padding: 0 20px; }
+.footer-top { display: flex; justify-content: space-between; align-items: center; gap: 16px 32px; flex-wrap: wrap; padding: 28px 0 18px; border-bottom: 1px solid #333; }
+.footer-signature { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.footer-signature img { display: block; }
+.footer-brand { font-size: 18px; font-weight: 800; color: #ffd400; text-decoration: none; letter-spacing: -0.02em; }
+.footer-signature span { color: #bdbdbd; font-size: 14px; font-family: Georgia, serif; }
 .footer-signature span a { color: #ffd400; text-decoration: none; font-weight: 600; }
-footer nav { display: flex; gap: 16px; flex-wrap: wrap; }
-footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
-.footer-powered { margin: 12px 0 0; font-size: 12px; color: #bdbdbd; text-align: left; }
+.footer-signature span a:hover { text-decoration: underline; }
+footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
+footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-family: ui-monospace, monospace; }
+footer nav a:hover { text-decoration: underline; }
+.footer-giant { font-weight: 900; font-size: clamp(70px, 18vw, 300px); line-height: 0.74; letter-spacing: -0.05em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; width: 100%; margin: 16px 0 -0.13em; padding: 0; }
+.footer-powered { margin: 0.13em 0 0; padding: 16px 20px 20px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; color: #bdbdbd; }
 .footer-powered a { color: #ffd400; text-decoration: none; font-weight: 600; }
+.footer-powered a:hover { text-decoration: underline; }
+@media (max-width: 560px) {
+  /* Stack cleanly on mobile: signature row, links on their own
+     row, attribution split into two centred lines so no single
+     word is left alone. Page bottom padding already clears
+     the fixed bottom nav. */
+  .footer-inner { padding: 0 16px; }
+  .footer-top { flex-direction: column; align-items: flex-start; gap: 14px; padding: 24px 0 16px; }
+  .footer-powered { padding: 14px 16px 22px; }
+  .footer-powered span { display: block; }
+}
 @media (min-width: 1024px) {
   .layout { display: grid; grid-template-columns: minmax(0, 7fr) minmax(300px, 5fr); gap: 20px; align-items: start; }
   .slip-col { margin-top: 0; }
@@ -246,8 +257,20 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
       "pools pools"
       "yes no";
   }
-  .t2-pools { grid-area: pools; flex-direction: row; justify-content: space-between; text-align: left; }
-  .t2-closed-note { grid-area: pools; text-align: left; }
+  /* Closed cards have no Yes/No buttons, they have a close
+     price note instead. It needs its own grid row: sharing
+     the pools area put the close price on top of the Yes
+     pool text, 11 Dec 2026. */
+  .t2-row-closed {
+    grid-template-areas:
+      "question question"
+      "name price"
+      "pools pools"
+      "closed closed";
+  }
+  .t2-pools { grid-area: pools; flex-direction: row; flex-wrap: wrap; gap: 2px 16px; justify-content: space-between; text-align: left; min-width: 0; }
+  .t2-pools span { white-space: nowrap; }
+  .t2-closed-note { grid-area: closed; text-align: left; }
 }
 
 /* My Long Tail creator view on the profile, 11 Dec 2026.
