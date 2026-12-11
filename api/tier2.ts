@@ -21,6 +21,11 @@
 // totals and live price are read from chain and CoinGecko by
 // the site, this list is the index of which markets exist.
 //
+// POST /api/tier2?action=refresh: keeper only, signed with
+// the keeper wallet. Syncs the user_markets row from the
+// market account after the Tier 2 keeper settles or voids,
+// because the local keeper holds no service role key.
+//
 // POST /api/tier2?action=markets: records a market after the
 // creator signed the create transaction. The record is never
 // taken on trust: the market account is read from devnet and
@@ -187,9 +192,14 @@ async function readTier2Market(address: string): Promise<any | null> {
       creator: base58Encode(buf.subarray(8, 40)),
       tokenMint: base58Encode(buf.subarray(40, 72)),
       startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
+      closePriceMicroUsd: Number(buf.readBigUInt64LE(112)),
       closeTs: Number(buf.readBigInt64LE(128)),
+      yesTotalBase: Number(buf.readBigUInt64LE(144)),
+      noTotalBase: Number(buf.readBigUInt64LE(152)),
+      resolvedTs: Number(buf.readBigInt64LE(168)),
       marketId: Number(buf.readBigUInt64LE(176)),
       status: buf[184],
+      winningSide: buf[185],
     };
   } finally {
     clearTimeout(t);
@@ -330,6 +340,93 @@ async function handlePost(req: any, res: any): Promise<void> {
   const saved = await sb('user_markets', 'POST', row, 'return=representation');
   const savedRow = Array.isArray(saved) ? saved[0] : saved;
   json(res, 200, { ok: true, market: savedRow ? shapeMarket({ ...row, ...savedRow }) : shapeMarket(row) });
+}
+
+// POST /api/tier2?action=refresh: keeper only. The local
+// Tier 2 keeper settles on chain, then calls this signed with
+// the keeper wallet, same sign-in message as api/bets.ts. The
+// row is synced from the market account read here, never from
+// keeper-supplied values, so the record can only ever match
+// chain truth. This is how Supabase learns a market resolved
+// or voided: the local keeper holds no service role key.
+const KEEPER_WALLET = 'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9';
+const AUTH_WINDOW_SECS = 600;
+
+async function verifyKeeperAuth(body: any): Promise<void> {
+  const wallet = body?.wallet;
+  const message = body?.message;
+  const signature = body?.signature;
+  if (wallet !== KEEPER_WALLET) throw new Error('Not the keeper wallet');
+  if (typeof message !== 'string' || typeof signature !== 'string') {
+    throw new Error('Missing message or signature');
+  }
+  const parts = message.split('\n');
+  if (parts.length !== 3 || parts[0] !== 'Agora sign in' || parts[1] !== `Wallet: ${wallet}`) {
+    throw new Error('Bad sign in message');
+  }
+  const timeSecs = Number(parts[2].replace('Time: ', ''));
+  if (!Number.isFinite(timeSecs)) throw new Error('Bad sign in time');
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSecs - timeSecs) > AUTH_WINDOW_SECS) throw new Error('Sign in expired');
+  if (message !== `Agora sign in\nWallet: ${wallet}\nTime: ${timeSecs}`) {
+    throw new Error('Bad sign in message');
+  }
+  const sigBytes = Uint8Array.from(Buffer.from(signature, 'base64'));
+  if (sigBytes.length !== 64) throw new Error('Bad signature');
+  const key = await crypto.subtle.importKey('raw', base58Decode(wallet), { name: 'Ed25519' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('Ed25519', key, sigBytes, new TextEncoder().encode(message));
+  if (!ok) throw new Error('Signature does not match this wallet');
+}
+
+async function handleRefresh(req: any, res: any): Promise<void> {
+  try {
+    if (req.method !== 'POST') {
+      json(res, 405, { ok: false, error: 'POST only' });
+      return;
+    }
+    let body: any = {};
+    try {
+      body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+    } catch {
+      body = {};
+    }
+    await verifyKeeperAuth(body);
+    const address = typeof body.market_address === 'string' ? body.market_address.trim() : '';
+    if (!isPubkey(address)) {
+      json(res, 400, { ok: false, error: 'Bad market address' });
+      return;
+    }
+    const chain = await readTier2Market(address);
+    if (!chain) {
+      json(res, 404, { ok: false, error: 'Market not found on chain' });
+      return;
+    }
+    const status = chain.status === 1 ? 'resolved' : chain.status === 2 ? 'void' : 'open';
+    const patch = {
+      status,
+      winner_side: chain.status === 1 ? chain.winningSide : null,
+      close_price_usd: chain.status === 1 ? chain.closePriceMicroUsd / 1e6 : null,
+      resolved_at: chain.resolvedTs > 0 ? new Date(chain.resolvedTs * 1000).toISOString() : null,
+      pool_yes_usdc: chain.yesTotalBase / 1e6,
+      pool_no_usdc: chain.noTotalBase / 1e6,
+      total_pool_usdc: (chain.yesTotalBase + chain.noTotalBase) / 1e6,
+    };
+    const updated = await sb(
+      `user_markets?market_address=eq.${encodeURIComponent(address)}`,
+      'PATCH',
+      patch,
+      'return=representation',
+    );
+    if (!Array.isArray(updated) || updated.length === 0) {
+      json(res, 404, { ok: false, error: 'Market not recorded' });
+      return;
+    }
+    json(res, 200, { ok: true, status, marketId: chain.marketId });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : 'Refresh failed';
+    const authFailure = /keeper|sign|signature/i.test(msg);
+    json(res, authFailure ? 401 : 502, { ok: false, error: msg });
+  }
 }
 
 async function handleMarkets(req: any, res: any): Promise<void> {
@@ -601,6 +698,10 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   if (action === 'markets') {
     await handleMarkets(req, res);
+    return;
+  }
+  if (action === 'refresh') {
+    await handleRefresh(req, res);
     return;
   }
   json(res, 400, { ok: false, error: 'Unknown action' });
