@@ -576,7 +576,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               {formatTokenPriceUsd(check.token.priceUsd)}
             </p>
             <p>
-              Money in the pool ${formatUsdc(check.token.liquidityUsd)} · traded in 24h $
+              Liquidity ${formatUsdc(check.token.liquidityUsd)} · 24h volume $
               {formatUsdc(check.token.volume24hUsd)} · safety score {Math.round(check.token.gtScore)}
             </p>
             <p>

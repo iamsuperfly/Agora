@@ -628,12 +628,12 @@ async function handleCheck(req: any, res: any): Promise<void> {
     }
     if (token.liquidityUsd === null || token.liquidityUsd < MIN_LIQUIDITY_USD) {
       reasons.push(
-        `Money in the pool is ${token.liquidityUsd === null ? 'unknown' : usd(token.liquidityUsd)}, below the ${usd(MIN_LIQUIDITY_USD)} minimum.`,
+        `Liquidity is ${token.liquidityUsd === null ? 'unknown' : usd(token.liquidityUsd)}, below the ${usd(MIN_LIQUIDITY_USD)} minimum.`,
       );
     }
     if (token.volume24hUsd === null || token.volume24hUsd < MIN_VOLUME_24H_USD) {
       reasons.push(
-        `Traded in the last 24 hours is ${token.volume24hUsd === null ? 'unknown' : usd(token.volume24hUsd)}, below the ${usd(MIN_VOLUME_24H_USD)} minimum.`,
+        `24 hour volume is ${token.volume24hUsd === null ? 'unknown' : usd(token.volume24hUsd)}, below the ${usd(MIN_VOLUME_24H_USD)} minimum.`,
       );
     }
     if (token.gtScore === null) {
