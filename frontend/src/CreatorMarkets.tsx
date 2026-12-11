@@ -223,7 +223,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
                 ? `Fee earned ${formatUsdc(feeUsdc)} USDC. Paid to your wallet when the result is final.`
                 : 'Fee earned loading. Paid to your wallet when the result is final.'
               : feeUsdc !== null
-                ? `Fee if it closed now: ${formatUsdc(feeUsdc)} USDC`
+                ? `Fee if it closed now: ${formatUsdc(feeUsdc)} USDC, moves until close`
                 : 'Checking fee'}
         </span>
       </button>

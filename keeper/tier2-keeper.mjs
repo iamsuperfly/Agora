@@ -487,6 +487,7 @@ function resolveIx(keeper, marketAddress, creatorAta, closePriceMicroUsd) {
       { pubkey: HOUSE_USDC_ATA, isSigner: false, isWritable: true },
       { pubkey: creatorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: configPda(), isSigner: false, isWritable: true },
     ],
     data: Buffer.concat([Buffer.from([4]), u64le(closePriceMicroUsd)]),
   });
@@ -498,7 +499,7 @@ function voidIx(keeper, marketAddress) {
     keys: [
       { pubkey: keeper.publicKey, isSigner: true, isWritable: true },
       { pubkey: marketAddress, isSigner: false, isWritable: true },
-      { pubkey: configPda(), isSigner: false, isWritable: false },
+      { pubkey: configPda(), isSigner: false, isWritable: true },
     ],
     data: Buffer.from([6]),
   });

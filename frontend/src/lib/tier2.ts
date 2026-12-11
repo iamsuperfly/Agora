@@ -727,6 +727,9 @@ export function tier2PlainTxError(err: unknown): string {
   if (/Custom: 23|0x17\b|NotRecorder/i.test(text)) {
     return 'This series was not approved by Agora checks, so it cannot be created.';
   }
+  if (/Custom: 26|0x1a\b|SeedCapExceeded/i.test(text)) {
+    return 'Long Tail is full for now. Try again after some markets close.';
+  }
   if (/insufficient funds|insufficient lamports/i.test(text)) {
     return 'Not enough in your wallet for that. Check your SOL and USDC, then try again.';
   }

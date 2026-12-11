@@ -52,7 +52,7 @@ import {
 } from './lib/recurring';
 import { formatPriceUsd } from './lib/priceFormat';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchPostedPrices, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
-import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, massiveOddsShift, sigmaUsdForMarket } from './lib/houseOdds';
+import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, formatOdds, houseOdds, massiveOddsShift, multiCappedPayoutBase, multiCashOutPayoutBase, oddsMilli, sigmaUsdForMarket, singleCashOutPayoutBase } from './lib/houseOdds';
 import {
   MULTI_MAX_LEGS,
   MULTI_MAX_PAYOUT_USDC,
@@ -62,7 +62,6 @@ import {
   combinedOdds,
   legResult,
   maxStakeForCap,
-  multiCashOutFor,
   multiProgress,
   progressText,
   type SlipLeg,
@@ -355,9 +354,9 @@ export default function App() {
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
   // bet slip on the right, with Cash Out and My Bets tabs below it.
-  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks' | 'memecoins'>(() => new URLSearchParams(window.location.search).get('tab') === 'longtail' ? 'memecoins' : 'crypto');
+  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks' | 'memecoins'>(() => new URLSearchParams(window.location.search).get('tab') === 'longtail' ? 'memecoins' : 'stocks');
   // Mobile bottom navigation choice, 11 Dec 2026. The bar mirrors
-  // existing views only: Home is the Crypto market list, Long Tail
+  // existing views only: Home is the Stocks market list, Long Tail
   // is the memecoins tab, Open Bets is the My Bets slip tab, and
   // Profile is the /profile page or the wallet modal.
   const [bottomChoice, setBottomChoice] = useState<'home' | 'longtail' | 'openbets' | 'profile'>(() => new URLSearchParams(window.location.search).get('tab') === 'longtail' ? 'longtail' : 'home');
@@ -922,7 +921,7 @@ export default function App() {
     if (assetClass === 'crypto') {
       if (tierStocks.some((r) => r.symbol === asset)) setAsset('SOL');
     } else if (assetClass === 'stocks' && tierStocks.length > 0) {
-      if (tierCrypto.some((r) => r.symbol === asset)) setAsset(tierStocks[0].symbol);
+      if (!tierStocks.some((r) => r.symbol === asset)) setAsset(tierStocks[0].symbol);
     }
   }, [assetClass, asset, tierCrypto, tierStocks]);
 
@@ -1727,22 +1726,29 @@ export default function App() {
       // sums leg markets plus siblings.
       try {
         const sibAgg: Record<string, { yes: number; no: number }> = {};
-        const seenAssets = new Set<string>();
+        // Union of sibling markets across every open leg of
+        // the asset, deduped by address, 12 Dec 2026: the
+        // program sums leg markets plus the deduped expected
+        // siblings of all legs, so reading only the first
+        // leg's siblings undercounted the book on a slip
+        // with two legs on one asset and skewed the preview.
+        const sibByAsset = new Map<string, Map<string, { yesLiabilityUsdc: number; noLiabilityUsdc: number; status: number; closeTs: number }>>();
         for (const item of enriched) {
           for (const { leg, market: legMarket } of item.legs) {
             if (!legMarket || legMarket.status !== 0) continue;
             const assetKey = leg.asset ?? 'SOL';
-            if (seenAssets.has(assetKey)) continue;
-            seenAssets.add(assetKey);
-            const entries: { yesLiabilityUsdc: number; noLiabilityUsdc: number; status: number; closeTs: number }[] = [];
+            if (!sibByAsset.has(assetKey)) sibByAsset.set(assetKey, new Map());
+            const entries = sibByAsset.get(assetKey)!;
             try {
               const sibAddrs = siblingMarketPdas(legMarket.creator, leg.market_id, Math.floor(Date.now() / 1000));
               for (const addr of sibAddrs) {
+                const key = addr.toBase58();
+                if (entries.has(key)) continue;
                 try {
                   const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
                   if (sibInfo) {
                     const sib = decodeMarket(addr, sibInfo.data);
-                    entries.push({
+                    entries.set(key, {
                       yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
                       noLiabilityUsdc: Number(sib.noLiability) / 1000000,
                       status: sib.status,
@@ -1756,8 +1762,10 @@ export default function App() {
             } catch {
               // Sibling aggregate falls back to zero.
             }
-            sibAgg[assetKey] = aggregateLiabilities(entries, Math.floor(Date.now() / 1000));
           }
+        }
+        for (const [assetKey, entries] of sibByAsset) {
+          sibAgg[assetKey] = aggregateLiabilities([...entries.values()], Math.floor(Date.now() / 1000));
         }
         setMultiSibAggByAsset(sibAgg);
       } catch {
@@ -3091,10 +3099,15 @@ export default function App() {
     lockedOdds !== null
       ? cappedPayoutFor(positionStakeUsdc, lockedOdds)
       : 0;
+  // Exact preview, 12 Dec 2026: price from the keeper posted
+  // on-chain price, the account the program reads, never the
+  // live display price. Float live pricing previewed about
+  // 14.40 USDC on a slip the program simulated at 10.67.
+  const postedCashOutPrice = postedPrices[marketAsset]?.priceUsd ?? null;
   const houseCashOut =
-    livePrice && threshold !== null && timeLeft > 0 && liveMarket !== null && position !== null
+    postedCashOutPrice !== null && threshold !== null && timeLeft > 0 && liveMarket !== null && position !== null
       ? houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
-          livePriceUsd: livePrice.priceUsd,
+          livePriceUsd: postedCashOutPrice,
           thresholdUsd: threshold,
           timeLeftSecs: timeLeft,
           yesLiabilityUsdc: Math.max(0, Number(liveMarket.yesLiability) / 1000000 - (position.side === SIDE_YES ? ownLiabilityUsdc : 0)),
@@ -3122,8 +3135,13 @@ export default function App() {
     (priceAge[marketAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
   const cashOutValue =
     !cashOutPriceStale &&
-    lockedOdds !== null && positionCurrentOdds !== null
-      ? cashOutFor(positionStakeUsdc, lockedOdds, positionCurrentOdds)
+    position !== null && position.lockedOddsMilli > 0 && positionCurrentOdds !== null
+      ? Number(singleCashOutPayoutBase(
+          position.amountYes + position.amountNo,
+          position.lockedOddsMilli,
+          oddsMilli(positionCurrentOdds),
+          configLimits?.maxPayoutBase ?? BigInt(HOUSE_MAX_PAYOUT_USDC) * 1000000n,
+        )) / 1000000
       : null;
   const canCashOut =
     liveMarket !== null &&
@@ -3490,8 +3508,10 @@ export default function App() {
             // multiSibAggByAsset plus this market's own
             // liabilities, same pattern as a multi leg.
             const prevAsset = assetForSourceId(prev.sourceId);
-            const prevPrice = liveByAsset[prevAsset]
-              ?? (postedPrices[prevAsset] ? { priceUsd: postedPrices[prevAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[prevAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' } : null);
+            // Posted price only, exact preview, see houseCashOut.
+            const prevPrice = postedPrices[prevAsset]
+              ? { priceUsd: postedPrices[prevAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[prevAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' }
+              : null;
             const prevTimeLeft = Number(prev.closeTs) - nowSecs;
             const prevThreshold = Number(prev.thresholdMicroUsd) / 1000000;
             const prevOwnLiability =
@@ -3528,8 +3548,13 @@ export default function App() {
               priceAge[prevAsset] === null ||
               (priceAge[prevAsset] as number) > CASHOUT_MAX_PRICE_AGE_SECS;
             const prevCashOutValue =
-              !prevPriceStale && prevOdds !== null && prevCurrentOdds !== null
-                ? cashOutFor(prevStake, prevOdds, prevCurrentOdds)
+              !prevPriceStale && prevPos.lockedOddsMilli > 0 && prevCurrentOdds !== null
+                ? Number(singleCashOutPayoutBase(
+                    prevPos.amountYes + prevPos.amountNo,
+                    prevPos.lockedOddsMilli,
+                    oddsMilli(prevCurrentOdds),
+                    configLimits?.maxPayoutBase ?? BigInt(HOUSE_MAX_PAYOUT_USDC) * 1000000n,
+                  )) / 1000000
                 : null;
             const prevCanCashOut =
               prev.status === 0 &&
@@ -3651,11 +3676,6 @@ export default function App() {
             // won, 1 when none have won. The cash out is capped
             // at 0.95 x stake x the won legs, so with no leg won
             // it pays at most 0.95 x stake.
-            const multiWonCombined = combinedOdds(
-              row.legs
-                .filter((_, i) => results[i] === 'won')
-                .map((l) => (l.locked_odds_milli ?? 0) / 1000),
-            ) || 1;
             // Cash out v3, 5 Dec 2026: every still open leg needs
             // a CoinGecko price at most 300 seconds old, per leg asset.
             // Won and void legs need no price. A stale or unknown
@@ -3676,8 +3696,10 @@ export default function App() {
               // each leg right. The leg asset comes from the saved
               // row, old rows without it are SOL.
               const legAsset = leg.asset ?? 'SOL';
-              const legPrice = liveByAsset[legAsset]
-                ?? (postedPrices[legAsset] ? { priceUsd: postedPrices[legAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[legAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' } : null);
+              // Posted price only, exact preview, see houseCashOut.
+              const legPrice = postedPrices[legAsset]
+                ? { priceUsd: postedPrices[legAsset]!.priceUsd, confUsd: 0, publishTime: new Date(postedPrices[legAsset]!.postedAt * 1000), ageSeconds: 0, source: 'CoinGecko' }
+                : null;
               if (!legPrice) return null;
               const timeLeftLeg = Number(legMarket.closeTs) - nowSecs;
               if (timeLeftLeg <= 0) return null;
@@ -3708,9 +3730,27 @@ export default function App() {
             const multiCurrentCombined = multiPriceStale || multiCurrentOdds.some((o) => o === null)
               ? null
               : combinedOdds(multiCurrentOdds as number[]);
+            // Exact preview in base units, mirror of
+            // multi_cashout_payout: milli leg odds, integer
+            // truncation, capped payout recomputed from the
+            // locked milli odds under the slip's stored cap,
+            // exactly as cash_out_multi does on chain.
+            const multiStakeBase = BigInt(Math.round(row.stake_usdc * 1000000));
+            const multiLockedMilli = row.legs
+              .filter((_, i) => results[i] !== 'void')
+              .map((l) => l.locked_odds_milli ?? 0);
+            const multiWonMilli = row.legs
+              .filter((_, i) => results[i] === 'won')
+              .map((l) => l.locked_odds_milli ?? 0);
             const multiCashOutValue =
-              multiCurrentCombined !== null && multiLockedCashoutCombined > 0
-                ? multiCashOutFor(row.stake_usdc, multiLockedCashoutCombined, multiCurrentCombined, multiCashoutCap, multiWonCombined)
+              multiCurrentCombined !== null && multiLockedMilli.length > 0 && multiLockedMilli.every((o) => o > 0)
+                ? Number(multiCashOutPayoutBase(
+                    multiStakeBase,
+                    multiLockedMilli,
+                    (multiCurrentOdds as number[]).map(oddsMilli),
+                    multiCappedPayoutBase(multiStakeBase, multiLockedMilli, BigInt(Math.round((row.capped_payout_usdc ?? multiCashoutCap) * 1000000))),
+                    multiWonMilli,
+                  )) / 1000000
                 : null;
             const multiCanCashOut =
               row.status === 'open' &&
@@ -3859,7 +3899,7 @@ export default function App() {
       <button type="button" className={bottomActive === 'home' ? 'active' : ''} aria-current={bottomActive === 'home' ? 'page' : undefined} onClick={() => {
         setBottomChoice('home');
         if (isProfilePage) { window.location.assign('/'); return; }
-        setAssetClass('crypto');
+        setAssetClass('stocks');
         scrollTop();
       }}>
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V21h14V9.5" /><path d="M9.5 21v-6h5v6" /></svg>
@@ -3880,7 +3920,7 @@ export default function App() {
           document.getElementById('mybets')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           return;
         }
-        if (assetClass === 'memecoins') setAssetClass('crypto');
+        if (assetClass === 'memecoins') setAssetClass('stocks');
         setSlipTab('mybets');
         window.setTimeout(() => {
           document.getElementById('slip-tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -4064,8 +4104,8 @@ export default function App() {
       </header>
 
       <nav className="assetbar" aria-label="Asset class and market time">
-        <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => { setAssetClass('crypto'); setBottomChoice('home'); }}>Crypto</button>
         <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => { setAssetClass('stocks'); setBottomChoice('home'); }}>Stocks</button>
+        <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => { setAssetClass('crypto'); setBottomChoice('home'); }}>Crypto</button>
         <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => { setAssetClass('memecoins'); setBottomChoice('longtail'); }}>Long Tail</button>
         <span className="spacer" />
         {assetClass !== 'memecoins' && assetSeries.map((s, i) => (

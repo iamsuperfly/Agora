@@ -607,10 +607,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                     {panelCents !== null ? ` at ${panelCents}c` : ''}. If{' '}
                     {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} wins, payout is about{' '}
                     {formatUsdc(preview)} USDC if it closed now, after the pool fee.
-                    Shares and payout move until close as more bets come in.
+                    This is not a fixed payout. Shares and payout move until close as more bets come in, and the final payout is only known at close.
                   </p>
                 ) : (
-                  <p>Enter an amount between {TIER2_MIN_BET_USDC} and {TIER2_MAX_BET_USDC} USDC to see the payout.</p>
+                  <p>Enter an amount between {TIER2_MIN_BET_USDC} and {TIER2_MAX_BET_USDC} USDC to see shares and the payout if it closed now. The final payout moves until close.</p>
                 )}
                 <button
                   type="button"
@@ -638,7 +638,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 {position.yesAmount > 0n ? `Yes wins ${formatUsdc((Number(position.yesAmount) / 1_000_000 / yesPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
                 {position.yesAmount > 0n && position.noAmount > 0n ? ', ' : ''}
                 {position.noAmount > 0n ? `No wins ${formatUsdc((Number(position.noAmount) / 1_000_000 / noPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
-                . It moves until close.
+                . This is not fixed, it moves until close and the final payout is only known at close.
               </p>
             )}
             {claimable > 0 && !position.claimed && (

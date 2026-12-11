@@ -245,7 +245,10 @@ impl Position {
 ///   65   void_grace_secs        i64      anyone can void after
 ///                                        close plus this
 ///   73   recorder               Pubkey   must co-sign creation
-///   105  reserved               [u8; 16]
+///   105  reserved               [u8; 16]  seed cap: [0] cap
+///                                        percent, [1..9]
+///                                        outstanding seed
+///                                        base u64, rest zero
 ///   121  series_durations       [i64; 4] series leg lengths,
 ///                                        seconds, shortest
 ///                                        first; all zero
@@ -385,6 +388,41 @@ pub fn valid_series_durations(series_durations: &[i64; 4]) -> bool {
         && series_durations[0] < series_durations[1]
         && series_durations[1] < series_durations[2]
         && series_durations[2] < series_durations[3]
+}
+
+/// Global Long Tail seed cap, held in config reserved bytes:
+/// reserved[0] is the cap percent, reserved[1..9] is total
+/// outstanding house seed in open markets, USDC base units.
+/// Bettor stakes fund their own pool promises, so house
+/// exposure is the seed. Creation is refused on chain when
+/// outstanding plus the new seed would pass the cap percent
+/// of total seed capital (seed vault balance plus
+/// outstanding). Percent zero fails closed until admin sets it.
+pub fn seed_cap_percent(config: &Config) -> u8 {
+    config.reserved[0]
+}
+
+pub fn outstanding_seed_base(config: &Config) -> u64 {
+    u64::from_le_bytes(config.reserved[1..9].try_into().unwrap())
+}
+
+pub fn set_seed_cap(config: &mut Config, percent: u8, outstanding_base: u64) {
+    config.reserved[0] = percent;
+    config.reserved[1..9].copy_from_slice(&outstanding_base.to_le_bytes());
+}
+
+pub fn seed_cap_allows(
+    percent: u8,
+    outstanding_base: u64,
+    new_seed_base: u64,
+    seed_vault_balance_base: u64,
+) -> bool {
+    if percent == 0 || percent > 100 {
+        return false;
+    }
+    let new_outstanding = outstanding_base as u128 + new_seed_base as u128;
+    let seed_capital = seed_vault_balance_base as u128 + outstanding_base as u128;
+    new_outstanding * 100 <= percent as u128 * seed_capital
 }
 
 /// Seed vault PDA. The token account lives at this address and
@@ -703,5 +741,24 @@ mod tests {
         assert_eq!(winning_side(100, 101), SIDE_YES);
         assert_eq!(winning_side(100, 100), SIDE_NO);
         assert_eq!(winning_side(100, 99), SIDE_NO);
+    }
+
+    #[test]
+    fn seed_cap_refuses_past_percent_of_seed_capital() {
+        // Vault 300, outstanding 700, capital 1000, cap 70:
+        // already at cap, any new seed refused.
+        assert!(!seed_cap_allows(70, 700, 1, 300));
+        // Vault 400, outstanding 600: seed 100 lands exactly
+        // at 700 of 1000, allowed. Seed 101 refused.
+        assert!(seed_cap_allows(70, 600, 100, 400));
+        assert!(!seed_cap_allows(70, 600, 101, 400));
+        // Percent zero fails closed, over 100 invalid.
+        assert!(!seed_cap_allows(0, 0, 1, 1000));
+        assert!(!seed_cap_allows(101, 0, 1, 1000));
+        // Config reserved round trip.
+        let mut config = Config::new(Pubkey::default(), 1, 2, 3, 254, 0, Pubkey::default(), [0; 4]);
+        set_seed_cap(&mut config, 70, 123_456);
+        assert_eq!(seed_cap_percent(&config), 70);
+        assert_eq!(outstanding_seed_base(&config), 123_456);
     }
 }

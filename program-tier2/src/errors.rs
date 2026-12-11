@@ -1,6 +1,6 @@
 //! Error codes for the Agora Tier 2 pool market program.
 //!
-//! Numbered errors, codes 0-25. The numbering is kept stable so
+//! Numbered errors, codes 0-27. The numbering is kept stable so
 //! clients can match on the codes, same convention as the Tier 1
 //! program.
 
@@ -75,6 +75,12 @@ pub enum Tier2Error {
     /// value is not four positive, strictly increasing
     /// durations.
     InvalidSeriesDurations = 25,
+    /// A new market seed would push total outstanding house
+    /// seed past the cap percent of seed capital in config.
+    SeedCapExceeded = 26,
+    /// Seed cap percent is zero (not configured, creation
+    /// fails closed) or over 100.
+    InvalidSeedCap = 27,
 }
 
 impl From<Tier2Error> for ProgramError {

@@ -1,8 +1,9 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Twelve instructions: InitVault, FundVault, CreateMarket,
+//! Thirteen instructions: InitVault, FundVault, CreateMarket,
 //! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
-//! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations.
+//! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations,
+//! SetSeedCap.
 //! Borsh enum, one byte discriminant in declaration order:
 //! InitVault 0, FundVault 1, CreateMarket 2, PlaceBet 3,
 //! Resolve 4, Claim 5, Void 6, InitConfig 7, UpdateConfig 8,
@@ -45,7 +46,8 @@ use solana_program::{
 
 use crate::errors::Tier2Error;
 use crate::state::{
-    is_accepted_usdc_mint, keeper_pubkey, pool_fees, recorder_authorized,
+    is_accepted_usdc_mint, keeper_pubkey, outstanding_seed_base, pool_fees,
+    recorder_authorized, seed_cap_allows, seed_cap_percent, set_seed_cap,
     seed_vault_pda, series_creator_fee_lamports, series_duration, split_seed,
     valid_series_durations, void_allowed, void_refund, winner_payout,
     winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
@@ -199,6 +201,14 @@ pub enum Tier2Instruction {
     /// Accounts: admin (signer, payer), config PDA, system
     /// program.
     SetSeriesDurations { durations: [i64; 4] },
+    /// Set the global seed cap: percent of total seed capital
+    /// (seed vault balance plus outstanding seed) that may be
+    /// outstanding in open markets, and recalibrate the
+    /// outstanding total from measured open markets. Admin
+    /// only. Creation refuses on chain past the cap.
+    /// Accounts: admin (signer, payer), config PDA, system
+    /// program.
+    SetSeedCap { percent: u8, outstanding_base: u64 },
 }
 
 pub fn process_instruction(
@@ -276,6 +286,10 @@ pub fn process_instruction(
         Tier2Instruction::SetSeriesDurations { durations } => {
             set_series_durations(program_id, accounts, durations)
         }
+        Tier2Instruction::SetSeedCap {
+            percent,
+            outstanding_base,
+        } => set_seed_cap_instruction(program_id, accounts, percent, outstanding_base),
     }
 }
 
@@ -419,6 +433,14 @@ fn token_account_mint_owner(
         return Err(Tier2Error::WrongMint.into());
     }
     Ok((token.mint, token.owner))
+}
+
+fn token_account_amount(account: &AccountInfo) -> Result<u64, ProgramError> {
+    let data = account.try_borrow_data()?;
+    if data.len() < 72 {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    Ok(u64::from_le_bytes(data[64..72].try_into().unwrap()))
 }
 
 fn create_pda_account<'a>(
@@ -697,7 +719,7 @@ fn create_market_internal(
     // the caller. InitConfig and UpdateConfig keep all three
     // positive, so a market can never draw seed for a token
     // fee or close before it opens.
-    let config = load_config(program_id, config_account)?;
+    let mut config = load_config(program_id, config_account)?;
     if config.recorder == Pubkey::default() {
         return Err(Tier2Error::RecorderNotSet.into());
     }
@@ -757,6 +779,18 @@ fn create_market_internal(
     }
     if market_account.lamports() != 0 {
         return Err(Tier2Error::AlreadyInitialized.into());
+    }
+    // Global seed cap, refused on chain before any account is
+    // created or fee moves. Percent and outstanding live in
+    // config, vault balance is read live, nothing hardcoded.
+    let vault_balance = token_account_amount(seed_vault_account)?;
+    if !seed_cap_allows(
+        seed_cap_percent(&config),
+        outstanding_seed_base(&config),
+        seed_base,
+        vault_balance,
+    ) {
+        return Err(Tier2Error::SeedCapExceeded.into());
     }
 
     let clock = Clock::get()?;
@@ -869,6 +903,12 @@ fn create_market_internal(
     house_position.yes_amount = yes_half;
     house_position.no_amount = no_half;
     save_position(house_position_account, &house_position)?;
+    let new_outstanding = outstanding_seed_base(&config)
+        .checked_add(seed_base)
+        .ok_or(Tier2Error::ArithmeticOverflow)?;
+    let percent = seed_cap_percent(&config);
+    set_seed_cap(&mut config, percent, new_outstanding);
+    save_config(config_account, &config)?;
 
     msg!(
         "Tier 2 market {} created by {}, seed {} base units, closes at {}",
@@ -1071,6 +1111,56 @@ fn set_series_durations(
     Ok(())
 }
 
+fn set_seed_cap_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    percent: u8,
+    outstanding_base: u64,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+    if !admin.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    if percent == 0 || percent > 100 {
+        return Err(Tier2Error::InvalidSeedCap.into());
+    }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin {
+        return Err(Tier2Error::NotAdmin.into());
+    }
+    set_seed_cap(&mut config, percent, outstanding_base);
+    ensure_config_space(admin, config_account, system_program)?;
+    save_config(config_account, &config)?;
+    msg!(
+        "Tier 2 seed cap set: {} percent, outstanding {} base units",
+        percent,
+        outstanding_base
+    );
+    Ok(())
+}
+
+/// Release a settled or voided market seed from the
+/// outstanding total. Optional trailing config account: old
+/// clients without it leave the seed counted, conservative,
+/// until admin recalibrates with SetSeedCap.
+fn release_outstanding_seed(
+    program_id: &Pubkey,
+    config_account: Option<&AccountInfo>,
+    seed_base: u64,
+) -> ProgramResult {
+    if let Some(config_account) = config_account {
+        let mut config = load_config(program_id, config_account)?;
+        let outstanding = outstanding_seed_base(&config).saturating_sub(seed_base);
+        let percent = seed_cap_percent(&config);
+        set_seed_cap(&mut config, percent, outstanding);
+        save_config(config_account, &config)?;
+    }
+    Ok(())
+}
+
 fn place_bet(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -1212,6 +1302,7 @@ fn resolve(
     let house_token_account = next_account_info(iter)?;
     let creator_token_account = next_account_info(iter)?;
     let token_program = next_account_info(iter)?;
+    let config_account = next_account_info(iter).ok();
 
     check_keeper(keeper)?;
     if close_price_micro_usd == 0 {
@@ -1276,6 +1367,7 @@ fn resolve(
     market.resolved_ts = clock.unix_timestamp;
     market.status = STATUS_RESOLVED;
     save_market(market_account, &market)?;
+    release_outstanding_seed(program_id, config_account, market.seed_base)?;
     msg!(
         "Tier 2 market {} resolved: winning side {}, pool {}, house fee {}, creator fee {}, distributable {}",
         market.market_id,
@@ -1412,6 +1504,7 @@ fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     market.status = STATUS_VOID;
     market.resolved_ts = clock.unix_timestamp;
     save_market(market_account, &market)?;
+    release_outstanding_seed(program_id, config_account, market.seed_base)?;
     msg!("Tier 2 market {} voided, full refunds open", market.market_id);
     Ok(())
 }
@@ -1487,6 +1580,13 @@ mod tests {
                     durations: [111, 222, 333, 444],
                 },
                 11,
+            ),
+            (
+                Tier2Instruction::SetSeedCap {
+                    percent: 70,
+                    outstanding_base: 1,
+                },
+                12,
             ),
         ];
         for (instruction, expected) in cases {
