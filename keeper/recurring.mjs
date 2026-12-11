@@ -13,6 +13,7 @@ import {
 } from '@solana/web3.js';
 import { TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { ed25519 } from '@noble/curves/ed25519';
+import { droppedMembers, settleSeriesForStored, closePriceInsane } from './lock-rollover.mjs';
 
 // Agora recurring market keeper, devnet only, no real money.
 // Prices come from CoinGecko, never from an on-chain oracle.
@@ -472,7 +473,7 @@ async function fetchTop20Lock(date = '') {
       const res = await fetch(`${SITE_URL}/api/top20?asset_class=${assetClass}${date ? `&date=${date}` : ''}`);
       if (!res.ok) continue;
       const data = await res.json();
-      if (Array.isArray(data?.members) && data.members.length === 20) out[assetClass] = data.members;
+      if (Array.isArray(data?.members) && data.members.length === 20 && (!date || data.lock_date === date)) out[assetClass] = data.members;
     } catch {
       // Fall through to the CoinGecko fallback below.
     }
@@ -1285,7 +1286,7 @@ async function settleAsset(connection, keeper, group, dryRun, closeCache, shared
     // its own asset's series, today or yesterday's lock,
     // never from the slot series. Unknown stored asset: skip
     // the market, a late settle beats a wrong settle.
-    const series = (seriesByAsset && seriesByAsset.get(stored)) || (stored === asset ? c.series : null);
+    const series = settleSeriesForStored(stored, asset, c.series, seriesByAsset);
     if (!series) {
       log({ series: c.series.label, asset: stored, id: c.marketId, action: 'settle skipped, stored asset not in today or yesterday lock, refusing slot price' });
       skipped.push({ series: c.series.label, asset: stored, id: c.marketId, action: 'stored asset unknown, slot price refused' });
@@ -1389,6 +1390,17 @@ async function settlePartition(connection, keeper, part, closeTs, dryRun, closeC
       log({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
       skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
     }
+    return { settled, failed, skipped, pending };
+  }
+  // Price sanity guard: a close price more than 20x away
+  // from the market threshold is a wrong-asset price, not a
+  // market move (AVAX threshold $5.67, CC price $0.069158,
+  // 82x away). Skip untouched; late settle retries, and a
+  // market that never settles refunds through CancelStale.
+  const insane = closePriceInsane(close.priceUsd, list) ? list.find((c) => c.thresholdUsd > 0 && (close.priceUsd > c.thresholdUsd * 20 || close.priceUsd < c.thresholdUsd / 20)) : null;
+  if (insane) {
+    log({ series: insane.series.label, asset, id: insane.marketId, action: 'settle skipped, close price sanity guard', priceUsd: close.priceUsd, thresholdUsd: insane.thresholdUsd });
+    for (const c of list) skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price sanity guard' });
     return { settled, failed, skipped, pending };
   }
   if (dryRun) {
@@ -1504,7 +1516,7 @@ async function prepareSettle(connection, keeper, allSeries, now, shardFilter = '
       result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
       return;
     }
-    open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
+    open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset, thresholdUsd: Number(decoded.thresholdMicroUsd) / 1e6 });
   });
   if (open.length === 0 && missingFresh.length === 0) {
     log({ action: 'settle phase, no open closing markets' });
@@ -1595,7 +1607,7 @@ async function executeSettle(connection, keeper, prepared, dryRun, shardFilter =
         result.skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
         return;
       }
-      extra.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
+      extra.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset, thresholdUsd: Number(decoded.thresholdMicroUsd) / 1e6 });
     });
     if (extra.length > 0) {
       const groups = new Map(ordered.map((g) => [`${g.asset}:${g.closeTs}`, g]));
@@ -1833,21 +1845,21 @@ async function loadAllSeries() {
   // so yesterday's members missing from today ride along as
   // price-only series: never created, never settle candidates
   // by id, only priced and settled by stored asset.
+  // Two prior days, not one: a 1d market created under the
+  // lock two days ago closes at midnight and its 6 hour
+  // late settle window runs past the second midnight, when
+  // yesterday's lock may no longer carry the asset either.
   let prevSeries = [];
   try {
-    const prevLock = await fetchTop20Lock(lagosDateString(-1));
-    if (prevLock) {
-      const todaySymbols = new Set([...lock.crypto, ...lock.stocks].map((m) => m.symbol));
-      const dropped = [
-        ...prevLock.crypto.map((m) => ({ ...m, assetClass: 'crypto' })),
-        ...prevLock.stocks.map((m) => ({ ...m, assetClass: 'stocks' })),
-      ].filter((m) => m.symbol && !todaySymbols.has(m.symbol));
-      prevSeries = dropped.map((m) => ({
-        label: 'prev', seconds: 86400, baseId: -1, mode: 1,
-        asset: m.symbol, coingeckoId: m.id, assetClass: m.assetClass,
-        sigmaBps: m.assetClass === 'stocks' ? 60 : 150,
-      }));
+    const priorLocks = [];
+    for (const offset of [-1, -2]) {
+      priorLocks.push(await fetchTop20Lock(lagosDateString(offset)));
     }
+    prevSeries = droppedMembers(lock, priorLocks).map((m) => ({
+      label: 'prev', seconds: 86400, baseId: -1, mode: 1,
+      asset: m.symbol, coingeckoId: m.id, assetClass: m.assetClass,
+      sigmaBps: m.assetClass === 'stocks' ? 60 : 150,
+    }));
   } catch {
     prevSeries = [];
   }

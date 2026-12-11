@@ -387,3 +387,70 @@ export function cashOutFor(
     ((stakeUsdc * lockedOdds) / currentOdds) * HOUSE_CASHOUT_MULTIPLIER;
   return Math.max(0, Math.min(gross, value, stakeUsdc * HOUSE_CASHOUT_MULTIPLIER));
 }
+
+/** Exact cash out preview, 12 Dec 2026. The preview priced
+ * from the live CoinGecko price in float odds while the
+ * program prices from the keeper posted on-chain price in
+ * milli odds with integer truncation, so Superfly's slip
+ * previewed about 14.40 USDC and simulated 10.67 USDC.
+ * These helpers mirror program/src/oracle.rs exactly:
+ * leg odds rounded to milli, combined raw milli product
+ * with integer division, payout in base units truncated
+ * the same way. Callers must feed the posted price, the
+ * same price account the program reads, never a live
+ * display price. */
+export function oddsMilli(odds: number): number {
+  return Math.round(odds * 1000);
+}
+
+export function combinedOddsRawMilli(legOddsMilli: number[]): bigint {
+  if (legOddsMilli.length === 0) return 0n;
+  let prod = 1n;
+  for (const o of legOddsMilli) prod *= BigInt(o);
+  return prod / 1000n ** BigInt(legOddsMilli.length - 1);
+}
+
+/** Mirror of multi_capped_payout in oracle.rs. */
+export function multiCappedPayoutBase(stakeBase: bigint, legOddsMilli: number[], maxPayoutBase: bigint): bigint {
+  if (legOddsMilli.length === 0 || stakeBase === 0n) return 0n;
+  let prod = stakeBase;
+  for (const o of legOddsMilli) prod *= BigInt(o);
+  const raw = prod / 1000n ** BigInt(legOddsMilli.length);
+  return raw < maxPayoutBase ? raw : maxPayoutBase;
+}
+
+/** Mirror of multi_cashout_payout in oracle.rs, base units. */
+export function multiCashOutPayoutBase(
+  stakeBase: bigint,
+  lockedLegOddsMilli: number[],
+  currentLegOddsMilli: number[],
+  cappedPayoutBase: bigint,
+  wonLegOddsMilli: number[],
+): bigint {
+  const lockedCombined = combinedOddsRawMilli(lockedLegOddsMilli);
+  const currentCombined = combinedOddsRawMilli(currentLegOddsMilli);
+  if (lockedCombined === 0n || currentCombined === 0n) return 0n;
+  const wonCombined = wonLegOddsMilli.length === 0 ? 1000n : combinedOddsRawMilli(wonLegOddsMilli);
+  const wonCap = ((stakeBase * wonCombined) / 1000n * 9500n) / 10000n;
+  const value = (stakeBase * lockedCombined * 9500n) / currentCombined / 10000n;
+  const cap = cappedPayoutBase < wonCap ? cappedPayoutBase : wonCap;
+  return value < cap ? value : cap;
+}
+
+/** Mirror of cashout_payout in oracle.rs for a single bet,
+ * base units. Note the truncation order differs from the
+ * multi helper, exactly as on chain. */
+export function singleCashOutPayoutBase(
+  stakeBase: bigint,
+  lockedOddsMilli: number,
+  currentOddsMilli: number,
+  maxPayoutBase: bigint,
+): bigint {
+  if (lockedOddsMilli === 0 || currentOddsMilli === 0) return 0n;
+  const rawFull = (stakeBase * BigInt(lockedOddsMilli)) / 1000n;
+  const full = rawFull < maxPayoutBase ? rawFull : maxPayoutBase;
+  const wonCap = ((stakeBase * 1000n) / 1000n * 9500n) / 10000n;
+  const value = (((stakeBase * BigInt(lockedOddsMilli)) / BigInt(currentOddsMilli)) * 9500n) / 10000n;
+  const cap = full < wonCap ? full : wonCap;
+  return value < cap ? value : cap;
+}

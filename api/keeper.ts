@@ -1435,7 +1435,7 @@ export default async function handler(req: any, res: any): Promise<void> {
   type SettleGroup = {
     asset: string;
     closeTs: number;
-    list: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId?: string }[];
+    list: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId?: string; thresholdUsd?: number }[];
   };
 
   // Settle every closing market of one asset at one close. One
@@ -1572,6 +1572,20 @@ export default async function handler(req: any, res: any): Promise<void> {
       for (const c of list) skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
       return [];
     }
+    // Price sanity guard, mirror of keeper/recurring.mjs
+    // 12 Dec 2026: a close price more than 20x away from the
+    // market threshold is a wrong-asset price, not a market
+    // move (AVAX threshold $5.67, CC price $0.069158, 82x
+    // away). Skip untouched, never post it, never resolve.
+    // Late settle retries, a market that never settles
+    // refunds through CancelStale. This keeper stays idle
+    // unless switched back on, the guard is code only.
+    const insane = list.find((c) => (c.thresholdUsd ?? 0) > 0 && (close.priceUsd > (c.thresholdUsd as number) * 20 || close.priceUsd < (c.thresholdUsd as number) / 20));
+    if (insane) {
+      log({ action: 'settle skipped, close price sanity guard', asset, id: insane.marketId, priceUsd: close.priceUsd, thresholdUsd: insane.thresholdUsd });
+      for (const c of list) skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price sanity guard' });
+      return [];
+    }
     const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
     const tx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
     for (const c of list) {
@@ -1679,7 +1693,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       return { ordered: [], shared, closeCache, seriesByAsset, freshCloseTs, missingFresh: [], readFailed: true };
     }
     if (prefetch) await prefetch;
-    const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string }[] = [];
+    const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string; thresholdUsd: number }[] = [];
     const missingFresh: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
     shardCandidates.forEach((c, i) => {
       const info = infos[i];
@@ -1696,7 +1710,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
         return;
       }
-      open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
+      open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset, thresholdUsd: Number(decoded.thresholdMicroUsd) / 1_000_000 });
     });
     if (open.length === 0 && missingFresh.length === 0) {
       log({ action: 'settle phase, no open closing markets' });
@@ -1786,7 +1800,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       } catch (e: any) {
         log({ action: 'settle phase, fresh market re-read failed', error: String(e && e.message ? e.message : e) });
       }
-      const extra: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string }[] = [];
+      const extra: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string; thresholdUsd: number }[] = [];
       prepared.missingFresh.forEach((c, i) => {
         const info = infos ? infos[i] : null;
         if (!info) {
@@ -1798,7 +1812,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
           return;
         }
-        extra.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
+        extra.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset, thresholdUsd: Number(decoded.thresholdMicroUsd) / 1_000_000 });
       });
       if (extra.length > 0) {
         const groups = new Map<string, SettleGroup>(ordered.map((g) => [`${g.asset}:${g.closeTs}`, g] as [string, SettleGroup]));
