@@ -555,6 +555,12 @@ export default function App() {
   const [sharedBet, setSharedBet] = useState<ShareRow | null>(null);
   const [sharedBetMissing, setSharedBetMissing] = useState(false);
   const [copiedShared, setCopiedShared] = useState(false);
+  // SportyBet style code load, 11 Dec 2026: a loaded booking code
+  // shows live odds now per open leg, finished legs marked with
+  // their result, and a live total that is the product of the
+  // open legs only. Locked odds stay shown separately. Keyed by
+  // market address.
+  const [sharedLive, setSharedLive] = useState<Record<string, { odds: number | null; finished: boolean; result: string; livePriceUsd: number | null }>>({});
   const [shareBusy, setShareBusy] = useState(false);
   // Multi bet slip. One slip, several picks, one stake, combined
   // odds multiply, max payout 1000 USDC. Tapping Yes or No on a
@@ -1810,6 +1816,58 @@ export default function App() {
     };
   }, [sharedCode]);
 
+  // Live odds for a loaded code, SportyBet style. Each open leg
+  // is priced now the same way the slip reprice prices it, posted
+  // price plus aggregate book skew, so the live total a friend
+  // sees is the total they would place at. A finished leg is
+  // marked won, lost or cancelled and left out of the live total.
+  useEffect(() => {
+    if (!sharedBet?.is_multi || !sharedBet.legs) { setSharedLive({}); return; }
+    let stop = false;
+    const legs = sharedBet.legs;
+    async function loadLive(): Promise<void> {
+      const conn = makeConnection();
+      const now = Math.floor(Date.now() / 1000);
+      const aggByAsset = new Map<string, { yes: number; no: number }>();
+      const out: Record<string, { odds: number | null; finished: boolean; result: string; livePriceUsd: number | null }> = {};
+      await Promise.all(legs.map(async (l) => {
+        const asset = l.asset ?? 'SOL';
+        try {
+          const [postedPrice, info] = await Promise.all([
+            fetchPostedPrice(asset, conn),
+            fetchAccountInfoWithRetry(conn, new PublicKey(l.market_address), 1),
+          ]);
+          if (!info) { out[l.market_address] = { odds: null, finished: l.close_ts <= now, result: l.close_ts <= now ? 'Finished' : '', livePriceUsd: postedPrice?.priceUsd ?? null }; return; }
+          const m = decodeMarket(new PublicKey(l.market_address), info.data);
+          if (m.status !== 0 || Number(m.closeTs) <= now) {
+            const r = legResult(m.status, m.winningSide, l.side);
+            out[l.market_address] = { odds: null, finished: true, result: r === 'won' ? 'Finished, won' : r === 'lost' ? 'Finished, lost' : r === 'void' ? 'Finished, cancelled' : 'Finished, waiting for result', livePriceUsd: postedPrice?.priceUsd ?? null };
+            return;
+          }
+          if (!aggByAsset.has(asset)) {
+            const entries = [{ yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, status: m.status, closeTs: Number(m.closeTs) }];
+            try {
+              const sibAddrs = siblingMarketPdas(m.creator, l.market_id, now);
+              const sibInfos = await Promise.all(sibAddrs.map(async (addr) => { try { return { addr, sibInfo: await fetchAccountInfoWithRetry(conn, addr, 1) }; } catch { return { addr, sibInfo: null }; } }));
+              for (const { addr, sibInfo } of sibInfos) if (sibInfo) { const sib = decodeMarket(addr, sibInfo.data); entries.push({ yesLiabilityUsdc: Number(sib.yesLiability) / 1000000, noLiabilityUsdc: Number(sib.noLiability) / 1000000, status: sib.status, closeTs: Number(sib.closeTs) }); }
+            } catch { /* leg market alone */ }
+            aggByAsset.set(asset, aggregateLiabilities(entries, now));
+          }
+          const agg = aggByAsset.get(asset) ?? { yes: 0, no: 0 };
+          if (!postedPrice) { out[l.market_address] = { odds: null, finished: false, result: '', livePriceUsd: null }; return; }
+          const o = houseOdds({ livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset) });
+          out[l.market_address] = { odds: l.side === SIDE_YES ? o.yesOdds : o.noOdds, finished: false, result: '', livePriceUsd: postedPrice.priceUsd };
+        } catch {
+          out[l.market_address] = { odds: null, finished: l.close_ts <= now, result: l.close_ts <= now ? 'Finished' : '', livePriceUsd: null };
+        }
+      }));
+      if (!stop) setSharedLive(out);
+    }
+    void loadLive();
+    const t = setInterval(() => { void loadLive(); }, 30000);
+    return () => { stop = true; clearInterval(t); };
+  }, [sharedBet]);
+
   // A shared multi slip is done once its own slip is claimed,
   // cashed out, refunded or lost. The shared card then only shows
   // an old slip, so clear it. My bets keep the slip, only the
@@ -1876,16 +1934,16 @@ export default function App() {
     if (!sharedBet || !sharedBet.is_multi || !sharedBet.legs) return;
     await copyShare(sharedBet.code);
     setCopiedShared(true);
-    const openLegs = sharedBet.legs.filter((l) => l.close_ts > nowSecs);
+    const openLegs = sharedBet.legs.filter((l) => l.close_ts > nowSecs && !sharedLive[l.market_address]?.finished);
     const legs: SlipLeg[] = openLegs.map((l) => ({
       marketAddress: l.market_address,
       marketId: l.market_id,
       series: l.series,
       side: l.side,
       asset: l.asset ?? 'SOL',
-      odds: l.locked_odds_milli !== null && l.locked_odds_milli !== undefined
+      odds: sharedLive[l.market_address]?.odds ?? (l.locked_odds_milli !== null && l.locked_odds_milli !== undefined
         ? l.locked_odds_milli / 1000
-        : 1.9,
+        : 1.9),
       thresholdUsd: l.threshold_usd,
       closeTs: l.close_ts,
       question: `Will ${l.asset ?? 'SOL'} close above ${formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in ${l.series}?`,
@@ -3958,13 +4016,20 @@ export default function App() {
           const sharedWinText = sharedBet.legs.length === 1
             ? `if ${sharedBet.legs[0].side === SIDE_YES ? 'Yes' : 'No'} wins`
             : 'if all picks win';
+          const liveLegOdds = sharedBet.legs.filter((l) => !sharedLive[l.market_address]?.finished && sharedLive[l.market_address]?.odds).map((l) => sharedLive[l.market_address].odds as number);
+          const liveCombined = liveLegOdds.length > 0 ? combinedOdds(liveLegOdds) : 0;
+          const finishedCount = sharedBet.legs.filter((l) => sharedLive[l.market_address]?.finished).length;
           return (
             <section className="card" id="shared">
               <h2>Shared slip</h2>
-              <p>{sharedBet.legs.length} {sharedBet.legs.length === 1 ? 'pick' : 'picks'} · Total odds {sharedCombined ? formatOdds(sharedCombined) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC · You could win {sharedPayout.toFixed(2)} USDC {sharedWinText}.</p>
-              {sharedBet.legs.map((l) => (
-                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above {formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
-              ))}
+              <p>{sharedBet.legs.length} {sharedBet.legs.length === 1 ? 'pick' : 'picks'} · Locked total odds {sharedCombined ? formatOdds(sharedCombined) : ''} · Stake {sharedBet.stake_usdc.toFixed(2)} USDC · You could win {sharedPayout.toFixed(2)} USDC {sharedWinText}.</p>
+              <p>Live total odds now {liveCombined ? formatOdds(liveCombined) : 'checking'} · {liveLegOdds.length} open {liveLegOdds.length === 1 ? 'pick' : 'picks'}{finishedCount > 0 ? ` · ${finishedCount} finished` : ''}. Live odds are what a copy places at now, finished picks are left out.</p>
+              {sharedBet.legs.map((l) => {
+                const live = sharedLive[l.market_address];
+                return (
+                <p key={l.market_address}>Will {l.asset ?? 'SOL'} close above {formatThresholdUsd(l.asset ?? 'SOL', l.threshold_usd)} in {l.series}? {l.side === SIDE_YES ? 'Yes' : 'No'} · Locked {l.locked_odds_milli !== null && l.locked_odds_milli !== undefined ? formatOdds(l.locked_odds_milli / 1000) : ''} · {live?.finished ? live.result : live?.odds ? `Live now ${formatOdds(live.odds)}` : 'Live odds checking'} · Closes {new Date(l.close_ts * 1000).toLocaleString()}</p>
+                );
+              })}
               <button className="btn" type="button" onClick={clearSharedBet}>Close</button>
               {!sharedMultiExpired && (
                 <div>

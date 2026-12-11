@@ -461,7 +461,7 @@ async function createShare(wallet: string, bet: any, txSignature: unknown, posit
     const legs = Array.isArray(bet.legs) ? bet.legs : [];
     if (typeof multiAddress !== 'string' || !multiAddress) throw new Error('Missing multi bet');
     if (!Number.isFinite(stake) || stake <= 0) throw new Error('Bad bet');
-    if (legs.length < 2 || legs.length > 6) throw new Error('Bad bet');
+    if (legs.length < 2 || legs.length > 7) throw new Error("Bad bet");
     for (const leg of legs) {
       if (typeof leg.market_address !== 'string' || !leg.market_address) throw new Error('Bad bet');
       if (Number(leg.side) !== 1 && Number(leg.side) !== 2) throw new Error('Bad bet');
