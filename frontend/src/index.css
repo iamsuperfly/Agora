@@ -15,6 +15,22 @@ input, select { font-family: inherit; }
 .balance { font-size: 13px; color: #f5f5f0; }
 .balance b { color: #ffd400; }
 .profile-top-btn { display: inline-block; background: #ffd400; color: #000; border: 1px solid #ffd400; padding: 8px 14px; font-size: 14px; font-weight: 700; text-decoration: none; border-radius: 0; }
+@media (max-width: 560px) {
+  /* Wallet button top right beside AGORA on mobile, 11 Dec 2026:
+     one header row, no wrap, so markets start right below the
+     header instead of under a full width button. Brand subtitle
+     shrinks, button compacts, connected balance stacks above the
+     Profile button so both fit the right side at 360px. */
+  .topbar { flex-wrap: nowrap; gap: 8px; padding: 10px 12px; }
+  .brand { min-width: 0; gap: 8px; }
+  .brand strong { font-size: 18px; }
+  .brand small { font-size: 9px; letter-spacing: 0.04em; white-space: nowrap; }
+  .walletbtn { flex-wrap: nowrap; gap: 6px; margin-left: auto; flex: 0 0 auto; }
+  .walletbtn button { height: 38px !important; padding: 0 12px !important; font-size: 14px !important; line-height: 38px !important; white-space: nowrap; }
+  .walletbtn:has(.balance) { flex-direction: column; align-items: flex-end; gap: 4px; }
+  .balance { font-size: 11px; white-space: nowrap; }
+  .profile-top-btn { padding: 8px 12px; white-space: nowrap; }
+}
 .assetbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid #050505; }
 .asset-tab, .duration-tab { border: 1px solid #050505; background: #fff; color: #050505; padding: 8px 14px; font-size: 14px; font-weight: 700; border-radius: 0; }
 .asset-tab.active, .duration-tab.active { background: #050505; color: #ffd400; }
