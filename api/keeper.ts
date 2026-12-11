@@ -969,11 +969,17 @@ async function fetchClosePriceStock(
     return fetchClosePriceStockChart(coingeckoId, closeTs);
   }
   let prices: Map<string, number> | null = null;
-  if (shared.rwa && Date.now() - shared.rwa.atMs < 30000) {
+  // Cache reuse needs a fetch made at or after close: a fetch
+  // from before close is a pre-close price and must never be
+  // served as the close price. An empty fetch is never cached,
+  // so the settle wait polls really do refetch.
+  if (shared.rwa && shared.rwa.map.size > 0
+    && shared.rwa.atMs >= closeTs * 1000
+    && Date.now() - shared.rwa.atMs < 30000) {
     prices = shared.rwa.map;
   } else {
     prices = await fetchLivePricesStocks();
-    shared.rwa = { atMs: Date.now(), map: prices };
+    if (prices.size > 0) shared.rwa = { atMs: Date.now(), map: prices };
   }
   const priceUsd = prices.get(symbol);
   if (priceUsd === undefined) return null;
@@ -1008,12 +1014,17 @@ async function fetchClosePriceCrypto(
     return fetchClosePrice(coingeckoId, closeTs);
   }
   let prices: Map<string, number>;
-  if (shared.crypto && Date.now() - shared.crypto.atMs < 30000) {
+  // Same cache rule as stocks: only a fetch made at or after
+  // close may serve as the close price, and an empty fetch is
+  // never cached, so the settle wait polls really do refetch.
+  if (shared.crypto && shared.crypto.map.size > 0
+    && shared.crypto.atMs >= closeTs * 1000
+    && Date.now() - shared.crypto.atMs < 30000) {
     prices = shared.crypto.map;
   } else {
     const ids = shared.cryptoIds.length > 0 ? shared.cryptoIds : [coingeckoId];
     prices = await fetchLivePricesCrypto(ids);
-    shared.crypto = { atMs: Date.now(), map: prices };
+    if (prices.size > 0) shared.crypto = { atMs: Date.now(), map: prices };
   }
   const priceUsd = prices.get(coingeckoId);
   if (priceUsd === undefined) return null;
@@ -1447,13 +1458,37 @@ export default async function handler(req: any, res: any): Promise<void> {
   // reported and the next pass retries inside the window. A
   // market already status 1 is skipped, never settled twice:
   // the re-read below is what makes a retry safe.
-  async function settleClosingMarkets(
+  type PreparedSettle = {
+    ordered: SettleGroup[];
+    shared: SharedPrices;
+    closeCache: Map<string, { priceUsd: number; priceTs: number }>;
+    seriesByAsset: Map<string, (typeof SERIES)[number]>;
+    freshCloseTs: number;
+    missingFresh: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[];
+    readFailed: boolean;
+  };
+
+  // Prepare half of a settle pass: candidate list, batched
+  // account reads, grouping and ordering. Split from execution
+  // 11 Dec 2026 so settle mode can do these reads while
+  // waiting for the close instead of after it: reading
+  // hundreds of candidate accounts after close was the
+  // measured 30 to 39 second settlement delay. Candidates are
+  // computed as of `now`, which may be the upcoming wake
+  // time, so the fresh close is included before it happens.
+  // Prices are never fetched here before close:
+  // prefetchPrices is only true when `now` is real current
+  // time and every candidate close has already happened, and
+  // then the bulk price fetch runs in parallel with the
+  // account reads.
+  async function prepareSettle(
     connection: Connection,
     keeper: Keypair,
     allSeries: (typeof SERIES)[number][],
     now: number,
     shardFilter = '',
-  ): Promise<void> {
+    prefetchPrices = false,
+  ): Promise<PreparedSettle> {
     const candidates: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
     for (const s of allSeries) {
       // Every close inside the late window, not only the
@@ -1471,10 +1506,18 @@ export default async function handler(req: any, res: any): Promise<void> {
     const shardCandidates = shardFilter
       ? candidates.filter((c) => shardOfSeries(c.series) === shardFilter)
       : candidates;
+    const shared: SharedPrices = { rwa: null, crypto: null, cryptoIds: [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
+    const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
+    const seriesByAsset = new Map<string, (typeof SERIES)[number]>(allSeries.map((s) => [s.asset, s] as [string, (typeof SERIES)[number]]));
+    const freshCloseTs = shardCandidates.reduce((m, c) => Math.max(m, c.closeTs), 0);
     if (shardCandidates.length === 0) {
       log({ action: 'settle phase, no closing markets in window', shard: shardFilter || 'all' });
-      return;
+      return { ordered: [], shared, closeCache, seriesByAsset, freshCloseTs, missingFresh: [], readFailed: false };
     }
+    // Bulk close prices in parallel with the account reads
+    // below. Only when every candidate close is already past,
+    // so a pre-close fetch can never enter the cache.
+    const prefetch = prefetchPrices ? prefetchClosePrices(shared, shardCandidates) : null;
     let infos: (any | null)[] = [];
     try {
       // Batches in parallel, order preserved.
@@ -1490,13 +1533,20 @@ export default async function handler(req: any, res: any): Promise<void> {
     } catch (e: any) {
       log({ action: 'settle phase, market read failed', error: String(e && e.message ? e.message : e) });
       for (const c of shardCandidates) errors.push(`settle read failed for ${c.series.asset} ${c.marketId}`);
-      return;
+      if (prefetch) await prefetch;
+      return { ordered: [], shared, closeCache, seriesByAsset, freshCloseTs, missingFresh: [], readFailed: true };
     }
+    if (prefetch) await prefetch;
     const open: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string }[] = [];
+    const missingFresh: { series: (typeof SERIES)[number]; marketId: number; closeTs: number }[] = [];
     shardCandidates.forEach((c, i) => {
       const info = infos[i];
       if (!info) {
-        skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
+        // A fresh-close market read before close may simply
+        // not be created yet: execution re-reads these after
+        // close instead of skipping them for the whole pass.
+        if (c.closeTs === freshCloseTs) missingFresh.push(c);
+        else skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
         return;
       }
       const decoded = decodeMarket(info.data);
@@ -1506,9 +1556,9 @@ export default async function handler(req: any, res: any): Promise<void> {
       }
       open.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
     });
-    if (open.length === 0) {
+    if (open.length === 0 && missingFresh.length === 0) {
       log({ action: 'settle phase, no open closing markets' });
-      return;
+      return { ordered: [], shared, closeCache, seriesByAsset, freshCloseTs, missingFresh, readFailed: false };
     }
     const groups = new Map<string, SettleGroup>();
     for (const c of open) {
@@ -1528,39 +1578,146 @@ export default async function handler(req: any, res: any): Promise<void> {
       if (rankOf(a) === 0) return houseOrder.indexOf(a.asset) - houseOrder.indexOf(b.asset);
       return 0;
     });
-    const closeCache = new Map<string, { priceUsd: number; priceTs: number }>();
-    const seriesByAsset = new Map<string, (typeof SERIES)[number]>(allSeries.map((s) => [s.asset, s] as [string, (typeof SERIES)[number]]));
-    const shared: SharedPrices = { rwa: null, crypto: null, cryptoIds: [...new Set(allSeries.filter((s) => s.assetClass !== 'stocks').map((s) => s.coingeckoId))] };
+    return { ordered, shared, closeCache, seriesByAsset, freshCloseTs, missingFresh, readFailed: false };
+  }
+
+  // Bulk close-price prefetch into the shared cache, crypto
+  // and stocks in parallel. Callers only run this once the
+  // closes it serves have happened, and the cache guards in
+  // fetchClosePriceCrypto and fetchClosePriceStock refuse any
+  // fetch stamped before a close, so a pre-close price can
+  // never be served as a close price. Empty fetches are not
+  // cached, so the settle wait polls still refetch.
+  async function prefetchClosePrices(
+    shared: SharedPrices,
+    candidates: { series: (typeof SERIES)[number] }[],
+  ): Promise<void> {
+    const needCrypto = candidates.some((c) => c.series.assetClass !== 'stocks');
+    const needStocks = candidates.some((c) => c.series.assetClass === 'stocks');
+    const jobs: Promise<void>[] = [];
+    if (needCrypto && shared.cryptoIds.length > 0) {
+      jobs.push(fetchLivePricesCrypto(shared.cryptoIds).then((map) => {
+        if (map.size > 0) shared.crypto = { atMs: Date.now(), map };
+      }));
+    }
+    if (needStocks) {
+      jobs.push(fetchLivePricesStocks().then((map) => {
+        if (map.size > 0) shared.rwa = { atMs: Date.now(), map };
+      }));
+    }
+    await Promise.all(jobs);
+  }
+
+  // Execute half of a settle pass: fresh close first, then
+  // older late-window closes, newest to oldest. Inside one
+  // close the old shard order holds: house, then Tier crypto,
+  // then stocks, assets in parallel up to
+  // SETTLE_SHARD_CONCURRENCY. Waves by close also keep the
+  // one-price-account rule: groups for one asset at different
+  // closes never run at the same time, so a later close price
+  // post cannot overwrite an earlier one mid-resolve.
+  async function executeSettle(
+    connection: Connection,
+    keeper: Keypair,
+    prepared: PreparedSettle,
+    shardFilter = '',
+  ): Promise<void> {
+    const { shared, closeCache, seriesByAsset, freshCloseTs } = prepared;
+    let ordered = prepared.ordered;
+    if (prepared.readFailed) return;
+    // Re-read fresh-close markets that had no account when
+    // the candidates were read before close: the create
+    // keeper pre-creates them 5 minutes ahead, but a settle
+    // pass that prepared early can still race that creation.
+    if (prepared.missingFresh.length > 0) {
+      let infos: (any | null)[] | null = null;
+      try {
+        const batches: typeof prepared.missingFresh[] = [];
+        for (let start = 0; start < prepared.missingFresh.length; start += 100) {
+          batches.push(prepared.missingFresh.slice(start, start + 100));
+        }
+        const parts = await Promise.all(batches.map((batch) => withRpcRetry(
+          () => connection.getMultipleAccountsInfo(batch.map((c) => marketPda(keeper.publicKey, c.marketId)[0])),
+          'getMultipleAccountsInfo',
+        )));
+        infos = parts.flat();
+      } catch (e: any) {
+        log({ action: 'settle phase, fresh market re-read failed', error: String(e && e.message ? e.message : e) });
+      }
+      const extra: { series: (typeof SERIES)[number]; marketId: number; closeTs: number; storedSourceId: string }[] = [];
+      prepared.missingFresh.forEach((c, i) => {
+        const info = infos ? infos[i] : null;
+        if (!info) {
+          skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'no market account' });
+          return;
+        }
+        const decoded = decodeMarket(info.data);
+        if (decoded.status !== 0) {
+          skipped.push({ series: c.series.label, asset: c.series.asset, id: c.marketId, action: 'already settled' });
+          return;
+        }
+        extra.push({ ...c, storedSourceId: decoded.sourceId || c.series.asset });
+      });
+      if (extra.length > 0) {
+        const groups = new Map<string, SettleGroup>(ordered.map((g) => [`${g.asset}:${g.closeTs}`, g] as [string, SettleGroup]));
+        for (const c of extra) {
+          const key = `${c.series.asset}:${c.closeTs}`;
+          if (!groups.has(key)) groups.set(key, { asset: c.series.asset, closeTs: c.closeTs, list: [] });
+          groups.get(key)!.list.push(c);
+        }
+        ordered = [...groups.values()];
+      }
+    }
+    if (ordered.length === 0) return;
+    // Close prices for the fresh close, fetched now that it
+    // has happened, crypto and stocks in parallel, unless the
+    // prepare half already prefetched them after close.
+    const freshCandidates = ordered.filter((g) => g.closeTs === freshCloseTs).flatMap((g) => g.list);
+    if (freshCandidates.length > 0 && Math.floor(Date.now() / 1000) >= freshCloseTs) {
+      await prefetchClosePrices(shared, freshCandidates);
+    }
+    const houseOrder = ['SOL', 'ETH', 'BTC'];
+    const rankOf = (g: SettleGroup): number => {
+      if (HOUSE_ASSETS.has(g.asset)) return 0;
+      return g.list[0].series.assetClass === 'stocks' ? 2 : 1;
+    };
+    ordered.sort((a, b) => {
+      if (a.closeTs !== b.closeTs) return b.closeTs - a.closeTs;
+      const r = rankOf(a) - rankOf(b);
+      if (r !== 0) return r;
+      if (rankOf(a) === 0) return houseOrder.indexOf(a.asset) - houseOrder.indexOf(b.asset);
+      return 0;
+    });
     const shardNames = ['house', 'tier crypto', 'stocks'];
     const orderedInShard = shardFilter
       ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
       : ordered;
-    for (let shard = 0; shard < 3; shard++) {
-      const shardGroups = orderedInShard.filter((g) => rankOf(g) === shard);
-      if (shardGroups.length === 0) continue;
-      if (timeLeft() < 5000) break;
-      const shardName = shardFilter || shardNames[shard];
-      log({ action: 'settle shard start', shard: shardName, assets: shardGroups.length });
-      // Groups for one asset share a single posted-price account,
-      // so two groups for the same asset must never run at the same
-      // time: the later post overwrites the earlier close price and
-      // the earlier group's resolves fail PostedPriceTooOld 0x8, or
-      // the earlier post makes the later group's resolves fail
-      // SettlementPriceNotFirst 0x21. Proved by the first live
-      // late-settle pass, 9 Dec 2026: 231 x 0x8, 10 x 0x21. Run
-      // each asset's groups in order, newest close first, and run
-      // assets in parallel.
-      const byAsset = new Map<string, typeof shardGroups>();
-      for (const g of shardGroups) {
-        if (!byAsset.has(g.asset)) byAsset.set(g.asset, []);
-        byAsset.get(g.asset)!.push(g);
+    const closes = [...new Set(orderedInShard.map((g) => g.closeTs))].sort((a, b) => b - a);
+    for (const closeTs of closes) {
+      for (let shard = 0; shard < 3; shard++) {
+        const shardGroups = orderedInShard.filter((g) => g.closeTs === closeTs && rankOf(g) === shard);
+        if (shardGroups.length === 0) continue;
+        if (timeLeft() < 5000) return;
+        const shardName = shardFilter || shardNames[shard];
+        log({ action: 'settle shard start', shard: shardName, closeTs, assets: shardGroups.length });
+        const assetTasks = shardGroups.map((g) => async () => {
+          await settleAsset(connection, keeper, g, closeCache, shared, seriesByAsset);
+        });
+        await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task());
+        log({ action: 'settle shard done', shard: shardName, closeTs });
       }
-      const assetTasks = [...byAsset.values()].map((groups) => async () => {
-        for (const g of groups) await settleAsset(connection, keeper, g, closeCache, shared, seriesByAsset);
-      });
-      await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task());
-      log({ action: 'settle shard done', shard: shardName });
     }
+  }
+
+  async function settleClosingMarkets(
+    connection: Connection,
+    keeper: Keypair,
+    allSeries: (typeof SERIES)[number][],
+    now: number,
+    shardFilter = '',
+  ): Promise<void> {
+    const prepared = await prepareSettle(connection, keeper, allSeries, now, shardFilter, true);
+    await executeSettle(connection, keeper, prepared, shardFilter);
   }
 
   async function refreshSupabaseBets(keeper: Keypair, marketAddress: PublicKey): Promise<void> {
@@ -1696,12 +1853,25 @@ export default async function handler(req: any, res: any): Promise<void> {
           if (close < nextClose) nextClose = close;
         }
         if (nextClose - now < 10 && nextClose - now > 0) {
-          await sleep((nextClose - now + 2) * 1000);
-          settleNow = Math.floor(Date.now() / 1000);
+          // Candidate reads happen now, while waiting, not
+          // after the close: they were the measured
+          // settlement delay. Candidates are computed as of
+          // the wake time so the fresh close is included. No
+          // prices are fetched before close; execution
+          // fetches them after waking, and the race guard in
+          // settlePartition re-reads each market right before
+          // resolving.
+          await ensureConfig(connection, keeper);
+          const prepared = await prepareSettle(connection, keeper, allSeries, nextClose + 2, shard, false);
+          await sleep(Math.max(0, (nextClose + 2) * 1000 - Date.now()));
+          await executeSettle(connection, keeper, prepared, shard);
+          settleNow = -1;
         }
       }
-      await ensureConfig(connection, keeper);
-      await settleClosingMarkets(connection, keeper, allSeries, settleNow, shard);
+      if (settleNow >= 0) {
+        await ensureConfig(connection, keeper);
+        await settleClosingMarkets(connection, keeper, allSeries, settleNow, shard);
+      }
     } else {
       // Full pass, 8 Dec 2026, and create-only pass: settle
       // first, post live prices second, create third, except
