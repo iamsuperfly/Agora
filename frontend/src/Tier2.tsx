@@ -30,6 +30,9 @@ import {
   tier2PlainTxError,
   tier2PositionPda,
   tier2RecordMarket,
+  tier2SharePriceCents,
+  tier2SharesForStake,
+  tier2SharesHeld,
   type Tier2CheckResult,
   type Tier2Config,
   type Tier2MarketListing,
@@ -397,13 +400,17 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         pool,
       )
       : null;
-    // Button payout multiple at a 10 USDC stake, so the row
-    // reads like the Tier 1 odds buttons.
-    const yesMultiple = pool !== null && yesPool !== null
-      ? tier2PayoutPreviewUsdc(10, yesPool, pool) / 10
+    // Share prices in cents from the pool split, Polymarket
+    // style. Yes 31.50 of 60 reads 53c, No 28.50 reads 48c,
+    // rounding can sum over 100, that is fine.
+    const yesCents = pool !== null && yesPool !== null ? tier2SharePriceCents(yesPool, pool) : null;
+    const noCents = pool !== null && noPool !== null ? tier2SharePriceCents(noPool, pool) : null;
+    const panelSidePool = panelSide === TIER2_SIDE_YES ? yesPool : noPool;
+    const panelShares = pool !== null && panelSidePool !== null && stakeValid
+      ? tier2SharesForStake(stakeNum, panelSidePool, pool)
       : null;
-    const noMultiple = pool !== null && noPool !== null
-      ? tier2PayoutPreviewUsdc(10, noPool, pool) / 10
+    const panelCents = pool !== null && panelSidePool !== null && stakeValid
+      ? tier2SharePriceCents(panelSidePool + stakeNum, pool + stakeNum)
       : null;
 
     return (
@@ -434,8 +441,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             <span className="t2-start">started {formatTokenPriceUsd(startPrice, live?.priceUsd)}</span>
           </div>
           <div className="t2-pools">
-            <span>Yes pool {yesPool !== null ? `${formatUsdc(yesPool)} USDC` : 'loading'}</span>
-            <span>No pool {noPool !== null ? `${formatUsdc(noPool)} USDC` : 'loading'}</span>
+            <span>Yes pool {yesPool !== null ? `${formatUsdc(yesPool)} USDC${yesCents !== null ? `, ${yesCents}%` : ''}` : 'loading'}</span>
+            <span>No pool {noPool !== null ? `${formatUsdc(noPool)} USDC${noCents !== null ? `, ${noCents}%` : ''}` : 'loading'}</span>
           </div>
           {isLive ? (
             <>
@@ -445,7 +452,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 className={`odds-btn yes${panelOpen && panelSide === TIER2_SIDE_YES ? ' selected' : ''}`}
                 onClick={() => setBetPanel(panelOpen && panelSide === TIER2_SIDE_YES ? null : { address: row.address, side: TIER2_SIDE_YES })}
               >
-                Yes{yesMultiple !== null ? ` ${yesMultiple.toFixed(2)}x` : ''}
+                Yes{yesCents !== null ? ` ${yesCents}c` : ''}
               </button>
               <button
                 type="button"
@@ -453,7 +460,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 className={`odds-btn no${panelOpen && panelSide === TIER2_SIDE_NO ? ' selected' : ''}`}
                 onClick={() => setBetPanel(panelOpen && panelSide === TIER2_SIDE_NO ? null : { address: row.address, side: TIER2_SIDE_NO })}
               >
-                No{noMultiple !== null ? ` ${noMultiple.toFixed(2)}x` : ''}
+                No{noCents !== null ? ` ${noCents}c` : ''}
               </button>
             </>
           ) : (
@@ -485,11 +492,14 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                     Max
                   </button>
                 </div>
-                {preview !== null ? (
+                {preview !== null && panelShares !== null ? (
                   <p>
-                    If {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} wins, you get about{' '}
-                    {formatUsdc(preview)} USDC. Winners split the whole pool after a 2 percent fee,
-                    so the payout moves as more bets come in.
+                    {formatUsdc(stakeNum)} USDC buys about {panelShares.toFixed(2)}{' '}
+                    {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} shares
+                    {panelCents !== null ? ` at ${panelCents}c` : ''}. If{' '}
+                    {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} wins, payout is about{' '}
+                    {formatUsdc(preview)} USDC if it closed now, after the pool fee.
+                    Shares and payout move until close as more bets come in.
                   </p>
                 ) : (
                   <p>Enter an amount between {TIER2_MIN_BET_USDC} and {TIER2_MAX_BET_USDC} USDC to see the payout.</p>
@@ -509,11 +519,20 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         {position && (position.yesAmount > 0n || position.noAmount > 0n) && (
           <div className="t2-position">
             <p>
-              Your bet: {position.yesAmount > 0n ? `${formatUsdc(Number(position.yesAmount) / 1_000_000)} USDC on Yes` : ''}
+              Your shares: {position.yesAmount > 0n && pool !== null && yesPool !== null ? `${tier2SharesHeld(Number(position.yesAmount) / 1_000_000, yesPool, pool).toFixed(2)} Yes (${formatUsdc(Number(position.yesAmount) / 1_000_000)} USDC staked)` : ''}
               {position.yesAmount > 0n && position.noAmount > 0n ? ', ' : ''}
-              {position.noAmount > 0n ? `${formatUsdc(Number(position.noAmount) / 1_000_000)} USDC on No` : ''}
+              {position.noAmount > 0n && pool !== null && noPool !== null ? `${tier2SharesHeld(Number(position.noAmount) / 1_000_000, noPool, pool).toFixed(2)} No (${formatUsdc(Number(position.noAmount) / 1_000_000)} USDC staked)` : ''}
               {position.claimed ? '. Claimed.' : ''}
             </p>
+            {!position.claimed && pool !== null && yesPool !== null && noPool !== null && (
+              <p>
+                Payout if it closed now:{' '}
+                {position.yesAmount > 0n ? `Yes wins ${formatUsdc((Number(position.yesAmount) / 1_000_000 / yesPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
+                {position.yesAmount > 0n && position.noAmount > 0n ? ', ' : ''}
+                {position.noAmount > 0n ? `No wins ${formatUsdc((Number(position.noAmount) / 1_000_000 / noPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
+                . It moves until close.
+              </p>
+            )}
             {claimable > 0 && !position.claimed && (
               <button type="button" className="btn green" disabled={!!busy} onClick={() => void onClaim(row)}>
                 Claim {formatUsdc(claimable)} USDC

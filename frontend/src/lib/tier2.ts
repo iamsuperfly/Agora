@@ -354,6 +354,25 @@ export function tier2PayoutPreviewUsdc(
   return (stakeUsdc / (sideTotalUsdc + stakeUsdc)) * distributable;
 }
 
+// Shares display layer, Polymarket style, 11 Dec 2026. The
+// program still splits the pool by stake, shares only present
+// that split: share price is the side pool over the total
+// pool, in cents. A new stake is priced with itself included,
+// so the estimate is honest about moving the split.
+export function tier2SharePriceCents(sideUsdc: number, poolUsdc: number): number | null {
+  if (!(poolUsdc > 0) || sideUsdc < 0) return null;
+  return Math.round((sideUsdc / poolUsdc) * 100);
+}
+export function tier2SharesForStake(stakeUsdc: number, sideUsdc: number, poolUsdc: number): number {
+  if (!(stakeUsdc > 0) || poolUsdc < 0 || sideUsdc < 0) return 0;
+  const price = (sideUsdc + stakeUsdc) / (poolUsdc + stakeUsdc);
+  return price > 0 ? stakeUsdc / price : 0;
+}
+export function tier2SharesHeld(stakeUsdc: number, sideUsdc: number, poolUsdc: number): number {
+  if (!(stakeUsdc > 0) || !(poolUsdc > 0) || !(sideUsdc > 0)) return 0;
+  return stakeUsdc / (sideUsdc / poolUsdc);
+}
+
 // Creator fee, same maths as the program at resolve: 0.5
 // percent of the final pool, floored, in USDC base units. The
 // program pays it straight to the creator wallet at resolve,
