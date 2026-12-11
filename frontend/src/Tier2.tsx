@@ -173,7 +173,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       }
       setLivePrices((prev) => ({ ...prev, ...prices }));
     } catch {
-      setListError('Long Tail markets are unavailable right now, retrying.');
+      setListError('Long Tail markets are unavailable right now. Trying again.');
     } finally {
       setLoading(false);
       loadInFlight.current = false;
@@ -323,7 +323,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       onNeedWallet();
       return;
     }
-    setBusy('Prepare series');
+    setBusy('Get series ready');
     setNotice('');
     try {
       const ready = await tier2PrepareCreate(check.token.mint, publicKey.toBase58());
@@ -332,7 +332,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       setNotice(
         err instanceof Error && err.message
           ? err.message
-          : 'Series creation could not be prepared, try again.',
+          : 'Could not get the series ready, try again.',
       );
     } finally {
       setBusy('');
@@ -351,7 +351,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       for (let i = 0; i < ready.transactions.length; i += 1) {
         setBusy(
           ready.transactions.length > 1
-            ? `Create series, transaction ${i + 1} of ${ready.transactions.length}`
+            ? `Create series, step ${i + 1} of ${ready.transactions.length}`
             : 'Create series',
         );
         const tx = Transaction.from(Buffer.from(ready.transactions[i], 'base64'));
@@ -364,7 +364,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       setPrepared(null);
       setNotice(
         signatures.length > 0
-          ? `Only part of the series was created, ${signatures.length} of ${ready.transactions.length} transactions confirmed. Check the list below before trying again.${plain ? ` ${plain}` : ''}`
+          ? `Only part of the series was created, ${signatures.length} of ${ready.transactions.length} steps done. Check the list below before trying again.${plain ? ` ${plain}` : ''}`
           : plain
             ? `Create series failed. ${plain}`
             : 'Create series failed, try again.',
@@ -532,7 +532,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 ? `Closed. ${chain?.winningSide === TIER2_SIDE_YES || row.winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won.`
                 : status === 2
                   ? 'Void. Every bet is refunded in full.'
-                  : 'Closed. Waiting for settlement.'}
+                  : 'Closed. Waiting for result.'}
           </p>
           <div className="market-name t2-name">
             {row.image ? <img src={row.image} alt="" width="28" height="28" /> : null}
@@ -707,15 +707,12 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         <h2>Create a Market</h2>
         <p>
           Any asset CoinGecko knows becomes a series. Paste a Solana token contract
-          address, Agora checks it, you sign
+          address, Agora checks it, you sign once, and the series opens
           {configLabels.length > 0
-            ? `, and the series opens with ${configLabels.join(', ')} markets, all from the same starting price`
-            : ', and the series opens with markets at different durations, all from the same starting price'}
-          .
-          {config && configLabels.length > 0 && configSeedTotal !== null
-            ? ` Creating costs ${config.creatorFeeSol} SOL once for the series. Each market is seeded with ${config.seedUsdc} USDC, half Yes and half No, ${configSeedTotal} USDC across the series.`
-            : ''}
-          {' '}You earn a share of each pool and cannot bet on your own markets.
+            ? ` with ${configLabels.join(', ')} markets`
+            : ' with markets at different durations'}
+          , all from the same starting price. Each pool is seeded half Yes and half
+          No. You earn a share of each pool and cannot bet on your own markets.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
         <input
@@ -808,12 +805,12 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             <p>
               {prepared.transactions.length === 1
                 ? 'You sign once in your wallet and the series goes live.'
-                : `The series is split into ${prepared.transactions.length} transactions. Sign each transaction in your wallet, in order, and the series goes live.`}
+                : `Sign each step in your wallet, in order, and the series goes live.`}
             </p>
             <button type="button" className="btn green" disabled={!!busy} onClick={() => void onSignPrepared()}>
               {prepared.transactions.length === 1
                 ? `Sign once, pay ${prepared.creatorFeeSol} SOL`
-                : `Sign each transaction, pay ${prepared.creatorFeeSol} SOL once`}
+                : `Sign each step, pay ${prepared.creatorFeeSol} SOL once`}
             </button>
             <button type="button" className="btn" disabled={!!busy} onClick={() => setPrepared(null)}>
               Cancel
@@ -831,7 +828,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         </p>
         {loading && listings.length === 0 && (
           <>
-            <p className="market-note">Loading memecoin markets...</p>
+            <p className="market-note">Loading Long Tail markets...</p>
             {[0, 1].map((i) => (
               <div key={i} className="t2-market" aria-hidden="true">
                 <div className="market-row t2-row">
@@ -854,8 +851,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       </section>
 
       {closedGroups.length > 0 && (
-        <section className="market-list" aria-label="Closed memecoin markets">
-          <h2>Closed memecoin markets</h2>
+        <section className="market-list" aria-label="Closed Long Tail markets">
+          <h2>Closed Long Tail markets</h2>
           {closedGroups.map(renderGroup)}
         </section>
       )}

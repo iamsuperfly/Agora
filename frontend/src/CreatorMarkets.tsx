@@ -105,7 +105,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         });
       }
     } catch {
-      setListError('Your created series are unavailable right now, retrying.');
+      setListError('Your created series are unavailable right now. Trying again.');
     } finally {
       setLoading(false);
       loadInFlight.current = false;
@@ -204,10 +204,10 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
             {live
               ? `Live, ${formatTimeLeft(closeTs - nowSecs)}`
               : status === 1
-                ? `Resolved, ${winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won`
+                ? `Closed, ${winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won`
                 : status === 2
                   ? 'Void'
-                  : 'Closed, waiting for settlement'}
+                  : 'Closed, waiting for result'}
           </span>
         </span>
         <span className="creator-row-detail">
@@ -217,14 +217,14 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         </span>
         <span className="creator-row-fee">
           {status === 2
-            ? 'No fee, market voided, bets refunded'
+            ? 'No fee. Market cancelled, bets refunded.'
             : status === 1
               ? feeUsdc !== null
-                ? `Fee earned ${formatUsdc(feeUsdc)} USDC. Paid to your wallet at resolve.`
-                : 'Fee earned loading. Paid to your wallet at resolve.'
+                ? `Fee earned ${formatUsdc(feeUsdc)} USDC. Paid to your wallet when the result is final.`
+                : 'Fee earned loading. Paid to your wallet when the result is final.'
               : feeUsdc !== null
-                ? `Projected fee if it closed now: ${formatUsdc(feeUsdc)} USDC`
-                : 'Projected fee loading'}
+                ? `Fee if it closed now: ${formatUsdc(feeUsdc)} USDC`
+                : 'Checking fee'}
         </span>
       </button>
     );

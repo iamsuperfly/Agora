@@ -738,7 +738,7 @@ export default function App() {
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market load failed', marketAddress.toBase58(), reason);
         setMarket(null);
-        setMarketError(`Could not load this market, retrying.`);
+        setMarketError(`Could not load this market. Trying again.`);
         return;
       }
       if (!info) {
@@ -756,7 +756,7 @@ export default function App() {
         const reason = e instanceof Error ? e.message : 'unknown error';
         console.error('[Agora] market decode failed', marketAddress.toBase58(), reason);
         setMarket(null);
-        setMarketError(`Could not read this market, retrying.`);
+        setMarketError(`Could not read this market. Trying again.`);
         return;
       }
       if (!stillCurrent()) return;
@@ -838,10 +838,10 @@ export default function App() {
         if (sol || eth || btc) {
           setPriceError('');
         } else {
-          setPriceError('Live price is unavailable right now, retrying.');
+          setPriceError('Live price is unavailable right now. Trying again.');
         }
       } catch {
-        if (!stop) setPriceError('Live price is unavailable right now, retrying.');
+        if (!stop) setPriceError('Live price is unavailable right now. Trying again.');
       }
     };
     tick();
@@ -874,7 +874,7 @@ export default function App() {
           if (!stop) {
             setTierCrypto(rows);
             setTierPriceStale(rows.some((r) => r.priceStale));
-            if (rows.length === 0) setTierError('Top crypto list is unavailable right now, retrying.');
+            if (rows.length === 0) setTierError('Crypto markets are unavailable right now. Trying again.');
             else setTierError('');
           }
         } else {
@@ -882,12 +882,12 @@ export default function App() {
           if (!stop) {
             setTierStocks(rows);
             setTierPriceStale(rows.some((r) => r.priceStale));
-            if (rows.length === 0) setTierError('Top stocks list is unavailable right now, retrying.');
+            if (rows.length === 0) setTierError('Stock markets are unavailable right now. Trying again.');
             else setTierError('');
           }
         }
       } catch {
-        if (!stop) setTierError('Top list is unavailable right now, retrying.');
+        if (!stop) setTierError('Markets are unavailable right now. Trying again.');
       } finally {
         if (!stop) setTierLoading(false);
       }
@@ -1210,7 +1210,7 @@ export default function App() {
     sessionRef.current = null;
     authRef.current = null;
     setSignedIn(null);
-    setNotice('Signed out. Your wallet stays registered.');
+    setNotice('Signed out.');
   }
 
   // Load My bets from Supabase, then enrich each saved row with
@@ -2212,8 +2212,8 @@ export default function App() {
     if (stale.length > 0) {
       const first = stale[0];
       setNotice(first.age === null
-        ? `The ${first.asset} price age is unknown. Fetching a fresh price, one moment.`
-        : `The ${first.asset} price is ${formatPriceAge(first.age)} old. Fetching a fresh price, one moment.`);
+        ? `Fetching a fresh ${first.asset} price, one moment.`
+        : `Fetching a fresh ${first.asset} price, one moment.`);
     }
     for (const a of unique) {
       await refreshLivePrice(a);
@@ -2223,7 +2223,7 @@ export default function App() {
       const posted = await fetchPostedPrice(a, connection);
       if (!posted || posted.ageSeconds > BET_MAX_PRICE_AGE_SECS) {
         throw new Error(posted
-          ? `The ${a} price is still ${formatPriceAge(posted.ageSeconds)} old, so this bet was not placed. Try again in a moment.`
+          ? `The ${a} price is not fresh yet, so this bet was not placed. Try again in a moment.`
           : `The ${a} price could not be read, so this bet was not placed. Try again in a moment.`);
       }
       locked.push({ asset: a, priceUsd: posted.priceUsd, ageSeconds: posted.ageSeconds });
@@ -2719,16 +2719,16 @@ export default function App() {
       return err.message;
     }
     if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
-      return 'That bet would pay more than the payout limit allows on that market. Try a smaller stake, a different pick, or a longer market.';
+      return 'That win is too large for this market. Try a smaller stake, a different pick, or a longer market.';
     }
     if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
       return 'Agora cannot pay that win right now. Try a smaller stake.';
     }
     if (/0x2e|Custom: 46|BookCapExceeded/i.test(text)) {
-      return 'Book is full for now. Try again later.';
+      return 'Agora cannot take that bet right now. Try again later.';
     }
     if (/0x18|Custom: 24|MaxBetExceeded/i.test(text)) {
-      return 'That is over the max bet right now. Lower the amount and try again.';
+      return 'That stake is too large right now. Lower the amount and try again.';
     }
     if (/0x02|Custom: 2|MarketNotOpen/i.test(text)) {
       return 'That market is closed now. Pick another time.';
@@ -2793,7 +2793,7 @@ export default function App() {
         setStakeAdjustedNote(null);
         if (copiedShared) clearSharedBet();
       }
-      if (label === 'Place multi bet') {
+      if (label === 'Place slip') {
         await recordJustPlacedMulti(sig);
         setSlipLegs([]);
         setSlipFull(false);
@@ -2805,7 +2805,7 @@ export default function App() {
         if (copiedShared) clearSharedBet();
       }
       if (label === 'Cash out' && market) await recordCashOutNow(cashOutValue);
-      if (label === 'Cash out multi' && targetMultiAddress) {
+      if (label === 'Cash out slip' && targetMultiAddress) {
         const row = myMultis.find((m) => m.row.multi_address === targetMultiAddress)?.row;
         if (row) await recordMultiCashOutNow(row, cashOutAmountUsdc ?? null);
         setMultiCashOutConfirm(null);
@@ -2818,7 +2818,7 @@ export default function App() {
       }
       if (label === 'Claim' && targetMarket) await refreshSavedBet(targetMarket);
       if (label === 'Claim' && !targetMarket && market) await refreshSavedBet(market);
-      if (label === 'Claim multi' && targetMultiAddress) {
+      if (label === 'Claim winnings' && targetMultiAddress) {
         const auth = await getAuth();
         if (auth) await refreshMultiBet(auth, targetMultiAddress);
         if (sharedBet?.multi_address === targetMultiAddress) clearSharedBet();
@@ -3399,7 +3399,7 @@ export default function App() {
                   <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd, prev.thresholdMicroUsd)}. {prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
                 ) : null}
                 {!prevCashedOut && prev.status === 0 && (
-                  <p>Result: waiting to settle.</p>
+                  <p>Waiting for result.</p>
                 )}
                 {prevCanClaim && (
                   <button className="btn green" disabled={!publicKey || !!busy} onClick={() => { if (!prevCanClaim) return; run('Claim', async () => { return new Transaction().add(await claimIx(publicKey!, prev.address)); }, prev); }}>Claim winnings</button>
@@ -3566,7 +3566,7 @@ export default function App() {
                 {legs.map(({ leg }, i) => {
                   return (
                     <div key={leg.market_address}>
-                      <p>Will {leg.asset ?? 'SOL'} close above {formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Void, market cancelled' : 'Waiting for result'}</p>
+                      <p>Will {leg.asset ?? 'SOL'} close above {formatThresholdUsd(leg.asset ?? 'SOL', leg.threshold_usd)} in {leg.series}? {leg.side === SIDE_YES ? 'Yes' : 'No'} {leg.locked_odds_milli !== null && leg.locked_odds_milli !== undefined ? formatOdds(leg.locked_odds_milli / 1000) : ''} · {results[i] === 'won' ? 'Won' : results[i] === 'lost' ? 'Lost' : results[i] === 'void' ? 'Cancelled, stake back' : 'Waiting for result'}</p>
                     </div>
                   );
                 })}
@@ -3598,7 +3598,7 @@ export default function App() {
                           disabled={!publicKey || !!busy}
                           onClick={() => {
                             run(
-                              'Cash out multi',
+                              'Cash out slip',
                               async () => {
                                 // Cash out fix, 9 Dec 2026, same
                                 // as a single: refresh the keeper
@@ -3633,7 +3633,7 @@ export default function App() {
                             );
                           }}
                         >
-                          {busy === 'Cash out multi' ? 'Working' : 'Yes, cash out now'}
+                          {busy === 'Cash out slip' ? 'Working' : 'Yes, cash out now'}
                         </button>{' '}
                         <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiCashOutConfirm(null)}>Keep my slip</button>
                       </div>
@@ -3647,7 +3647,7 @@ export default function App() {
                   onClick={() => {
                     if (!multiCanClaim) return;
                     run(
-                      'Claim multi',
+                      'Claim winnings',
                       async () => {
                         const tx = new Transaction().add(
                           await claimMultiIx(
@@ -4017,7 +4017,7 @@ export default function App() {
         <p className="market-note">{displayQuestion} Closes {formatCloseTime(displayCloseTs)}, in {formatTimeLeft(timeLeft)}.</p>
         {tierLoading && tierRows.length === 0 && (
           <>
-            <p className="market-note">Loading top list from CoinGecko...</p>
+            <p className="market-note">Loading markets...</p>
             {[0, 1, 2, 3, 4].map((i) => (
               <div key={i} className="market-row" aria-hidden="true">
                 <div className="market-name"><strong>Loading</strong><span>market</span></div>
@@ -4121,7 +4121,7 @@ export default function App() {
                       : ` · ${m.betCount} ${m.betCount === 1 ? 'bet' : 'bets'} · ${m.stakedUsdc.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC staked`
                     : ''}
                   {o && (o.yes !== null || o.no !== null)
-                    ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
+                    ? ` · Yes odds ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
                     : ''}
                 </p>
               );
@@ -4137,7 +4137,7 @@ export default function App() {
         <h2>Bet slip</h2>
         {confirmedMulti && (
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
-            <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
+            <p>Slip confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
             {confirmedMulti.lockedPrices && confirmedMulti.lockedPrices.length > 0 && (
               <p>Odds locked at {confirmedMulti.lockedPrices.map((p) => `${p.asset} ${formatPriceUsd(p.priceUsd)} (price ${formatPriceAge(p.ageSeconds)} old)`).join(' · ')}.</p>
             )}
@@ -4207,7 +4207,7 @@ export default function App() {
             {stakeAdjustedNote && (
               <p>{stakeAdjustedNote}</p>
             )}
-            <p>You could win {slipPayout.toFixed(2)} USDC {slipIsSingle ? `if ${slipSingleLeg && slipSingleLeg.side === SIDE_YES ? 'Yes' : 'No'} wins` : 'if all picks win'} (max {MULTI_MAX_PAYOUT_USDC} USDC).</p>
+            <p>You could win {slipPayout.toFixed(2)} USDC {slipIsSingle ? `if ${slipSingleLeg && slipSingleLeg.side === SIDE_YES ? 'Yes' : 'No'} wins` : 'if all picks win'} (largest win {MULTI_MAX_PAYOUT_USDC} USDC).</p>
             <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => {
               const data = liveSlipImageData();
               if (data) void shareSlipImageNow(data, 'live-slip');
@@ -4229,7 +4229,7 @@ export default function App() {
               </button>
             ) : !multiConfirm ? (
               <button className="btn green" disabled={!canPlaceSlip || slipRepriceBusy} onClick={() => void repriceSlipAndConfirm()}>
-                {slipRepriceBusy ? 'Checking live odds...' : 'Place bet'}
+                {slipRepriceBusy ? 'Checking odds...' : 'Place bet'}
               </button>
             ) : (
               <div>
@@ -4256,7 +4256,7 @@ export default function App() {
                     const confirmLegs = liveSlipLegs.length;
                     const confirmStake = multiStakeNum;
                     let lockedPrices: Array<{ asset: string; priceUsd: number; ageSeconds: number }> = [];
-                    run('Place multi bet', async () => {
+                    run('Place slip', async () => {
                       // Bet path fix, settlement item 2, same as
                       // a single: refresh the keeper posted price
                       // for every leg asset in the transaction
@@ -4287,7 +4287,7 @@ export default function App() {
                     });
                   }}
                 >
-                  {busy === 'Place multi bet' ? 'Working' : 'Yes, place this slip'}
+                  {busy === 'Place slip' ? 'Working' : 'Yes, place this slip'}
                 </button>{' '}
                 <button className="btn" type="button" disabled={!!busy} onClick={() => setMultiConfirm(false)}>Keep building</button>
               </div>

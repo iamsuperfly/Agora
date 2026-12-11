@@ -525,7 +525,7 @@ export async function tier2PrepareCreate(
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || data.ok !== true) {
     const reasons = Array.isArray(data?.reasons) ? data.reasons.map(String) : [];
-    throw new Error(reasons[0] || data?.error || 'Series creation could not be prepared, try again.');
+    throw new Error(reasons[0] || data?.error || 'Could not get the series ready, try again.');
   }
   const transactions = Array.isArray(data.transactions)
     ? data.transactions.map(String).filter(Boolean)
@@ -538,7 +538,7 @@ export async function tier2PrepareCreate(
       }))
     : [];
   if (transactions.length === 0 || markets.length === 0 || !data.seriesId) {
-    throw new Error('Series creation could not be prepared, try again.');
+    throw new Error('Could not get the series ready, try again.');
   }
   return {
     transactions,
@@ -580,7 +580,7 @@ function normalizeStatus(value: unknown): number {
 
 export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
   const res = await fetch('/api/tier2?action=markets');
-  if (!res.ok) throw new Error('Long Tail markets are unavailable right now, retrying.');
+  if (!res.ok) throw new Error('Long Tail markets are unavailable right now. Trying again.');
   const data = await res.json();
   const rows = Array.isArray(data)
     ? data
@@ -719,7 +719,7 @@ export function tier2PlainTxError(err: unknown): string {
     return 'There is nothing to claim on this market.';
   }
   if (/Custom: 21|0x15\b|VoidTooEarly/i.test(text)) {
-    return 'This market cannot be voided yet.';
+    return 'This market cannot be cancelled yet.';
   }
   if (/Custom: 22|0x16\b|RecorderNotSet/i.test(text)) {
     return 'Series creation is unavailable right now. Try again in a moment.';
@@ -734,7 +734,7 @@ export function tier2PlainTxError(err: unknown): string {
     return 'You cancelled it in your wallet.';
   }
   if (/simulation failed/i.test(text)) {
-    return 'The chain refused it. Check the amount and try again.';
+    return 'That did not go through. Check the amount and try again.';
   }
   return '';
 }

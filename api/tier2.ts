@@ -363,14 +363,14 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   try {
     onChainLegs = await Promise.all(parsedLegs.map((leg: any) => readTier2Market(leg.address)));
   } catch {
-    json(res, 502, { ok: false, error: 'Could not read the series on chain. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Could not check the series. Try again in a moment.' });
     return;
   }
   for (let i = 0; i < parsedLegs.length; i += 1) {
     const leg = parsedLegs[i];
     const onChain = onChainLegs[i];
     if (!onChain) {
-      json(res, 400, { ok: false, error: 'That series was not found on chain' });
+      json(res, 400, { ok: false, error: 'That series was not found' });
       return;
     }
     if (
@@ -381,7 +381,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
       Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1 ||
       Math.abs(onChain.closeTs - onChain.createdTs - leg.durationSecs) > 120
     ) {
-      json(res, 400, { ok: false, error: 'Series details do not match the chain' });
+      json(res, 400, { ok: false, error: 'Series details do not match' });
       return;
     }
   }
@@ -400,7 +400,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
     ),
   ]);
   if (Array.isArray(dup) && dup.length > 0) {
-    json(res, 409, { ok: false, error: 'This series is already recorded' });
+    json(res, 409, { ok: false, error: 'This series is already live' });
     return;
   }
   const otherLiveForToken = (Array.isArray(liveForToken) ? liveForToken : []).filter(
@@ -411,7 +411,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
     return;
   }
   if (liveSeriesCount(creatorLive, seriesId) >= MAX_LIVE_SERIES_PER_CREATOR) {
-    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
+    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
     return;
   }
 
@@ -497,11 +497,11 @@ async function handlePost(req: any, res: any): Promise<void> {
   try {
     onChain = await readTier2Market(address);
   } catch {
-    json(res, 502, { ok: false, error: 'Could not read the market on chain. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Could not check the market. Try again in a moment.' });
     return;
   }
   if (!onChain) {
-    json(res, 400, { ok: false, error: 'That market was not found on chain' });
+    json(res, 400, { ok: false, error: 'That market was not found' });
     return;
   }
   if (
@@ -511,7 +511,7 @@ async function handlePost(req: any, res: any): Promise<void> {
     onChain.closeTs !== closeTs ||
     Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1
   ) {
-    json(res, 400, { ok: false, error: 'Market details do not match the chain' });
+    json(res, 400, { ok: false, error: 'Market details do not match' });
     return;
   }
 
@@ -528,7 +528,7 @@ async function handlePost(req: any, res: any): Promise<void> {
     ),
   ]);
   if (Array.isArray(dup) && dup.length > 0) {
-    json(res, 409, { ok: false, error: 'This market is already recorded' });
+    json(res, 409, { ok: false, error: 'This market is already live' });
     return;
   }
   if (Array.isArray(liveForToken) && liveForToken.length > 0) {
@@ -536,7 +536,7 @@ async function handlePost(req: any, res: any): Promise<void> {
     return;
   }
   if (liveSeriesCount(creatorLive) >= MAX_LIVE_SERIES_PER_CREATOR) {
-    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
+    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
     return;
   }
 
@@ -622,7 +622,7 @@ async function handleRefresh(req: any, res: any): Promise<void> {
     }
     const chain = await readTier2Market(address);
     if (!chain) {
-      json(res, 404, { ok: false, error: 'Market not found on chain' });
+      json(res, 404, { ok: false, error: 'Market not found' });
       return;
     }
     const status = chain.status === 1 ? 'resolved' : chain.status === 2 ? 'void' : 'open';
@@ -642,7 +642,7 @@ async function handleRefresh(req: any, res: any): Promise<void> {
       'return=representation',
     );
     if (!Array.isArray(updated) || updated.length === 0) {
-      json(res, 404, { ok: false, error: 'Market not recorded' });
+      json(res, 404, { ok: false, error: 'Market not found' });
       return;
     }
     json(res, 200, { ok: true, status, marketId: chain.marketId });
@@ -667,7 +667,7 @@ async function handleMarkets(req: any, res: any): Promise<void> {
   } catch (e) {
     json(res, 502, {
       ok: false,
-      error: 'Tier 2 markets are unavailable right now. Try again in a moment.',
+      error: 'Long Tail markets are unavailable right now. Try again in a moment.',
     });
     void e;
   }
@@ -1133,7 +1133,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
       if (first && second) txs = [first, second];
     }
     if (!txs) {
-      json(res, 502, { ok: false, error: 'Series creation could not be prepared. Try again in a moment.' });
+      json(res, 502, { ok: false, error: 'Could not get the series ready. Try again in a moment.' });
       return;
     }
     json(res, 200, {
@@ -1154,7 +1154,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
       seriesSeedUsdc: chainConfig.seedUsdcPerMarket * legs.length,
     });
   } catch {
-    json(res, 502, { ok: false, error: 'Series creation could not be prepared. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Could not get the series ready. Try again in a moment.' });
   }
 }
 
