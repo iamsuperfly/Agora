@@ -502,10 +502,9 @@ function thresholdForAsset(asset: string, priceUsd: number): number {
 }
 
 function thresholdTextForAsset(asset: string, thresholdUsd: number): string {
-  const micro = Math.round(thresholdUsd * 1_000_000);
-  const whole = Math.floor(micro / 1_000_000);
-  const frac = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '');
-  return frac ? `${whole}.${frac}` : `${whole}`;
+  const size = Math.abs(thresholdUsd);
+  const decimals = size >= 1000 ? 0 : size >= 100 ? 1 : size >= 10 ? 2 : size >= 1 ? 3 : size >= 0.1 ? 4 : size >= 0.01 ? 5 : size >= 0.001 ? 6 : 7;
+  return thresholdUsd.toFixed(decimals);
 }
 
 function json(res: any, status: number, body: unknown): void {
