@@ -318,7 +318,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       setNotice(`Market created for ${token.symbol}. It closes in 24 hours.`);
     } catch {
       setNotice(
-        'Market created on chain, but listing it failed. It may not show in the list yet, check back in a moment.',
+        'Your market was created, but it is not showing in the list yet. Check back in a moment.',
       );
     }
     setCheck(null);
@@ -439,7 +439,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           <div className="market-price">
             {live ? formatTokenPriceUsd(live.priceUsd) : 'Price unavailable'}
             <span className={`price-age ${liveAge !== null && liveAge <= FRESH_PRICE_MAX_AGE_SECS ? 'fresh' : 'stale'}`}>
-              {liveAge === null ? 'price age unknown' : `updated ${formatPriceAge(liveAge)} ago`}
+              {liveAge === null ? 'waiting for price update' : `updated ${formatPriceAge(liveAge)} ago`}
             </span>
             <span className="t2-start">started {formatTokenPriceUsd(startPrice)}</span>
           </div>
@@ -576,12 +576,12 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               {formatTokenPriceUsd(check.token.priceUsd)}
             </p>
             <p>
-              Liquidity ${formatUsdc(check.token.liquidityUsd)} · 24h volume $
+              Money in the pool ${formatUsdc(check.token.liquidityUsd)} · traded in 24h $
               {formatUsdc(check.token.volume24hUsd)} · safety score {Math.round(check.token.gtScore)}
             </p>
             <p>
-              Mint authority {check.token.mintAuthorityRevoked ? 'revoked' : 'not revoked'} ·
-              freeze authority {check.token.freezeAuthorityRevoked ? 'revoked' : 'not revoked'}
+              {check.token.mintAuthorityRevoked ? 'Supply is fixed, no more can be created' : 'Supply is not fixed, more can still be created'} ·
+              {check.token.freezeAuthorityRevoked ? 'wallets cannot be frozen' : 'wallets can still be frozen'}
             </p>
             {check.creatorLiveCount !== null && publicKey && (
               <p>You have {check.creatorLiveCount} of 3 live created markets.</p>

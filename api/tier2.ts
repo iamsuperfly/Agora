@@ -559,7 +559,7 @@ async function handleCheck(req: any, res: any): Promise<void> {
   if (!isPubkey(mint)) {
     json(res, 200, {
       ok: false,
-      reasons: ['That is not a valid Solana contract address. Paste the token mint address and try again.'],
+      reasons: ['That is not a valid Solana contract address. Check it and try again.'],
       token: null,
       liveMarket: null,
       creatorLiveCount: null,
@@ -628,12 +628,12 @@ async function handleCheck(req: any, res: any): Promise<void> {
     }
     if (token.liquidityUsd === null || token.liquidityUsd < MIN_LIQUIDITY_USD) {
       reasons.push(
-        `Liquidity is ${token.liquidityUsd === null ? 'unknown' : usd(token.liquidityUsd)}, below the ${usd(MIN_LIQUIDITY_USD)} minimum.`,
+        `Money in the pool is ${token.liquidityUsd === null ? 'unknown' : usd(token.liquidityUsd)}, below the ${usd(MIN_LIQUIDITY_USD)} minimum.`,
       );
     }
     if (token.volume24hUsd === null || token.volume24hUsd < MIN_VOLUME_24H_USD) {
       reasons.push(
-        `24 hour volume is ${token.volume24hUsd === null ? 'unknown' : usd(token.volume24hUsd)}, below the ${usd(MIN_VOLUME_24H_USD)} minimum.`,
+        `Traded in the last 24 hours is ${token.volume24hUsd === null ? 'unknown' : usd(token.volume24hUsd)}, below the ${usd(MIN_VOLUME_24H_USD)} minimum.`,
       );
     }
     if (token.gtScore === null) {
@@ -650,15 +650,15 @@ async function handleCheck(req: any, res: any): Promise<void> {
   if (auth.kind === 'missing') {
     reasons.push('This contract address was not found on Solana. Check the address and try again.');
   } else if (auth.kind === 'not-a-mint') {
-    reasons.push('This address is not a token mint. Paste the token contract address.');
+    reasons.push('That address is not a token. Paste the token contract address.');
   } else if (auth.kind === 'error') {
-    reasons.push('Could not check this token on chain right now. Try again in a moment.');
+    reasons.push('Could not check this token right now. Try again in a moment.');
   } else {
     if (!auth.mintRevoked) {
-      reasons.push('Mint authority is still active, so more of this token can be created. It cannot have a market.');
+      reasons.push('More of this token can still be created, so the supply is not fixed. It cannot have a market.');
     }
     if (!auth.freezeRevoked) {
-      reasons.push('Freeze authority is still active, so wallets can be frozen. It cannot have a market.');
+      reasons.push('Wallets holding this token can still be frozen. It cannot have a market.');
     }
   }
 

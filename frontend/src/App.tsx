@@ -2732,7 +2732,7 @@ export default function App() {
       return 'Not enough USDC in your wallet for that stake. Lower the amount and try again.';
     }
     if (/simulation failed/i.test(text)) {
-      return 'That bet could not be placed, the chain refused it. Try a smaller stake or a different pick.';
+      return 'That bet could not be placed. Try a smaller stake or a different pick.';
     }
     return '';
   }
@@ -3911,7 +3911,7 @@ export default function App() {
           {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}{(() => {
             const age = postedAgeSecs(asset);
             const fresh = age !== null && age <= FRESH_PRICE_MAX_AGE_SECS;
-            return <> · <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>{age === null ? 'price age unknown' : `updated ${formatPriceAge(age)} ago`}</span></>;
+            return <> · <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>{age === null ? 'waiting for price update' : `updated ${formatPriceAge(age)} ago`}</span></>;
           })()}</> : (priceError || 'Loading live price')}
         </span>
         )}
@@ -4061,7 +4061,7 @@ export default function App() {
                   const fresh = age !== null && age <= FRESH_PRICE_MAX_AGE_SECS;
                   return (
                     <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>
-                      {age === null ? 'price age unknown' : `updated ${formatPriceAge(age)} ago`}
+                      {age === null ? 'waiting for price update' : `updated ${formatPriceAge(age)} ago`}
                     </span>
                   );
                 })()}
