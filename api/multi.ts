@@ -483,7 +483,13 @@ async function ensureLegDetails(
 // stored on chain.
 function seriesForMarketId(marketId: number): string {
   const base = Math.floor(marketId / 1000000) * 1000000;
-  if (base >= 100_000_000) return '1d';
+  // Tier short durations, 200000000 and up, three million blocks
+  // per lock index: slot 0 is 30m, slot 1 is 1h, slot 2 is 4h.
+  if (base >= 200_000_000 && base < 200_000_000 + 40 * 3_000_000) {
+    const slot = Math.floor(((base - 200_000_000) % 3_000_000) / 1_000_000);
+    return ['30m', '1h', '4h'][slot] ?? '';
+  }
+  if (base >= 100_000_000 && base < 140_000_000) return '1d';
   const labels: Record<number, string> = {
     5000000: '30m', 6000000: '1h', 7000000: '4h', 8000000: '1d',
     15000000: '30m', 16000000: '1h', 17000000: '4h', 18000000: '1d',
@@ -507,7 +513,101 @@ function multiPayoutUsdc(stakeUsdc: number, wonOddsMilli: number[]): number {
   return Math.min(stakeUsdc * combined, 1000);
 }
 
+const PROGRAM_ID = '8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2';
+
+// Chain backfill, 11 Dec 2026. A slip whose save failed after it
+// landed on chain, for example a 7-pick slip while this file
+// still capped legs at 6, stayed missing from My bets, Profile
+// and Cash Out forever: multis had no backfill diff like singles
+// do. On every list, scan the program for multi accounts owned
+// by this wallet (518 bytes, owner at offset 8) and record any
+// slip Supabase does not have, from chain truth only, leg detail
+// read from each leg market. The slip id is not stored on chain,
+// so a backfilled row carries multi_id 0. Best effort per slip
+// and for the scan itself: a scan failure never blocks the list.
+async function backfillMultisFromChain(wallet: string): Promise<void> {
+  const accounts = await helius('getProgramAccounts', [
+    PROGRAM_ID,
+    {
+      encoding: 'base64',
+      filters: [
+        { dataSize: 518 },
+        { memcmp: { offset: 8, bytes: wallet } },
+      ],
+    },
+  ]);
+  if (!Array.isArray(accounts) || accounts.length === 0) return;
+  const savedRows = await sb(
+    `multi_bets?wallet_address=eq.${encodeURIComponent(wallet)}&select=multi_address&limit=${PAGE_SIZE}`,
+    'GET',
+  );
+  const savedAddrs = new Set(
+    (Array.isArray(savedRows) ? savedRows : []).map((r: any) => r.multi_address),
+  );
+  for (const account of accounts) {
+    const multiAddress = account?.pubkey;
+    const dataB64 = account?.account?.data?.[0];
+    if (typeof multiAddress !== 'string' || typeof dataB64 !== 'string') continue;
+    if (savedAddrs.has(multiAddress)) continue;
+    try {
+      const multi = decodeMultiBet(dataB64);
+      if (bytesToBase58(multi.owner) !== wallet) continue;
+      if (multi.legCount < 2 || multi.legCount > 7) continue;
+      const stakeUsdc = Number(multi.stake) / 1000000;
+      if (!(stakeUsdc >= 1 && stakeUsdc <= 50)) continue;
+      const legAddresses = multi.legs.map((leg: any) => bytesToBase58(leg.market));
+      const infos = await helius('getMultipleAccounts', [legAddresses, { encoding: 'base64' }]);
+      const values = infos?.value;
+      if (!Array.isArray(values) || values.length !== legAddresses.length) continue;
+      const legs: any[] = [];
+      let anySettled = false;
+      for (let i = 0; i < legAddresses.length; i += 1) {
+        const marketData = values[i]?.data?.[0];
+        if (typeof marketData !== 'string') throw new Error('Leg market not found on chain');
+        const market = decodeMarket(marketData);
+        if (market.status !== 0) anySettled = true;
+        legs.push({
+          market_address: legAddresses[i],
+          market_id: Number(market.marketId),
+          asset: market.sourceId || assetForMarketId(Number(market.marketId)),
+          series: seriesForMarketId(Number(market.marketId)),
+          side: multi.legs[i].side,
+          locked_odds_milli: multi.legs[i].lockedOddsMilli > 0 ? multi.legs[i].lockedOddsMilli : null,
+          threshold_usd: Number(market.thresholdMicroUsd) / 1000000,
+          close_ts: Number(market.closeTs),
+        });
+      }
+      await recordMulti(
+        wallet,
+        {
+          multi_address: multiAddress,
+          multi_id: 0,
+          stake_usdc: stakeUsdc,
+          combined_odds_milli: multi.combinedOddsMilli,
+          capped_payout_usdc: Number(multi.cappedPayout) / 1000000,
+          legs,
+        },
+        null,
+        multiAddress,
+      );
+      // A backfilled slip that already has a result, or a settled
+      // leg, is refreshed right away so it never sits open in
+      // Supabase with the result already on chain.
+      if (multi.status !== 0 || anySettled) {
+        await refreshMulti(wallet, multiAddress);
+      }
+    } catch (e) {
+      console.error('[Agora] multi backfill failed', multiAddress, e instanceof Error ? e.message : 'unknown error');
+    }
+  }
+}
+
 async function listMultis(wallet: string): Promise<any[]> {
+  try {
+    await backfillMultisFromChain(wallet);
+  } catch (e) {
+    console.error('[Agora] multi backfill scan failed', e instanceof Error ? e.message : 'unknown error');
+  }
   // Page through, 1000 rows at a time, until there are no more.
   // No row limit: a wallet with 1500 slips gets all 1500.
   const all: any[] = [];
@@ -585,7 +685,10 @@ function validateMultiBet(bet: any): {
   if (typeof multiAddress !== 'string' || !multiAddress) throw new Error('Missing multi bet');
   if (!Number.isFinite(multiId)) throw new Error('Bad multi bet');
   if (!Number.isFinite(stake) || stake < 1 || stake > 50) throw new Error('Bad multi bet stake');
-  if (legs.length < 2 || legs.length > 6) throw new Error('Bad multi bet legs');
+  // Frontend slip cap is 7 picks, 11 Dec 2026. This cap stayed
+  // at 6, so every 7-pick slip placed on chain failed to save
+  // here and never showed in My bets, Profile or Cash Out.
+  if (legs.length < 2 || legs.length > 7) throw new Error('Bad multi bet legs');
   for (const leg of legs) {
     if (typeof leg.market_address !== 'string' || !leg.market_address) throw new Error('Bad multi bet leg');
     if (Number(leg.side) !== 1 && Number(leg.side) !== 2) throw new Error('Bad multi bet leg');
