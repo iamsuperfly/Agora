@@ -1,3 +1,4 @@
+# Verify re-triggered after the repo returned to public.
 # Workspace root for the Agora program. The program lives in
 # program/, so solana-verify needs this workspace file plus a
 # Cargo.lock at the root to build it from the repo. The profile
