@@ -353,7 +353,12 @@ export default function App() {
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
   // bet slip on the right, with Cash Out and My Bets tabs below it.
-  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks' | 'memecoins'>('crypto');
+  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks' | 'memecoins'>(() => new URLSearchParams(window.location.search).get('tab') === 'longtail' ? 'memecoins' : 'crypto');
+  // Mobile bottom navigation choice, 11 Dec 2026. The bar mirrors
+  // existing views only: Home is the Crypto market list, Long Tail
+  // is the memecoins tab, Open Bets is the My Bets slip tab, and
+  // Profile is the /profile page or the wallet modal.
+  const [bottomChoice, setBottomChoice] = useState<'home' | 'longtail' | 'openbets' | 'profile'>(() => new URLSearchParams(window.location.search).get('tab') === 'longtail' ? 'longtail' : 'home');
   // The slip is one panel now, always visible, so the tabs below
   // it only switch Cash Out and My Bets. One pick on the slip
   // places as a single bet, two or more place as one slip.
@@ -3669,6 +3674,69 @@ export default function App() {
     </>
   );
 
+  // Mobile bottom navigation, 11 Dec 2026, SportyBet style footer
+  // bar in Agora colours. It reuses existing state and views, no
+  // new pages: Home and Long Tail switch the asset tab, Open Bets
+  // opens the My Bets slip tab, Profile goes to /profile when a
+  // wallet is connected and opens the wallet modal when not.
+  const bottomActive = isProfilePage
+    ? 'profile'
+    : assetClass === 'memecoins'
+      ? 'longtail'
+      : bottomChoice === 'openbets' && slipTab === 'mybets'
+        ? 'openbets'
+        : 'home';
+  const scrollTop = () => window.scrollTo({ top: 0, behavior: 'smooth' });
+  const bottomNav = (
+    <nav className="bottom-nav" aria-label="Main">
+      <button type="button" className={bottomActive === 'home' ? 'active' : ''} aria-current={bottomActive === 'home' ? 'page' : undefined} onClick={() => {
+        setBottomChoice('home');
+        if (isProfilePage) { window.location.assign('/'); return; }
+        setAssetClass('crypto');
+        scrollTop();
+      }}>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V21h14V9.5" /><path d="M9.5 21v-6h5v6" /></svg>
+        <span>Home</span>
+      </button>
+      <button type="button" className={bottomActive === 'longtail' ? 'active' : ''} aria-current={bottomActive === 'longtail' ? 'page' : undefined} onClick={() => {
+        setBottomChoice('longtail');
+        if (isProfilePage) { window.location.assign('/?tab=longtail'); return; }
+        setAssetClass('memecoins');
+        scrollTop();
+      }}>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 20V10" /><path d="M10 20V4" /><path d="M16 20v-8" /><path d="M22 20H2" /></svg>
+        <span>Long Tail</span>
+      </button>
+      <button type="button" className={bottomActive === 'openbets' ? 'active' : ''} aria-current={bottomActive === 'openbets' ? 'page' : undefined} onClick={() => {
+        setBottomChoice('openbets');
+        if (isProfilePage) {
+          document.getElementById('mybets')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+        if (assetClass === 'memecoins') setAssetClass('crypto');
+        setSlipTab('mybets');
+        window.setTimeout(() => {
+          document.getElementById('slip-tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      }}>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2.5 2.5 0 0 0 0 5v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-1a2.5 2.5 0 0 0 0-5Z" /><path d="M13 6v2" /><path d="M13 11v2" /><path d="M13 16v2" /></svg>
+        <span>Open Bets</span>
+      </button>
+      <button type="button" className={bottomActive === 'profile' ? 'active' : ''} aria-current={bottomActive === 'profile' ? 'page' : undefined} onClick={() => {
+        setBottomChoice('profile');
+        if (publicKey) {
+          if (isProfilePage) scrollTop();
+          else window.location.assign('/profile');
+        } else {
+          setWalletModalVisible(true);
+        }
+      }}>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" /></svg>
+        <span>Profile</span>
+      </button>
+    </nav>
+  );
+
   // /profile is a profile-only page: header with the wallet connect
   // button, a Go home button, then Your profile and My bets.
   // Nothing else from the betting page is shown.
@@ -3683,6 +3751,7 @@ export default function App() {
         {notice && <div className="notice" role="status">{notice}</div>}
         <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
         {profileSection}{myBetsSection}
+        {bottomNav}
       </div>
     );
   }
@@ -3827,9 +3896,9 @@ export default function App() {
       </header>
 
       <nav className="assetbar" aria-label="Asset class and market time">
-        <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => setAssetClass('crypto')}>Crypto</button>
-        <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => setAssetClass('stocks')}>Stocks</button>
-        <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => setAssetClass('memecoins')}>Long Tail</button>
+        <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => { setAssetClass('crypto'); setBottomChoice('home'); }}>Crypto</button>
+        <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => { setAssetClass('stocks'); setBottomChoice('home'); }}>Stocks</button>
+        <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => { setAssetClass('memecoins'); setBottomChoice('longtail'); }}>Long Tail</button>
         <span className="spacer" />
         {assetClass !== 'memecoins' && assetSeries.map((s, i) => (
           <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>
@@ -4212,9 +4281,9 @@ export default function App() {
           </div>
         )}
       </section>
-      <div className="tabs" role="tablist" aria-label="Cash out and my bets">
-        <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => setSlipTab('cashout')}>Cash Out</button>
-        <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => setSlipTab('mybets')}>My Bets</button>
+      <div className="tabs" id="slip-tabs" role="tablist" aria-label="Cash out and my bets">
+        <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => { setSlipTab('cashout'); setBottomChoice('home'); }}>Cash Out</button>
+        <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => { setSlipTab('mybets'); setBottomChoice('openbets'); }}>My Bets</button>
       </div>
       <div className="slip-panel">
             {slipTab === 'cashout' && (
@@ -4305,13 +4374,14 @@ export default function App() {
         <p className="footer-powered">Data by CoinGecko API. Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></p>
       </footer>
       {displaySlipLegs.length > 0 && (
-        <button type="button" className="slip-fab" aria-label="Open your bet slip" onClick={() => {
+        <button type="button" className="slip-fab" aria-label={`Open your bet slip, ${displaySlipLegs.length} ${displaySlipLegs.length === 1 ? 'pick' : 'picks'}`} onClick={() => {
           document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }}>
           <span className="slip-fab-count">{displaySlipLegs.length}</span>
           {formatOdds(slipCombined)}
         </button>
       )}
+      {bottomNav}
     </div>
   );
 }
