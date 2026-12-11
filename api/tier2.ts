@@ -1107,7 +1107,15 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
         tx.recentBlockhash = blockhash;
         tx.feePayer = creatorKey;
         tx.partialSign(recorder);
-        const size = tx.serialize({ requireAllSignatures: false }).length;
+        // serialize throws when the transaction is too large
+        // instead of returning a size, that attempt just fails
+        // and the caller splits the legs smaller.
+        let size = 0;
+        try {
+          size = tx.serialize({ requireAllSignatures: false }).length;
+        } catch {
+          continue;
+        }
         if (size <= MAX_TX_BYTES) return tx;
       }
       return null;
