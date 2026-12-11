@@ -1,4 +1,5 @@
 import { PublicKey } from '@solana/web3.js';
+import { formatPriceUsd, priceDecimals } from './priceFormat';
 
 export const KEEPER_CREATOR = new PublicKey(
   'H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9',
@@ -154,20 +155,20 @@ export function closeTsFor(series: Series, nowSecs: number): number {
   return (epochFor(series, nowSecs) + 1) * series.seconds;
 }
 
-export function questionFor(series: Series, thresholdUsd: number): string {
-  const thr = series.asset === 'BTC' ? thresholdUsd.toFixed(0) : thresholdUsd.toFixed(2);
-  return `Will ${series.asset} close above $${thr} in ${series.label}?`;
+export function questionFor(series: Series, thresholdUsd: number, referenceUsd?: number): string {
+  return `Will ${series.asset} close above ${formatPriceUsd(thresholdUsd, referenceUsd)} in ${series.label}?`;
 }
 
-// Threshold from the live price: 2 decimals for SOL and ETH,
-// whole dollars for BTC, so a BTC market asks about $43747,
-// not $43746.95.
-export function roundThresholdUsd(priceUsd: number, asset: string = 'SOL'): number {
-  if (asset === 'BTC') return Math.max(1, Math.round(priceUsd));
-  return Math.max(0.01, Math.round(priceUsd * 100) / 100);
+// Threshold from the live price, rounded to the decimals its
+// size is shown with, so the preview question matches the
+// price line next to it.
+export function roundThresholdUsd(priceUsd: number, _asset: string = 'SOL'): number {
+  const factor = 10 ** priceDecimals(priceUsd);
+  return Math.max(1 / factor, Math.round(priceUsd * factor) / factor);
 }
 
-// Threshold as text: whole dollars for BTC, 2 decimals otherwise.
-export function formatThresholdUsd(asset: string, thresholdUsd: number): string {
-  return asset === 'BTC' ? `$${thresholdUsd.toFixed(0)}` : `$${thresholdUsd.toFixed(2)}`;
+// Threshold as text, decimals by size. Pass the live or close
+// price as reference so both sides of the question line up.
+export function formatThresholdUsd(_asset: string, thresholdUsd: number, referenceUsd?: number): string {
+  return formatPriceUsd(thresholdUsd, referenceUsd);
 }

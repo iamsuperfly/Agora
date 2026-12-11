@@ -2,7 +2,7 @@
 
 ### Bet Yes or No on the top 40 assets, or create your own market on any Solana memecoin that passes the safety checks. One slip, one tap, the oracle settles it.
 
-**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a Solana memecoin by pasting its contract address. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a Solana memecoin by pasting its contract address. An automated keeper posts the CoinGecko close price and the program only accepts a price stamped inside close to close plus 300 seconds, so nobody resolves by hand. No AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -48,7 +48,7 @@ Every day, the top 20 crypto and top 20 stocks come straight from CoinGecko. No 
 
 1. **Tap Yes or No.** The pick goes on your slip, odds fixed when you bet, payout is stake times odds, capped at 1000 USDC.
 2. **Place the slip.** One pick is a single, two or more is a multi. Build the slip without a wallet, connect one only to place. Cash out early if you change your mind.
-3. **Claim.** Settlement reads the CoinGecko close price on chain, nobody resolves by hand. Every market row shows the age of the price behind it, so you always know how fresh it is.
+3. **Claim.** An automated keeper posts the CoinGecko close price on chain, the program only accepts a price stamped inside close to close plus 300 seconds, and nobody resolves by hand. Every market row shows the age of the price behind it, so you always know how fresh it is.
 
 No liquidity hunt: Agora takes the other side of every bet, so a market works with one bettor, no AMM, no waiting for a counterparty.
 
@@ -64,7 +64,7 @@ Top 20 for the head. Long Tail for everything else. Solana makes it practical: f
 | **Pick** | Choose 30m, 1h, 4h or 1d, then tap Yes or No on any of the 40 assets. The pick goes on your slip. One side per market only. | No, read only |
 | **Place** | Place the slip. One pick places as a single bet, two or more place as one multi bet. You only connect a wallet at this step. | Yes, `PlaceBet` or `PlaceMultiBet` |
 | **Cash out** | Cash out any open bet early for up to 0.95x your stake. The price must be fresh, and the slip reprices from the live price before it pays. | Yes, `CashOut` or `CashOutMulti` |
-| **Resolve** | Anyone can settle it. The keeper posts the CoinGecko price at close on chain, and the program only accepts a price stamped inside close to close plus 300 seconds, so no one can pick a favourable price. A close missed by the keeper can still settle late, up to 6 hours after close. No human picks the price. Markets settle on chain shortly after close. | Yes, `Resolve` |
+| **Resolve** | Anyone can settle it. An automated keeper posts the CoinGecko price at close on chain, and the program only accepts a price stamped inside close to close plus 300 seconds, so the keeper cannot pick a favourable price outside that window. The timestamp checked is on the price itself, not on when it is posted, so a close missed by the keeper can still settle late, up to 6 hours after close, and still uses the close price. Nobody resolves by hand. Markets settle on chain shortly after close. | Yes, `Resolve` |
 | **Claim** | Agora pays winners stake times their locked odds, capped at 1000 USDC. Losers get nothing back. If nobody bet on the winning side, the pool keeps every stake. | Yes, `Claim` |
 | **Cancel** | If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and every bettor gets a full refund by claiming. A bettor who does nothing keeps the refund waiting on their position, nothing is paid automatically, they claim it when they come back. | Yes, `CancelStale` |
 
@@ -108,7 +108,7 @@ If the close price cannot be fetched, the market stays open until the grace peri
 
 ## How odds are priced
 
-The price is lognormal around the live CoinGecko price. p_yes = Phi(ln(price / opening price) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds. Sigma is 150 bps per hour for crypto, 60 bps per hour for stocks, fixed by design.
+The price is lognormal around the live CoinGecko price. p_yes = Phi(ln(price / opening price) / sigma_tau), where sigma_tau = sigma_hourly x sqrt(tau / 3600) and tau is the seconds left, floored at 30 seconds. Sigma is 150 bps per hour for crypto, 60 bps per hour for stocks, fixed by design. Odds use fixed volatility per asset class, so the house carries the volatility risk: when real moves run hotter than sigma, odds were too generous and the house is short volatility. The stake, payout, aggregate and 70 percent global book caps limit that exposure.
 Inventory skew moves the odds from the capped liability owed on each side, so a pile on one side shortens the odds on that side. The skew reads the aggregate book for the asset, summed across all four open markets of that asset, so a pile on across durations shortens the odds on every duration of that asset. The side Agora owes most on shortens.
 Overround is 5 percent. Odds are clamped 1.01x to 50.00x and locked on chain at bet time.
 Payout is min(stake x locked odds, 1000 USDC). The program recomputes the odds, PlaceBet takes only side and amount, no odds argument, so no caller can set their own odds.

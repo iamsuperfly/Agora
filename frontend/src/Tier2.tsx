@@ -437,11 +437,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             </span>
           </div>
           <div className="market-price">
-            {live ? formatTokenPriceUsd(live.priceUsd) : 'Price unavailable'}
+            {live ? formatTokenPriceUsd(live.priceUsd, startPrice) : 'Price unavailable'}
             <span className={`price-age ${liveAge !== null && liveAge <= FRESH_PRICE_MAX_AGE_SECS ? 'fresh' : 'stale'}`}>
               {liveAge === null ? 'waiting for price update' : `updated ${formatPriceAge(liveAge)} ago`}
             </span>
-            <span className="t2-start">started {formatTokenPriceUsd(startPrice)}</span>
+            <span className="t2-start">started {formatTokenPriceUsd(startPrice, live?.priceUsd)}</span>
           </div>
           <div className="t2-pools">
             <span>Yes pool {yesPool !== null ? `${formatUsdc(yesPool)} USDC` : 'loading'}</span>
@@ -469,7 +469,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           ) : (
             <div className="t2-closed-note">
               {status === 1 && (chain?.closePriceMicroUsd || row.closePriceUsd)
-                ? `close ${formatTokenPriceUsd(chain && chain.closePriceMicroUsd > 0n ? Number(chain.closePriceMicroUsd) / 1_000_000 : row.closePriceUsd ?? 0)}`
+                ? `close ${formatTokenPriceUsd(chain && chain.closePriceMicroUsd > 0n ? Number(chain.closePriceMicroUsd) / 1_000_000 : row.closePriceUsd ?? 0, startPrice)}`
                 : ''}
             </div>
           )}

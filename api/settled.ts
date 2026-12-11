@@ -23,7 +23,11 @@
 // close first, at most ten. Each market: marketId, address,
 // asset, label, thresholdUsd, closeTs, resolvedPriceUsd,
 // winningSide (1 Yes, 2 No), yesOddsMilli, noOddsMilli, null
-// when nobody bet that side. If Helius is down or not configured,
+// when nobody bet that side, plus betCount and stakedUsdc:
+// singles plus multi slips touching the market, a slip stake
+// counted once per market it touches. Both null when the bet
+// records could not be read, so the site never claims no bets
+// on missing data. If Helius is down or not configured,
 // it answers 503 with { ok: false }. If Supabase is down the
 // markets still return, with the odds null, instead of hiding
 // the results.
@@ -103,6 +107,8 @@ type SettledRow = {
   winningSide: number;
   yesOddsMilli: number | null;
   noOddsMilli: number | null;
+  betCount: number | null;
+  stakedUsdc: number | null;
 };
 
 function json(res: any, status: number, body: unknown): void {
@@ -380,21 +386,27 @@ export default async function handler(req: any, res: any): Promise<void> {
     winningSide: m.winningSide,
     yesOddsMilli: null,
     noOddsMilli: null,
+    betCount: null,
+    stakedUsdc: null,
   }));
   try {
     if (top.length > 0) {
       const ids = top.map((m) => m.marketId).join(',');
-      const [singleRows, multiRows] = await Promise.all([
+      const [singleResult, multiResult] = await Promise.allSettled([
         sb(
-          `bets?market_id=in.(${ids})&select=market_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=1000`,
-        ).catch(() => []),
+          `bets?market_id=in.(${ids})&select=market_id,side,locked_odds_milli,stake_usdc,created_at&order=created_at.asc&limit=10000`,
+        ),
         sb(
-          `multi_legs?market_id=in.(${ids})&select=market_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=1000`,
-        ).catch(() => []),
+          `multi_legs?market_id=in.(${ids})&select=market_id,multi_bet_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=10000`,
+        ),
       ]);
+      const singleRows = singleResult.status === 'fulfilled' && Array.isArray(singleResult.value)
+        ? singleResult.value : null;
+      const multiRows = multiResult.status === 'fulfilled' && Array.isArray(multiResult.value)
+        ? multiResult.value : null;
       const rows = [
-        ...(Array.isArray(singleRows) ? singleRows : []),
-        ...(Array.isArray(multiRows) ? multiRows : []),
+        ...(singleRows ?? []),
+        ...(multiRows ?? []),
       ].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
       for (const row of rows) {
         const entry = markets.find((m) => m.marketId === row.market_id);
@@ -402,6 +414,63 @@ export default async function handler(req: any, res: any): Promise<void> {
         if (typeof row.locked_odds_milli !== 'number' || row.locked_odds_milli <= 0) continue;
         if (row.side === 1 && entry.yesOddsMilli === null) entry.yesOddsMilli = row.locked_odds_milli;
         if (row.side === 2 && entry.noOddsMilli === null) entry.noOddsMilli = row.locked_odds_milli;
+      }
+      // Bet count and staked total per market, Brody point 5,
+      // 11 Dec 2026. Only shown when every record read worked,
+      // so a Supabase failure leaves the figures out instead of
+      // printing a false zero. A multi slip stake is counted
+      // once for each market the slip touches.
+      if (singleRows !== null && multiRows !== null) {
+        const multiBetIds = [...new Set(
+          multiRows.map((r: any) => r.multi_bet_id).filter((id: unknown) => typeof id === 'string' && id),
+        )];
+        const stakeByMultiBet = new Map<string, number>();
+        let multiStakesOk = true;
+        if (multiBetIds.length > 0) {
+          try {
+            const slipRows = await sb(
+              `multi_bets?id=in.(${multiBetIds.join(',')})&select=id,stake_usdc&limit=10000`,
+            );
+            if (!Array.isArray(slipRows)) throw new Error('multi stakes unreadable');
+            for (const slip of slipRows) {
+              const stake = Number(slip.stake_usdc);
+              if (typeof slip.id === 'string' && Number.isFinite(stake)) {
+                stakeByMultiBet.set(slip.id, stake);
+              }
+            }
+            if (stakeByMultiBet.size !== multiBetIds.length) multiStakesOk = false;
+          } catch {
+            multiStakesOk = false;
+          }
+        }
+        if (multiStakesOk) {
+          for (const entry of markets) {
+            entry.betCount = 0;
+            entry.stakedUsdc = 0;
+          }
+          for (const row of singleRows) {
+            const entry = markets.find((m) => m.marketId === row.market_id);
+            const stake = Number(row.stake_usdc);
+            if (!entry || !Number.isFinite(stake)) continue;
+            entry.betCount = (entry.betCount ?? 0) + 1;
+            entry.stakedUsdc = (entry.stakedUsdc ?? 0) + stake;
+          }
+          const countedSlips = new Set<string>();
+          for (const row of multiRows) {
+            const entry = markets.find((m) => m.marketId === row.market_id);
+            if (!entry || typeof row.multi_bet_id !== 'string') continue;
+            const key = `${row.market_id}:${row.multi_bet_id}`;
+            if (countedSlips.has(key)) continue;
+            countedSlips.add(key);
+            entry.betCount = (entry.betCount ?? 0) + 1;
+            entry.stakedUsdc = (entry.stakedUsdc ?? 0) + (stakeByMultiBet.get(row.multi_bet_id) ?? 0);
+          }
+          for (const entry of markets) {
+            if (entry.stakedUsdc !== null) {
+              entry.stakedUsdc = Math.round(entry.stakedUsdc * 1_000_000) / 1_000_000;
+            }
+          }
+        }
       }
     }
   } catch (e) {

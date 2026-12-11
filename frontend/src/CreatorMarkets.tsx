@@ -190,8 +190,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         </span>
         <span className="creator-row-detail">
           Pool {poolUsdc !== null ? `${formatUsdc(poolUsdc)} USDC` : 'loading'}
-          {' · '}started {formatTokenPriceUsd(startPrice)}
-          {status === 1 && closePrice ? ` · closed ${formatTokenPriceUsd(closePrice)}` : ''}
+          {' · '}started {formatTokenPriceUsd(startPrice, closePrice ?? undefined)}
+          {status === 1 && closePrice ? ` · closed ${formatTokenPriceUsd(closePrice, startPrice)}` : ''}
         </span>
         <span className="creator-row-fee">
           {status === 2

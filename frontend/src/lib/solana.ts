@@ -20,6 +20,7 @@ import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
+import { formatPriceUsd } from './priceFormat';
 
 function isRealHost(): boolean {
   if (typeof window === 'undefined') return false;
@@ -1162,8 +1163,9 @@ export function baseUnitsToUsdc(v: bigint): string {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
-export function microUsdToUsd(v: bigint): string {
-  const whole = v / 1_000_000n;
-  const frac = (v % 1_000_000n).toString().padStart(6, '0').slice(0, 2);
-  return `$${whole}.${frac}`;
+export function microUsdToUsd(v: bigint, referenceMicroUsd?: bigint): string {
+  return formatPriceUsd(
+    Number(v) / 1_000_000,
+    referenceMicroUsd === undefined ? undefined : Number(referenceMicroUsd) / 1_000_000,
+  );
 }

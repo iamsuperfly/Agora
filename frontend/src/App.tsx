@@ -50,6 +50,7 @@ import {
   tierSiblingIds,
   type Series,
 } from './lib/recurring';
+import { formatPriceUsd } from './lib/priceFormat';
 import { fetchLiveBtcPrice, fetchLiveEthPrice, fetchLivePrice, fetchPostedPrice, fetchPostedPriceAge, fetchPostedPrices, fetchTopCrypto, fetchTopStocks, type LivePrice, type TierRow } from './lib/coingecko';
 import { AGGREGATE_MAX_LIABILITY_USDC, aggregateCapBlocks, aggregateLiabilities, aggregateSideStale, cappedPayoutFor, cashOutFor, formatOdds, houseOdds, sigmaUsdForMarket } from './lib/houseOdds';
 import {
@@ -453,6 +454,8 @@ export default function App() {
     closeTs: number;
     resolvedPriceUsd: number;
     winningSide: number;
+    betCount: number | null;
+    stakedUsdc: number | null;
   };
   const [settledMarkets, setSettledMarkets] = useState<SettledMarket[]>([]);
   const [settledOdds, setSettledOdds] = useState<Record<number, { yes: number | null; no: number | null }>>({});
@@ -683,7 +686,7 @@ export default function App() {
   const seriesClose = closeTsFor(series, nowSecs);
   const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd, asset) : null;
   const previewQuestion = previewThreshold !== null
-    ? questionFor(series, previewThreshold)
+    ? questionFor(series, previewThreshold, livePrice?.priceUsd)
     : `Will ${asset} close above the live price in ${series.label}?`;
 
   // marketId is a bigint that only changes when the epoch
@@ -1582,6 +1585,8 @@ export default function App() {
           closeTs: m.closeTs,
           resolvedPriceUsd: m.resolvedPriceUsd,
           winningSide: m.winningSide,
+          betCount: typeof m?.betCount === 'number' ? m.betCount : null,
+          stakedUsdc: typeof m?.stakedUsdc === 'number' ? m.stakedUsdc : null,
         });
         odds[m.marketId] = {
           yes: typeof m?.yesOddsMilli === 'number' ? m.yesOddsMilli / 1000 : null,
@@ -2859,7 +2864,7 @@ export default function App() {
     ? null
     : `${liveChange24h >= 0 ? '+' : '-'}${Math.abs(liveChange24h).toFixed(2)}%`;
   const pctClass = liveChange24h === null ? '' : liveChange24h >= 0 ? 'pct-up' : 'pct-down';
-  const displayQuestion = liveMarket ? liveMarket.question : previewQuestion;
+  const displayQuestion = liveMarket && threshold !== null ? questionFor(series, threshold, livePrice?.priceUsd) : previewQuestion;
   const timeLeft = liveMarket ? Number(liveMarket.closeTs) - nowSecs : seriesClose - nowSecs;
   // One close for the line under the list, 8 Dec 2026: the
   // clock and the countdown come from the same timestamp.
@@ -3385,13 +3390,13 @@ export default function App() {
               prevPriceStale;
             return (
               <div key={prev.address.toBase58()} style={{ borderTop: '1px solid #333', paddingTop: 12, marginTop: 12 }}>
-                <h3 style={{ marginBottom: 4 }}>{prev.question}</h3>
-                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Opening price: {microUsdToUsd(prev.thresholdMicroUsd)}</p>
+                <h3 style={{ marginBottom: 4 }}>Will {prevAsset} close above {formatThresholdUsd(prevAsset, prevThreshold, prev.status === 1 ? Number(prev.resolvedPriceMicroUsd) / 1000000 : prevPrice?.priceUsd)} in {row.series}?</h3>
+                <p>Closed: {new Date(Number(prev.closeTs) * 1000).toLocaleString()} · Opening price: {microUsdToUsd(prev.thresholdMicroUsd, prev.status === 1 ? prev.resolvedPriceMicroUsd : undefined)}</p>
                 <p>Your bet: {prevPos.side === SIDE_YES ? 'Yes' : 'No'} {prevStake.toFixed(2)} USDC{prevOdds !== null ? ` at ${formatOdds(prevOdds)}` : ''}</p>
                 {prevCashedOut ? (
                   <p>Result: you cashed out{row.cashout_usdc !== null && row.cashout_usdc !== undefined ? ` for ${row.cashout_usdc.toFixed(2)} USDC` : ''}.</p>
                 ) : prev.status === 1 ? (
-                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd)}. {prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
+                  <p>Result: {prev.winningSide === SIDE_YES ? 'Yes' : 'No'} won at {microUsdToUsd(prev.resolvedPriceMicroUsd, prev.thresholdMicroUsd)}. {prevWon ? (prevPayout !== null ? `You won ${prevPayout.toFixed(2)} USDC.` : 'You won.') : 'You lost.'}{prevPos.claimed ? ' Claimed.' : ''}</p>
                 ) : null}
                 {!prevCashedOut && prev.status === 0 && (
                   <p>Result: waiting to settle.</p>
@@ -3910,7 +3915,7 @@ export default function App() {
         ))}
         {assetClass !== 'memecoins' && (
         <span className="live-line">
-          {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}{(() => {
+          {livePrice ? <>LIVE {asset} {formatPriceUsd(livePrice.priceUsd, threshold ?? undefined)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}{(() => {
             const age = postedAgeSecs(asset);
             const fresh = age !== null && age <= FRESH_PRICE_MAX_AGE_SECS;
             return <> · <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>{age === null ? 'waiting for price update' : `updated ${formatPriceAge(age)} ago`}</span></>;
@@ -4043,7 +4048,7 @@ export default function App() {
           // only when it is the same market address as this row.
           const rowQuestionMarket = rowRm ? (rowMarkets[rowRm.marketAddress] ?? (row.symbol === asset && market && marketAddress && marketAddress.toBase58() === rowRm.marketAddress ? market : null)) : null;
           const rowQuestion = rowRm && rowQuestionMarket && rowQuestionMarket.status === 0 && Number(rowRm.closeTs) - nowSecs > 0
-            ? `${questionFor(rowRm.series, Number(rowQuestionMarket.thresholdMicroUsd) / 1000000)} Closes ${formatCloseTime(rowRm.closeTs)}`
+            ? `${questionFor(rowRm.series, Number(rowQuestionMarket.thresholdMicroUsd) / 1000000, row.priceUsd ?? undefined)} Closes ${formatCloseTime(rowRm.closeTs)}`
             : null;
           return (
             <div key={row.id} className="market-row">
@@ -4053,7 +4058,7 @@ export default function App() {
                 <span>{row.name}</span>
               </div>
               <div className="market-price">
-                {row.priceUsd !== null ? `$${row.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'Price unavailable'}
+                {row.priceUsd !== null ? formatPriceUsd(row.priceUsd, rowQuestionMarket ? Number(rowQuestionMarket.thresholdMicroUsd) / 1000000 : undefined) : 'Price unavailable'}
                 {(() => {
                   // Trust UI, 11 Dec 2026: the price age under
                   // every row price, fresh at 120 seconds or
@@ -4097,7 +4102,12 @@ export default function App() {
               const o = settledOdds[m.marketId];
               return (
                 <p key={m.address}>
-                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd)} · close price ${m.resolvedPriceUsd.toFixed(2)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                  {m.betCount !== null && m.stakedUsdc !== null
+                    ? m.betCount === 0
+                      ? ' · No bets'
+                      : ` · ${m.betCount} ${m.betCount === 1 ? 'bet' : 'bets'} · ${m.stakedUsdc.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC staked`
+                    : ''}
                   {o && (o.yes !== null || o.no !== null)
                     ? ` · odds offered Yes ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
                     : ''}
@@ -4117,7 +4127,7 @@ export default function App() {
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Multi bet confirmed. {confirmedMulti.legs} picks · Stake {confirmedMulti.stake.toFixed(2)} USDC · Total odds {formatOdds(confirmedMulti.odds)} · You could win {confirmedMulti.payout.toFixed(2)} USDC if all picks win. <a href={`https://explorer.solana.com/tx/${confirmedMulti.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
             {confirmedMulti.lockedPrices && confirmedMulti.lockedPrices.length > 0 && (
-              <p>Odds locked at {confirmedMulti.lockedPrices.map((p) => `${p.asset} $${p.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (price ${formatPriceAge(p.ageSeconds)} old)`).join(' · ')}.</p>
+              <p>Odds locked at {confirmedMulti.lockedPrices.map((p) => `${p.asset} ${formatPriceUsd(p.priceUsd)} (price ${formatPriceAge(p.ageSeconds)} old)`).join(' · ')}.</p>
             )}
             <button className="btn" type="button" disabled={slipImageBusy !== null || !confirmedMultiLegs} onClick={() => {
               if (!confirmedMultiLegs) return;
@@ -4142,7 +4152,7 @@ export default function App() {
           <div className="info-panel" role="status" style={{ marginTop: 12 }}>
             <p>Bet confirmed. {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} {confirmedSingle.amount.toFixed(2)} USDC at {formatOdds(confirmedSingle.odds)}, pays {confirmedSingle.payout.toFixed(2)} USDC if {confirmedSingle.side === SIDE_YES ? 'Yes' : 'No'} wins. <a href={`https://explorer.solana.com/tx/${confirmedSingle.sig}?cluster=devnet`} target="_blank" rel="noreferrer">View on Solana Explorer</a></p>
             {confirmedSingle.lockedPrice && (
-              <p>Odds locked at {confirmedSingle.lockedPrice.asset} ${confirmedSingle.lockedPrice.priceUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}, price {formatPriceAge(confirmedSingle.lockedPrice.ageSeconds)} old.</p>
+              <p>Odds locked at {confirmedSingle.lockedPrice.asset} {formatPriceUsd(confirmedSingle.lockedPrice.priceUsd)}, price {formatPriceAge(confirmedSingle.lockedPrice.ageSeconds)} old.</p>
             )}
             <button className="btn" type="button" disabled={slipImageBusy !== null} onClick={() => void shareSlipImageNow({
               legs: [{ question: confirmedSingle.question, side: confirmedSingle.side === SIDE_YES ? 'Yes' : 'No', odds: confirmedSingle.odds }],

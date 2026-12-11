@@ -30,6 +30,7 @@ import {
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
 import { KEEPER_PUBKEY, RPC_ENDPOINTS, USDC_MINT_DEVNET, connection as makeConnection } from './solana';
+import { formatPriceUsd } from './priceFormat';
 
 export const TIER2_PROGRAM_ID = new PublicKey(
   'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL',
@@ -547,12 +548,7 @@ export function tier2PlainTxError(err: unknown): string {
   return '';
 }
 
-export function formatTokenPriceUsd(price: number): string {
+export function formatTokenPriceUsd(price: number, referenceUsd?: number): string {
   if (!(price > 0)) return 'Price unavailable';
-  if (price >= 1) {
-    return `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
-  }
-  // Memecoin prices sit far below a cent, two decimals would
-  // read as $0.00. Show up to 8 significant decimals instead.
-  return `$${price.toLocaleString(undefined, { maximumFractionDigits: 8 })}`;
+  return formatPriceUsd(price, referenceUsd);
 }
