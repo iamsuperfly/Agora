@@ -250,6 +250,24 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
   .t2-closed-note { grid-area: pools; text-align: left; }
 }
 
+/* My Long Tail creator view on the profile, 11 Dec 2026.
+   Total fees earned is the headline number at the top, rows
+   are plain full width buttons into the Long Tail tab. */
+.creator-total { border: 1px solid #050505; background: #fff; padding: 14px 12px; margin-bottom: 12px; }
+.creator-total-big { font-size: 36px; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.creator-total-lbl { font-size: 11px; letter-spacing: 0.08em; color: #666; text-transform: uppercase; margin-top: 4px; }
+.creator-rows { border-top: 1px solid #ddd; }
+.creator-row { display: block; width: 100%; text-align: left; background: #fff; border: 0; border-bottom: 1px solid #ddd; padding: 12px 0; cursor: pointer; color: #050505; font: inherit; }
+.creator-row:last-child { border-bottom: 0; }
+.creator-row-main { display: flex; align-items: center; gap: 10px; }
+.creator-row-main img { display: block; width: 28px; height: 28px; border-radius: 50%; }
+.creator-row-name { min-width: 0; }
+.creator-row-name strong { display: block; font-size: 14px; }
+.creator-row-name span { font-size: 12px; color: #666; }
+.creator-row-status { margin-left: auto; font-size: 13px; font-weight: 700; text-align: right; white-space: nowrap; }
+.creator-row-detail { display: block; margin-top: 6px; font-size: 13px; color: #333; }
+.creator-row-fee { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
+
 /* Slip count badge and mobile bottom navigation, 11 Dec 2026.
    SportyBet style: green floating slip button with a small count
    badge at its top right, odds still on the button, and a fixed

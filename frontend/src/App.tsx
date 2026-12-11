@@ -78,6 +78,7 @@ import {
 } from './lib/sentiment';
 import { AGORA_LOGO_URL } from './lib/logo';
 import Tier2 from './Tier2';
+import CreatorMarkets from './CreatorMarkets';
 import {
   fetchMyBets,
   fetchMyMultiBets,
@@ -3750,7 +3751,9 @@ export default function App() {
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
-        {profileSection}{myBetsSection}
+        {profileSection}
+        <CreatorMarkets publicKey={publicKey} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
+        {myBetsSection}
         {bottomNav}
       </div>
     );

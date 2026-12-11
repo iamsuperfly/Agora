@@ -1,0 +1,241 @@
+// My Long Tail, 11 Dec 2026. The creator view on the profile
+// page: markets the connected wallet created, and the fees
+// they earned. The creator fee is 0.5 percent of the pool and
+// the program pays it straight to the creator wallet at
+// resolve, so there is no claim button here, only the record.
+// Void markets pay no fee. Pool totals and status come from
+// the chain in one batched read, same as the Long Tail rows,
+// so the fee shown is exact, never a cached listing number.
+//
+// History bound: the markets API returns live markets plus
+// markets closed in the last 7 days, so older created markets
+// drop out of this view for now. The API is unchanged.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { PublicKey } from '@solana/web3.js';
+import {
+  TIER2_MAX_LIVE_CREATED,
+  TIER2_SIDE_YES,
+  decodeTier2Market,
+  fetchTier2Accounts,
+  formatTokenPriceUsd,
+  tier2CreatorFeeBaseUnits,
+  tier2FetchMarkets,
+  type Tier2MarketListing,
+  type Tier2MarketState,
+} from './lib/tier2';
+
+function formatTimeLeft(secs: number): string {
+  if (secs <= 0) return 'Closed';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m left`;
+  return `${m}m ${String(s).padStart(2, '0')}s left`;
+}
+
+function formatUsdc(value: number): string {
+  return value.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+interface CreatorMarketsProps {
+  publicKey: PublicKey | null;
+  onOpenLongTail: () => void;
+}
+
+export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMarketsProps) {
+  const [listings, setListings] = useState<Tier2MarketListing[]>([]);
+  const [chainMarkets, setChainMarkets] = useState<Record<string, Tier2MarketState>>({});
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState('');
+  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const loadInFlight = useRef(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const load = useCallback(async () => {
+    if (!publicKey) {
+      setListings([]);
+      setChainMarkets({});
+      setLoading(false);
+      return;
+    }
+    if (loadInFlight.current) return;
+    loadInFlight.current = true;
+    try {
+      const rows = await tier2FetchMarkets();
+      const mine = rows.filter((row) => row.creator === publicKey.toBase58());
+      setListings(mine);
+      setListError('');
+      const addresses: PublicKey[] = [];
+      for (const row of mine) {
+        try {
+          addresses.push(new PublicKey(row.address));
+        } catch {
+          // A listing with a bad address shows no pool total.
+        }
+      }
+      const infos = await fetchTier2Accounts(addresses);
+      if (infos) {
+        setChainMarkets((prev) => {
+          const next: Record<string, Tier2MarketState> = {};
+          addresses.forEach((address, i) => {
+            const key = address.toBase58();
+            const info = infos[i];
+            if (info && info.data.length >= 220) {
+              try {
+                next[key] = decodeTier2Market(address, info.data);
+                return;
+              } catch {
+                // Keep the last known market below.
+              }
+            }
+            if (prev[key]) next[key] = prev[key];
+          });
+          return next;
+        });
+      }
+    } catch {
+      setListError('Your created markets are unavailable right now, retrying.');
+    } finally {
+      setLoading(false);
+      loadInFlight.current = false;
+    }
+  }, [publicKey]);
+
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => void load(), 15_000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  if (!publicKey) return null;
+
+  // The chain read wins over the listing when both exist, same
+  // as the Long Tail rows.
+  const statusOf = (row: Tier2MarketListing): number => {
+    const chain = chainMarkets[row.address];
+    return chain ? chain.status : row.status;
+  };
+  const closeTsOf = (row: Tier2MarketListing): number => {
+    const chain = chainMarkets[row.address];
+    return chain ? chain.closeTs : row.closeTs;
+  };
+  const isLive = (row: Tier2MarketListing): boolean =>
+    statusOf(row) === 0 && closeTsOf(row) > nowSecs;
+  const poolBaseOf = (row: Tier2MarketListing): bigint | null => {
+    const chain = chainMarkets[row.address];
+    return chain ? chain.yesTotal + chain.noTotal : null;
+  };
+
+  const liveRows = listings.filter(isLive);
+  const closedRows = listings.filter((row) => !isLive(row));
+
+  // Total fees earned: resolved markets only, exact from chain
+  // pool totals. A resolved market whose chain read has not
+  // landed yet joins the total on the next refresh.
+  let totalFeesBase = 0n;
+  for (const row of listings) {
+    if (statusOf(row) !== 1) continue;
+    const poolBase = poolBaseOf(row);
+    if (poolBase !== null) totalFeesBase += tier2CreatorFeeBaseUnits(poolBase);
+  }
+  const totalFeesUsdc = Number(totalFeesBase) / 1_000_000;
+
+  function renderRow(row: Tier2MarketListing) {
+    const chain = chainMarkets[row.address];
+    const status = statusOf(row);
+    const closeTs = closeTsOf(row);
+    const live = isLive(row);
+    const poolBase = poolBaseOf(row);
+    const poolUsdc = poolBase !== null ? Number(poolBase) / 1_000_000 : null;
+    const feeUsdc = poolBase !== null
+      ? Number(tier2CreatorFeeBaseUnits(poolBase)) / 1_000_000
+      : null;
+    const startPrice = chain
+      ? Number(chain.startPriceMicroUsd) / 1_000_000
+      : row.startPriceUsd;
+    const closePrice = chain && chain.closePriceMicroUsd > 0n
+      ? Number(chain.closePriceMicroUsd) / 1_000_000
+      : row.closePriceUsd;
+    const winningSide = chain ? chain.winningSide : row.winningSide;
+
+    return (
+      <button
+        key={row.address}
+        type="button"
+        className="creator-row"
+        onClick={onOpenLongTail}
+      >
+        <span className="creator-row-main">
+          {row.image ? <img src={row.image} alt="" width="28" height="28" /> : null}
+          <span className="creator-row-name">
+            <strong>{row.symbol}</strong>
+            <span>{row.name}</span>
+          </span>
+          <span className="creator-row-status">
+            {live
+              ? `Live, ${formatTimeLeft(closeTs - nowSecs)}`
+              : status === 1
+                ? `Resolved, ${winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won`
+                : status === 2
+                  ? 'Void'
+                  : 'Closed, waiting for settlement'}
+          </span>
+        </span>
+        <span className="creator-row-detail">
+          Pool {poolUsdc !== null ? `${formatUsdc(poolUsdc)} USDC` : 'loading'}
+          {' · '}started {formatTokenPriceUsd(startPrice)}
+          {status === 1 && closePrice ? ` · closed ${formatTokenPriceUsd(closePrice)}` : ''}
+        </span>
+        <span className="creator-row-fee">
+          {status === 2
+            ? 'No fee, market voided, bets refunded'
+            : status === 1
+              ? feeUsdc !== null
+                ? `Fee earned ${formatUsdc(feeUsdc)} USDC. Paid to your wallet at resolve.`
+                : 'Fee earned loading. Paid to your wallet at resolve.'
+              : feeUsdc !== null
+                ? `Projected fee if it closed now: ${formatUsdc(feeUsdc)} USDC`
+                : 'Projected fee loading'}
+        </span>
+      </button>
+    );
+  }
+
+  return (
+    <section className="card" id="my-long-tail">
+      <h2>My Long Tail</h2>
+      <div className="creator-total">
+        <div className="creator-total-big">{formatUsdc(totalFeesUsdc)} USDC</div>
+        <div className="creator-total-lbl">Total earned from creator fees</div>
+        <p>
+          {liveRows.length} of {TIER2_MAX_LIVE_CREATED} live created markets. Creator fees
+          are 0.5 percent of the pool, paid to your wallet automatically when a market
+          resolves. There is nothing to claim.
+        </p>
+      </div>
+      {loading && listings.length === 0 && <p>Loading your created markets...</p>}
+      {listError && listings.length === 0 && <p>{listError}</p>}
+      {!loading && !listError && listings.length === 0 && (
+        <div>
+          <p>You have not created a market yet.</p>
+          <button type="button" className="btn green" onClick={onOpenLongTail}>
+            Create a market on Long Tail
+          </button>
+        </div>
+      )}
+      {liveRows.length > 0 && (
+        <div className="creator-rows">{liveRows.map(renderRow)}</div>
+      )}
+      {closedRows.length > 0 && (
+        <div className="creator-rows">{closedRows.map(renderRow)}</div>
+      )}
+    </section>
+  );
+}

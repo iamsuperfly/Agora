@@ -43,6 +43,8 @@ export const TIER2_MAX_BET_USDC = 50;
 export const TIER2_CREATOR_FEE_SOL = 1;
 export const TIER2_SEED_USDC = 57;
 export const TIER2_FEE_BPS = 200;
+export const TIER2_CREATOR_FEE_BPS = 50;
+export const TIER2_MAX_LIVE_CREATED = 3;
 
 export function tier2ConfigPda(): [PublicKey, number] {
   return PublicKey.findProgramAddressSync([Buffer.from('t2config')], TIER2_PROGRAM_ID);
@@ -323,6 +325,15 @@ export function tier2PayoutPreviewUsdc(
   const distributable = poolAfter - Math.floor((poolAfter * 1_000_000 * 150) / 10_000) / 1_000_000
     - Math.floor((poolAfter * 1_000_000 * 50) / 10_000) / 1_000_000;
   return (stakeUsdc / (sideTotalUsdc + stakeUsdc)) * distributable;
+}
+
+// Creator fee, same maths as the program at resolve: 0.5
+// percent of the final pool, floored, in USDC base units. The
+// program pays it straight to the creator wallet at resolve,
+// there is no claim. Void markets pay no fee.
+export function tier2CreatorFeeBaseUnits(poolBaseUnits: bigint): bigint {
+  if (poolBaseUnits <= 0n) return 0n;
+  return (poolBaseUnits * BigInt(TIER2_CREATOR_FEE_BPS)) / 10_000n;
 }
 
 export function tier2ClaimableUsdc(
