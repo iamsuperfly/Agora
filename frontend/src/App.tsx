@@ -2719,6 +2719,9 @@ export default function App() {
     if (/0x16|Custom: 22|PoolInsufficient/i.test(text)) {
       return 'Agora cannot pay that win right now. Try a smaller stake.';
     }
+    if (/0x2e|Custom: 46|BookCapExceeded/i.test(text)) {
+      return 'Book is full for now. Try again later.';
+    }
     if (/0x18|Custom: 24|MaxBetExceeded/i.test(text)) {
       return 'That is over the max bet right now. Lower the amount and try again.';
     }

@@ -140,6 +140,9 @@ pub enum PredictionMarketError {
     /// feed the Agora trial key can read, so the market cannot
     /// resolve through Pyth. It settles through CoinGecko.
     OracleFeedNotAvailable = 45,
+    /// Global book cap: total promised payout would pass the
+    /// config percent of the pool balance, or percent not set.
+    BookCapExceeded = 46,
 }
 
 impl From<PredictionMarketError> for ProgramError {

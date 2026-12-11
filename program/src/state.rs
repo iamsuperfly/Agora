@@ -976,6 +976,27 @@ impl Config {
     pub fn config_pda(program_id: &Pubkey) -> (Pubkey, u8) {
         Pubkey::find_program_address(&[CONFIG_SEED], program_id)
     }
+    /// Global book cap percent, reserved[0]. 0 means not set yet,
+    /// bets are refused until the admin sets it. The percent
+    /// lives here on chain, never as a code constant.
+    pub fn book_cap_percent(&self) -> u8 { self.reserved[0] }
+    pub fn set_book_cap_percent(&mut self, v: u8) { self.reserved[0] = v; }
+    /// Total outstanding promised payout, reserved[1..9], base units.
+    pub fn total_liability_base(&self) -> u64 {
+        u64::from_le_bytes(self.reserved[1..9].try_into().unwrap())
+    }
+    pub fn set_total_liability_base(&mut self, v: u64) {
+        self.reserved[1..9].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Global book cap check: total promised payout plus the new
+/// payout must fit inside percent of the pool balance after the
+/// stake lands. Percent 0, not set, refuses. Exactly at cap fits.
+pub fn book_cap_allows(total_base: u64, new_payout_base: u64, pool_after_stake_base: u64, percent: u8) -> bool {
+    if percent == 0 || percent > 100 { return false; }
+    let cap = (pool_after_stake_base as u128).saturating_mul(percent as u128) / 100;
+    (total_base as u128).saturating_add(new_payout_base as u128) <= cap
 }
 
 /// Posted price account seed and size. One account per price
@@ -1011,5 +1032,34 @@ impl PostedPriceAccount {
     }
     pub fn posted_price_pda(program_id: &Pubkey, source_id: &[u8; 32]) -> (Pubkey, u8) {
         Pubkey::find_program_address(&[POSTED_PRICE_SEED, source_id], program_id)
+    }
+}
+
+#[cfg(test)]
+mod book_cap_tests {
+    use super::*;
+    #[test]
+    fn book_cap_maths() {
+        // percent from config value passed in, pool 10,000 USDC
+        assert!(book_cap_allows(0, 7_000_000_000, 10_000_000_000, 70));
+        assert!(!book_cap_allows(0, 7_000_000_001, 10_000_000_000, 70));
+        assert!(book_cap_allows(6_999_000_000, 1_000_000, 10_000_000_000, 70));
+        assert!(!book_cap_allows(7_000_000_000, 1, 10_000_000_000, 70));
+        assert!(!book_cap_allows(0, 1, 10_000_000_000, 0));
+        assert!(!book_cap_allows(0, 1, 10_000_000_000, 101));
+        // pool growth raises cap, no hardcoded amount
+        assert!(book_cap_allows(7_000_000_000, 1_000_000_000, 12_000_000_000, 70));
+    }
+    #[test]
+    fn config_reserved_book_fields_round_trip() {
+        let mut c = Config::new(Pubkey::new_unique(), Pubkey::new_unique());
+        assert_eq!(c.book_cap_percent(), 0);
+        c.set_book_cap_percent(70);
+        c.set_total_liability_base(1_843_559_368);
+        let bytes = borsh::to_vec(&c).unwrap();
+        assert_eq!(bytes.len(), CONFIG_LEN);
+        let back = Config::try_from_slice(&bytes).unwrap();
+        assert_eq!(back.book_cap_percent(), 70);
+        assert_eq!(back.total_liability_base(), 1_843_559_368);
     }
 }

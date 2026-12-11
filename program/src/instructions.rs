@@ -43,7 +43,7 @@ use crate::state::{
     MULTI_MIN_LEGS, MULTI_MIN_STAKE_BASE, MULTI_SEED, MULTI_STATUS_CASHED_OUT,
     MULTI_STATUS_CLAIMED, MULTI_STATUS_LOST, MULTI_STATUS_OPEN, MULTI_STATUS_REFUNDED,
     POSITION_LEN, POSITION_SEED, POSTED_PRICE_LEN, POSTED_PRICE_SEED, SIDE_NO, SIDE_YES,
-    STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED,
+    STATUS_CANCELLED, STATUS_OPEN, STATUS_RESOLVED, VAULT_SEED, book_cap_allows,
 };
 
 #[derive(BorshSerialize, BorshDeserialize, Debug)]
@@ -179,7 +179,7 @@ pub enum PredictionMarketInstruction {
         max_multi_stake_base: u64,
         aggregate_max_liability_base: u64,
     },
-    /// Post a CoinGecko price on chain. Only the keeper can call
+/// Post a CoinGecko price on chain. Only the keeper can call
     /// it. Args: price in micro USD, unix time the price is for,
     /// source id (the CoinGecko id, zero padded to 32 bytes).
     /// Accounts: keeper (signer, payer), config PDA, posted
@@ -199,6 +199,10 @@ pub enum PredictionMarketInstruction {
     /// feed the Agora trial key can read resolve this way; the
     /// other 32 stay on the CoinGecko Resolve path.
     ResolvePyth,
+    /// Set global book cap percent and, when set_total is 1,
+    /// recalibrate total outstanding liability. Admin only.
+    /// Percent 0 keeps current. Accounts: admin, config PDA.
+    UpdateBookCap { percent: u8, total_liability_base: u64, set_total: u8 },
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -275,6 +279,8 @@ pub fn process_instruction(
             source_id,
         } => post_price(program_id, accounts, price_micro_usd, price_ts, source_id),
         PredictionMarketInstruction::ResolvePyth => resolve_pyth(program_id, accounts),
+        PredictionMarketInstruction::UpdateBookCap { percent, total_liability_base, set_total } =>
+            update_book_cap(program_id, accounts, percent, total_liability_base, set_total),
     }
 }
 
@@ -406,6 +412,35 @@ fn update_config(
     msg!("Config updated");
     Ok(())
 }
+
+fn update_book_cap(program_id: &Pubkey, accounts: &[AccountInfo], percent: u8, total_liability_base: u64, set_total: u8) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    if !admin.is_signer { return Err(PredictionMarketError::Unauthorized.into()); }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin { return Err(PredictionMarketError::Unauthorized.into()); }
+    if percent != 0 {
+        if percent > 100 { return Err(PredictionMarketError::InvalidAmount.into()); }
+        config.set_book_cap_percent(percent);
+    }
+    if set_total == 1 { config.set_total_liability_base(total_liability_base); }
+    save_config(config_account, &config)?;
+    msg!("Book cap updated: percent {} total liability {}", config.book_cap_percent(), config.total_liability_base());
+    Ok(())
+}
+
+fn add_book_liability(config_account: &AccountInfo, config: &mut Config, amount: u64) -> ProgramResult {
+    let total = config.total_liability_base().checked_add(amount).ok_or(PredictionMarketError::ArithmeticOverflow)?;
+    config.set_total_liability_base(total);
+    save_config(config_account, config)
+}
+fn remove_book_liability(config_account: &AccountInfo, config: &mut Config, amount: u64) -> ProgramResult {
+    let total = config.total_liability_base().saturating_sub(amount);
+    config.set_total_liability_base(total);
+    save_config(config_account, config)
+}
+
 
 /// Post a CoinGecko price on chain. Only the keeper can do it.
 /// The price is bound to its source id by the PDA seeds, and
@@ -922,7 +957,7 @@ fn place_bet(
     let price_account = price_account.ok_or(PredictionMarketError::PostedPriceInvalid)?;
     let pool = house_pool.ok_or(PredictionMarketError::PoolInsufficient)?;
     let config_account = config_account.ok_or(PredictionMarketError::BadConfig)?;
-    let config = load_config(program_id, config_account)?;
+    let mut config = load_config(program_id, config_account)?;
     let max_bet = if time_left < HOUSE_LAST_MIN_SECS {
         HOUSE_MAX_BET_LAST_MIN_BASE
     } else {
@@ -1001,6 +1036,9 @@ fn place_bet(
     let pool_balance = token_balance(pool)?;
     if new_liability > pool_balance.saturating_add(amount) {
         return Err(PredictionMarketError::PoolInsufficient.into());
+    }
+    if !book_cap_allows(config.total_liability_base(), capped_payout, pool_balance.saturating_add(amount), config.book_cap_percent()) {
+        return Err(PredictionMarketError::BookCapExceeded.into());
     }
     let pool_account = pool;
 
@@ -1134,6 +1172,7 @@ fn place_bet(
     position.locked_odds_milli = new_locked;
     save_market(market_account, &market)?;
     save_position(position_account, &position)?;
+    add_book_liability(config_account, &mut config, capped_payout)?;
     msg!(
         "Bet placed: side {} amount {} locked odds {} milli",
         side,
@@ -1321,10 +1360,8 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(vault_account, &crate::state::usdc_mint_devnet())?;
-    let config = load_config(
-        program_id,
-        config_account.ok_or(PredictionMarketError::BadConfig)?,
-    )?;
+    let config_account = config_account.ok_or(PredictionMarketError::BadConfig)?;
+    let mut config = load_config(program_id, config_account)?;
 
     // Payout is stake x locked odds from the pool, loser gets 0.
     // Losing stakes stay in the pool, they fund future winner
@@ -1376,6 +1413,8 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     save_market(market_account, &market)?;
     save_position(position_account, &position)?;
+    let promised = std::cmp::min(position.house_payout(), config.max_payout_base);
+    remove_book_liability(config_account, &mut config, promised)?;
     msg!("Claim paid {} base units to {}", payout, bettor.key);
     Ok(())
 }
@@ -1416,7 +1455,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     check_token_mint(bettor_token_account, &crate::state::usdc_mint_devnet())?;
     check_token_mint(pool_account, &crate::state::usdc_mint_devnet())?;
-    let config = load_config(program_id, config_account)?;
+    let mut config = load_config(program_id, config_account)?;
 
     // Current odds, computed on chain from the live CoinGecko price, time
     // left and liability skew, same formula as PlaceBet. The frontend
@@ -1532,6 +1571,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     save_market(market_account, &market)?;
     save_position(position_account, &position)?;
+    remove_book_liability(config_account, &mut config, gross)?;
     msg!(
         "Cash out paid {} base units to {} at current odds {} milli",
         payout,
@@ -1745,7 +1785,7 @@ fn place_multi_bet(
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
     }
-    let config = load_config(program_id, config_account)?;
+    let mut config = load_config(program_id, config_account)?;
     // The leg count limit is config.max_multi_legs, never
     // above the array capacity MULTI_MAX_LEGS, which the
     // UpdateConfig range already enforces. There is no
@@ -1927,6 +1967,9 @@ fn place_multi_bet(
     if capped_payout > pool_balance.saturating_add(stake) {
         return Err(PredictionMarketError::PoolInsufficient.into());
     }
+    if !book_cap_allows(config.total_liability_base(), capped_payout, pool_balance.saturating_add(stake), config.book_cap_percent()) {
+        return Err(PredictionMarketError::BookCapExceeded.into());
+    }
 
     // The stake goes to the HousePool once, not once per leg.
     // Losing stakes stay in the pool and fund future payouts.
@@ -2014,6 +2057,7 @@ fn place_multi_bet(
         legs.len() as u8,
     );
     save_multi(multi_account, &multi)?;
+    add_book_liability(config_account, &mut config, capped_payout)?;
     msg!(
         "Multi bet placed: {} legs stake {} combined odds {} milli capped payout {}",
         legs.len(),
@@ -2031,7 +2075,14 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let pool_account = next_account_info(iter)?;
     let bettor_token_account = next_account_info(iter)?;
     let _token_program = next_account_info(iter)?;
-    let market_accounts: &[AccountInfo] = iter.as_slice();
+    let rest: &[AccountInfo] = iter.as_slice();
+    // Optional trailing config account after leg markets, for
+    // book liability removal. Old clients without it still
+    // claim, liability stays counted until recalibrated.
+    let (market_accounts, book_config_account): (&[AccountInfo], Option<&AccountInfo>) =
+        if rest.len() > 0 && *rest[rest.len()-1].key == Config::config_pda(program_id).0 {
+            (&rest[..rest.len()-1], Some(&rest[rest.len()-1]))
+        } else { (rest, None) };
 
     if !bettor.is_signer {
         return Err(PredictionMarketError::Unauthorized.into());
@@ -2085,6 +2136,10 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         .iter()
         .map(|l| (l.locked_odds_milli, l.result))
         .collect();
+    let mut book_config = match book_config_account {
+        Some(a) => Some(load_config(program_id, a)?),
+        None => None,
+    };
     // The claim payout is capped at the slip's stored capped
     // payout, which is the config cap agreed at placement, so
     // a later config change cannot raise a payout that was
@@ -2101,6 +2156,7 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
                 release_multi_leg(market, leg.side, multi.stake, multi.capped_payout);
                 save_market(&market_accounts[i], market)?;
             }
+            if let (Some(a), Some(cfg)) = (book_config_account, book_config.as_mut()) { remove_book_liability(a, cfg, multi.capped_payout)?; }
             save_multi(multi_account, &multi)?;
             msg!("Multi bet lost, no payout");
             Ok(())
@@ -2131,6 +2187,7 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
                     &[&seeds[..]],
                 )?;
             }
+            if let (Some(a), Some(cfg)) = (book_config_account, book_config.as_mut()) { remove_book_liability(a, cfg, multi.capped_payout)?; }
             msg!("Multi bet claimed {} base units", payout);
             Ok(())
         }
@@ -2161,6 +2218,7 @@ fn claim_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
                     &[&seeds[..]],
                 )?;
             }
+            if let (Some(a), Some(cfg)) = (book_config_account, book_config.as_mut()) { remove_book_liability(a, cfg, multi.capped_payout)?; }
             msg!("Multi bet refunded {} base units, all legs void", amount);
             Ok(())
         }
@@ -2235,6 +2293,12 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
         markets.push(load_market(&market_accounts[i])?);
     }
     let expected_siblings = multi_expected_siblings(program_id, &markets, clock.unix_timestamp);
+    // Optional trailing config after siblings, book liability removal.
+    let (sibling_accounts, book_config_account): (&[AccountInfo], Option<&AccountInfo>) =
+        if sibling_accounts.len() == expected_siblings.len() + 1
+            && *sibling_accounts[sibling_accounts.len()-1].key == Config::config_pda(program_id).0 {
+            (&sibling_accounts[..expected_siblings.len()], Some(&sibling_accounts[sibling_accounts.len()-1]))
+        } else { (sibling_accounts, None) };
     if sibling_accounts.len() != expected_siblings.len() {
         return Err(PredictionMarketError::Unauthorized.into());
     }
@@ -2416,6 +2480,10 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     }
     multi.status = MULTI_STATUS_CASHED_OUT;
     save_multi(multi_account, &multi)?;
+    if let Some(a) = book_config_account {
+        let mut cfg = load_config(program_id, a)?;
+        remove_book_liability(a, &mut cfg, multi.capped_payout)?;
+    }
     if payout > 0 {
         let bump = [house_bump];
         let seeds = house_signer_seeds(&bump);

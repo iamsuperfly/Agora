@@ -539,6 +539,8 @@ export interface ConfigState {
   maxMultiLegs: number;
   maxMultiStakeBase: bigint;
   aggregateMaxLiabilityBase: bigint;
+  bookCapPercent: number;
+  totalLiabilityBase: bigint;
 }
 
 export function decodeConfig(data: Uint8Array): ConfigState | null {
@@ -553,6 +555,8 @@ export function decodeConfig(data: Uint8Array): ConfigState | null {
     maxMultiLegs: data[88],
     maxMultiStakeBase: readU64(d, 89),
     aggregateMaxLiabilityBase: readU64(d, 97),
+    bookCapPercent: data[105],
+    totalLiabilityBase: readU64(d, 106),
   };
 }
 
@@ -696,7 +700,7 @@ export async function placeBetIx(
   keys.push(
     { pubkey: postedPrice, isSigner: false, isWritable: false },
     { pubkey: pool, isSigner: false, isWritable: true },
-    { pubkey: config, isSigner: false, isWritable: false },
+    { pubkey: config, isSigner: false, isWritable: true },
     ...siblingMarkets.map((m) => ({
       pubkey: m,
       isSigner: false,
@@ -788,7 +792,7 @@ export function postPriceIx(
     programId: PROGRAM_ID,
     keys: [
       { pubkey: keeper, isSigner: true, isWritable: true },
-      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: true },
       { pubkey: postedPrice, isSigner: false, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
@@ -860,7 +864,7 @@ export async function claimIx(
   const [config] = configPda();
   keys.push(
     { pubkey: pool, isSigner: false, isWritable: true },
-    { pubkey: config, isSigner: false, isWritable: false },
+    { pubkey: config, isSigner: false, isWritable: true },
   );
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -896,7 +900,7 @@ export async function cashOutIx(
       { pubkey: bettorAta, isSigner: false, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: postedPrice, isSigner: false, isWritable: false },
-      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: true },
       ...siblingMarkets.map((m) => ({
         pubkey: m,
         isSigner: false,
@@ -1038,7 +1042,7 @@ export async function placeMultiBetIx(
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
-      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: true },
       // One posted price account per leg, in leg order, then one market
       // account per leg. Each leg is priced against its own asset
       // price, so a slip can mix SOL, ETH and BTC legs. After
@@ -1073,6 +1077,7 @@ export async function claimMultiIx(
   legMarkets: PublicKey[],
 ): Promise<TransactionInstruction> {
   const [pool] = housePoolPda();
+  const [config] = configPda();
   const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
   return new TransactionInstruction({
     programId: PROGRAM_ID,
@@ -1087,6 +1092,7 @@ export async function claimMultiIx(
         isSigner: false,
         isWritable: true,
       })),
+      { pubkey: config, isSigner: false, isWritable: true },
     ],
     data: instructionData(8),
   });
@@ -1138,6 +1144,7 @@ export async function cashOutMultiIx(
         isSigner: false,
         isWritable: false,
       })),
+      { pubkey: configPda()[0], isSigner: false, isWritable: true },
     ],
     data: instructionData(9),
   });
