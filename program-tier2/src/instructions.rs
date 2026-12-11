@@ -1,14 +1,15 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Ten instructions: InitVault, FundVault, CreateMarket,
+//! Twelve instructions: InitVault, FundVault, CreateMarket,
 //! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
-//! SetRecorderGrace.
+//! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations.
 //! Borsh enum, one byte discriminant in declaration order:
 //! InitVault 0, FundVault 1, CreateMarket 2, PlaceBet 3,
 //! Resolve 4, Claim 5, Void 6, InitConfig 7, UpdateConfig 8,
-//! SetRecorderGrace 9.
-//! The config instructions were appended so the original
-//! discriminants never move.
+//! SetRecorderGrace 9, CreateSeriesMarket 10,
+//! SetSeriesDurations 11.
+//! The config and series instructions were appended so the
+//! original discriminants never move.
 //! Account order for each instruction is documented on the enum
 //! below; the frontend and keeper build the same order.
 //!
@@ -45,9 +46,10 @@ use solana_program::{
 use crate::errors::Tier2Error;
 use crate::state::{
     is_accepted_usdc_mint, keeper_pubkey, pool_fees, recorder_authorized,
-    seed_vault_pda, split_seed, void_allowed, void_refund, winner_payout,
+    seed_vault_pda, series_creator_fee_lamports, series_duration, split_seed,
+    valid_series_durations, void_allowed, void_refund, winner_payout,
     winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
-    CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
+    CONFIG_LEN_V2, CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
     MIN_BET_BASE, POSITION_LEN, SEED_VAULT_SEED, SIDE_NO, SIDE_YES, STATUS_OPEN,
     STATUS_RESOLVED, STATUS_VOID, VAULT_SEED,
 };
@@ -154,14 +156,49 @@ pub enum Tier2Instruction {
     /// window. Admin only. A default recorder keeps the
     /// current recorder, a grace of 0 keeps the current
     /// grace, same convention as UpdateConfig. Migrates a
-    /// 97 byte config account to 121 bytes, admin pays the
-    /// extra rent. Args: recorder pubkey, grace in seconds.
+    /// 97 or 121 byte config account to 153 bytes, admin pays
+    /// the extra rent. Args: recorder pubkey, grace in
+    /// seconds.
     /// Accounts: admin (signer, payer), config PDA, system
     /// program.
     SetRecorderGrace {
         recorder: Pubkey,
         void_grace_secs: i64,
     },
+    /// Create one leg of a series: the same market as
+    /// CreateMarket, except the length comes from the series
+    /// durations held in config, picked by duration_index
+    /// (0 is the shortest leg), instead of the single config
+    /// duration. The house seed is the full config seed on
+    /// every leg. The creator fee is charged on the first
+    /// leg only (duration_index 0); the other legs move no
+    /// fee, so a series is paid for once. The recorder gate
+    /// is the same as CreateMarket. An index outside the
+    /// four legs, or a selected duration that is not
+    /// positive because the admin has not set the durations
+    /// yet, fails closed before anything is created.
+    /// Args: market id, token mint, CoinGecko id zero padded
+    /// to 32 bytes, start price in micro USD, duration index.
+    /// Accounts: same order as CreateMarket: creator
+    /// (signer, payer), house wallet (fee destination),
+    /// config PDA, market PDA, market vault PDA, house
+    /// position PDA, seed vault PDA, USDC mint, token
+    /// program, system program, rent, recorder (signer).
+    CreateSeriesMarket {
+        market_id: u64,
+        token_mint: Pubkey,
+        coingecko_id: [u8; 32],
+        start_price_micro_usd: u64,
+        duration_index: u8,
+    },
+    /// Set the four series durations, shortest first. Admin
+    /// only. All four must be positive and strictly
+    /// increasing. Migrates a 97 or 121 byte config account
+    /// to 153 bytes, admin pays the extra rent. Args: the
+    /// four durations in seconds.
+    /// Accounts: admin (signer, payer), config PDA, system
+    /// program.
+    SetSeriesDurations { durations: [i64; 4] },
 }
 
 pub fn process_instruction(
@@ -221,6 +258,24 @@ pub fn process_instruction(
             recorder,
             void_grace_secs,
         } => set_recorder_grace(program_id, accounts, recorder, void_grace_secs),
+        Tier2Instruction::CreateSeriesMarket {
+            market_id,
+            token_mint,
+            coingecko_id,
+            start_price_micro_usd,
+            duration_index,
+        } => create_series_market(
+            program_id,
+            accounts,
+            market_id,
+            token_mint,
+            coingecko_id,
+            start_price_micro_usd,
+            duration_index,
+        ),
+        Tier2Instruction::SetSeriesDurations { durations } => {
+            set_series_durations(program_id, accounts, durations)
+        }
     }
 }
 
@@ -291,9 +346,11 @@ fn load_config(
             .map_err(|_| ProgramError::InvalidAccountData)?;
         return Ok(config);
     }
-    // V1 account, 97 bytes, no recorder or grace yet. Parse
-    // the shared fields, recorder unset and grace zero, so
-    // creation fails closed until SetRecorderGrace migrates.
+    // Older account: 121 bytes has recorder and grace but no
+    // series durations, 97 bytes has neither. Parse what is
+    // there and leave the rest unset, so creation and series
+    // creation fail closed until SetRecorderGrace or
+    // SetSeriesDurations migrates the account to 153 bytes.
     let admin = Pubkey::try_from(&data[8..40])
         .map_err(|_| ProgramError::InvalidAccountData)?;
     let creator_fee_lamports =
@@ -301,21 +358,36 @@ fn load_config(
     let seed_base = u64::from_le_bytes(data[48..56].try_into().unwrap());
     let duration_secs =
         i64::from_le_bytes(data[56..64].try_into().unwrap());
-    Ok(Config::new(
+    let (void_grace_secs, recorder) = if data.len() >= CONFIG_LEN_V2 {
+        let grace = i64::from_le_bytes(data[65..73].try_into().unwrap());
+        let recorder = Pubkey::try_from(&data[73..105])
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        (grace, recorder)
+    } else {
+        (0, Pubkey::default())
+    };
+    let mut config = Config::new(
         admin,
         creator_fee_lamports,
         seed_base,
         duration_secs,
         data[64],
-        0,
-        Pubkey::default(),
-    ))
+        void_grace_secs,
+        recorder,
+        [0; 4],
+    );
+    if data.len() >= CONFIG_LEN_V2 {
+        config.reserved.copy_from_slice(&data[105..121]);
+    }
+    Ok(config)
 }
 
 fn save_config(account: &AccountInfo, config: &Config) -> ProgramResult {
     if account.data_len() < CONFIG_LEN {
-        // V1 account not migrated yet. Refuse rather than
-        // truncate recorder and grace away.
+        // Older account not migrated yet. Refuse rather than
+        // truncate recorder, grace or series durations away.
+        // SetRecorderGrace and SetSeriesDurations realloc to
+        // the full size first.
         return Err(Tier2Error::ConfigNotInitialized.into());
     }
     let mut data = account.try_borrow_mut_data()?;
@@ -546,6 +618,54 @@ fn create_market(
     coingecko_id: [u8; 32],
     start_price_micro_usd: u64,
 ) -> ProgramResult {
+    // Legacy single market: config duration, full creator fee.
+    create_market_internal(
+        program_id,
+        accounts,
+        market_id,
+        token_mint,
+        coingecko_id,
+        start_price_micro_usd,
+        None,
+    )
+}
+
+fn create_series_market(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    market_id: u64,
+    token_mint: Pubkey,
+    coingecko_id: [u8; 32],
+    start_price_micro_usd: u64,
+    duration_index: u8,
+) -> ProgramResult {
+    create_market_internal(
+        program_id,
+        accounts,
+        market_id,
+        token_mint,
+        coingecko_id,
+        start_price_micro_usd,
+        Some(duration_index),
+    )
+}
+
+/// Shared market creation. A duration index of None is the
+/// legacy CreateMarket: length is the single config duration
+/// and the full creator fee is charged. Some(index) is one
+/// series leg: length is that entry of the config series
+/// durations, the creator fee is charged on leg 0 only, and
+/// the house seed is the full config seed either way.
+#[allow(clippy::too_many_arguments)]
+fn create_market_internal(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    market_id: u64,
+    token_mint: Pubkey,
+    coingecko_id: [u8; 32],
+    start_price_micro_usd: u64,
+    duration_index: Option<u8>,
+) -> ProgramResult {
     let iter = &mut accounts.iter();
     let creator = next_account_info(iter)?;
     let house_wallet = next_account_info(iter)?;
@@ -585,12 +705,27 @@ fn create_market(
         return Err(Tier2Error::NotRecorder.into());
     }
     let seed_base = config.seed_base;
-    let creator_fee_lamports = config.creator_fee_lamports;
-    let duration_secs = config.duration_secs;
+    let (creator_fee_lamports, duration_secs) = match duration_index {
+        None => (config.creator_fee_lamports, config.duration_secs),
+        Some(index) => {
+            if index as usize >= config.series_durations.len() {
+                return Err(Tier2Error::InvalidDurationIndex.into());
+            }
+            let duration = series_duration(&config.series_durations, index)
+                .ok_or(Tier2Error::InvalidSeriesDurations)?;
+            (
+                series_creator_fee_lamports(config.creator_fee_lamports, index),
+                duration,
+            )
+        }
+    };
     if seed_base == 0 {
         return Err(Tier2Error::InvalidSeed.into());
     }
-    if creator_fee_lamports == 0 {
+    // A charged fee must be positive. Series legs after the
+    // first carry a fee of zero on purpose and move no fee.
+    let fee_charged = duration_index.map_or(true, |index| index == 0);
+    if fee_charged && creator_fee_lamports == 0 {
         return Err(Tier2Error::InvalidAmount.into());
     }
     if duration_secs <= 0 {
@@ -673,19 +808,22 @@ fn create_market(
         POSITION_LEN,
     )?;
 
-    // Creator fee in SOL to the house wallet.
-    invoke(
-        &system_instruction::transfer(
-            creator.key,
-            house_wallet.key,
-            creator_fee_lamports,
-        ),
-        &[
-            creator.clone(),
-            house_wallet.clone(),
-            system_program.clone(),
-        ],
-    )?;
+    // Creator fee in SOL to the house wallet. Series legs
+    // after the first charge no fee, so no transfer runs.
+    if creator_fee_lamports > 0 {
+        invoke(
+            &system_instruction::transfer(
+                creator.key,
+                house_wallet.key,
+                creator_fee_lamports,
+            ),
+            &[
+                creator.clone(),
+                house_wallet.clone(),
+                system_program.clone(),
+            ],
+        )?;
+    }
 
     // Seed USDC from the seed vault into the market vault. The
     // seed vault is its own authority, signed with its seeds.
@@ -782,6 +920,8 @@ fn init_config(
         &seeds,
         CONFIG_LEN,
     )?;
+    // Series durations start at zero: series creation fails
+    // closed until the admin sets them.
     let config = Config::new(
         *keeper.key,
         creator_fee_lamports,
@@ -790,6 +930,7 @@ fn init_config(
         bump,
         0,
         Pubkey::default(),
+        [0; 4],
     );
     save_config(config_account, &config)?;
     msg!(
@@ -830,6 +971,36 @@ fn update_config(
     Ok(())
 }
 
+/// Grow an older config account to the full size, admin
+/// paying any extra rent, so save_config can write every
+/// field. A no-op once the account is already full size.
+fn ensure_config_space<'a>(
+    admin: &AccountInfo<'a>,
+    config_account: &AccountInfo<'a>,
+    system_program: &AccountInfo<'a>,
+) -> ProgramResult {
+    if config_account.data_len() < CONFIG_LEN {
+        let rent = Rent::get()?;
+        let needed = rent.minimum_balance(CONFIG_LEN);
+        if config_account.lamports() < needed {
+            invoke(
+                &system_instruction::transfer(
+                    admin.key,
+                    config_account.key,
+                    needed - config_account.lamports(),
+                ),
+                &[
+                    admin.clone(),
+                    config_account.clone(),
+                    system_program.clone(),
+                ],
+            )?;
+        }
+        config_account.realloc(CONFIG_LEN, false)?;
+    }
+    Ok(())
+}
+
 fn set_recorder_grace(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -857,31 +1028,45 @@ fn set_recorder_grace(
     if void_grace_secs != 0 {
         config.void_grace_secs = void_grace_secs;
     }
-    // Migrate a V1 config account: top up rent, then realloc.
-    if config_account.data_len() < CONFIG_LEN {
-        let rent = Rent::get()?;
-        let needed = rent.minimum_balance(CONFIG_LEN);
-        if config_account.lamports() < needed {
-            invoke(
-                &system_instruction::transfer(
-                    admin.key,
-                    config_account.key,
-                    needed - config_account.lamports(),
-                ),
-                &[
-                    admin.clone(),
-                    config_account.clone(),
-                    system_program.clone(),
-                ],
-            )?;
-        }
-        config_account.realloc(CONFIG_LEN, false)?;
-    }
+    ensure_config_space(admin, config_account, system_program)?;
     save_config(config_account, &config)?;
     msg!(
         "Tier 2 recorder and grace set: recorder {}, void grace {} seconds",
         config.recorder,
         config.void_grace_secs
+    );
+    Ok(())
+}
+
+fn set_series_durations(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    durations: [i64; 4],
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let system_program = next_account_info(iter)?;
+
+    if !admin.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin {
+        return Err(Tier2Error::NotAdmin.into());
+    }
+    if !valid_series_durations(&durations) {
+        return Err(Tier2Error::InvalidSeriesDurations.into());
+    }
+    config.series_durations = durations;
+    ensure_config_space(admin, config_account, system_program)?;
+    save_config(config_account, &config)?;
+    msg!(
+        "Tier 2 series durations set: {} {} {} {} seconds",
+        durations[0],
+        durations[1],
+        durations[2],
+        durations[3]
     );
     Ok(())
 }
@@ -1287,6 +1472,22 @@ mod tests {
                 },
                 9,
             ),
+            (
+                Tier2Instruction::CreateSeriesMarket {
+                    market_id: 1,
+                    token_mint: Pubkey::default(),
+                    coingecko_id: [0u8; 32],
+                    start_price_micro_usd: 1,
+                    duration_index: 0,
+                },
+                10,
+            ),
+            (
+                Tier2Instruction::SetSeriesDurations {
+                    durations: [111, 222, 333, 444],
+                },
+                11,
+            ),
         ];
         for (instruction, expected) in cases {
             let bytes = borsh::to_vec(&instruction).unwrap();
@@ -1308,5 +1509,28 @@ mod tests {
         };
         let bytes = borsh::to_vec(&instruction).unwrap();
         assert_eq!(bytes.len(), 81);
+    }
+
+    #[test]
+    fn series_instruction_sizes() {
+        // CreateMarket layout plus the one byte duration
+        // index: 82 bytes. Still no seed and no creator fee
+        // field for a caller to set.
+        let instruction = Tier2Instruction::CreateSeriesMarket {
+            market_id: 7,
+            token_mint: Pubkey::default(),
+            coingecko_id: [0u8; 32],
+            start_price_micro_usd: 17_200,
+            duration_index: 2,
+        };
+        let bytes = borsh::to_vec(&instruction).unwrap();
+        assert_eq!(bytes.len(), 82);
+        assert_eq!(bytes[81], 2);
+        // Discriminant 1 + four i64 durations = 33 bytes.
+        let instruction = Tier2Instruction::SetSeriesDurations {
+            durations: [111, 222, 333, 444],
+        };
+        let bytes = borsh::to_vec(&instruction).unwrap();
+        assert_eq!(bytes.len(), 33);
     }
 }

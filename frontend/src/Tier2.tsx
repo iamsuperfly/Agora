@@ -1,6 +1,9 @@
 // Long Tail section, Tier 2, 11 Dec 2026. User-created
-// pool markets: will the price go up or down in 24 hours, Yes
-// up, No down. Browsing and token checking need no wallet, the
+// series: one market per duration in the program config, will
+// the price go up or down, Yes up, No down. Live listings are
+// grouped by series into one token card with duration tabs,
+// and the selected leg renders the row, bet panel, shares and
+// pools. Browsing and token checking need no wallet, the
 // wallet gate sits at create, place bet and claim, same as
 // Tier 1. Market rows merge the API listing with the on-chain
 // pool totals, so the Yes and No pools and the payout preview
@@ -17,6 +20,7 @@ import {
   decodeTier2Position,
   fetchTier2Accounts,
   fetchTier2Config,
+  formatTier2DurationLabel,
   formatTokenPriceUsd,
   tier2CheckToken,
   tier2ClaimIx,
@@ -29,7 +33,7 @@ import {
   tier2PlaceBetIx,
   tier2PlainTxError,
   tier2PositionPda,
-  tier2RecordMarket,
+  tier2RecordSeries,
   tier2SharePriceCents,
   tier2SharesForStake,
   tier2SharesHeld,
@@ -95,6 +99,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const [check, setCheck] = useState<Tier2CheckResult | null>(null);
   const [checkError, setCheckError] = useState('');
   const [config, setConfig] = useState<Tier2Config | null>(null);
+  // Prepared series waiting for the creator signature. The
+  // fee, seed and durations shown at this step come from the
+  // API config read, and the sign wording follows how many
+  // transactions the prepared series actually carries.
+  const [prepared, setPrepared] = useState<Tier2PreparedCreate | null>(null);
+  // Selected leg per series card, keyed by series group.
+  const [selectedLeg, setSelectedLeg] = useState<Record<string, string>>({});
   const loadInFlight = useRef(false);
 
   useEffect(() => {
@@ -191,7 +202,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const liveRows = listings.filter(
     (row) => statusOf(row) === 0 && closeTsOf(row) > nowSecs,
   );
-  // Closed markets show for 24 hours after close, then leave
+  // Closed markets show for a day after close, then leave
   // the list, unless the connected wallet still has an
   // unclaimed claim on the market: then it stays for that
   // wallet until they claim, so winnings are never stranded
@@ -211,6 +222,39 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     if (position.yesAmount === 0n && position.noAmount === 0n) return false;
     return chain.status === 0 || tier2ClaimableUsdc(chain, position) > 0;
   });
+
+  // Leg duration from the listing, or from the chain created
+  // and close times for a legacy row recorded before durations
+  // were stored. Labels always derive from these seconds.
+  const durationOf = (row: Tier2MarketListing): number | null => {
+    if (row.durationSecs) return row.durationSecs;
+    const chain = chainMarkets[row.address];
+    if (chain && chain.closeTs > chain.createdTs) return chain.closeTs - chain.createdTs;
+    return null;
+  };
+  // Group legs into one card per series, legacy rows on their
+  // own. Legs sort by duration, shortest first, so the tabs
+  // read in closing order.
+  const groupRows = (rows: Tier2MarketListing[]): { key: string; legs: Tier2MarketListing[] }[] => {
+    const groups = new Map<string, Tier2MarketListing[]>();
+    for (const row of rows) {
+      const key = row.seriesId || row.address;
+      const legs = groups.get(key);
+      if (legs) legs.push(row);
+      else groups.set(key, [row]);
+    }
+    return [...groups.entries()].map(([key, legs]) => ({
+      key,
+      legs: [...legs].sort(
+        (a, b) =>
+          (durationOf(a) ?? Number.MAX_SAFE_INTEGER) -
+            (durationOf(b) ?? Number.MAX_SAFE_INTEGER) ||
+          closeTsOf(a) - closeTsOf(b),
+      ),
+    }));
+  };
+  const liveGroups = groupRows(liveRows);
+  const closedGroups = groupRows(closedRows);
 
   async function runTx(label: string, build: () => Promise<Transaction>): Promise<string | null> {
     if (!publicKey) {
@@ -251,8 +295,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     setChecking(true);
     setCheckError('');
     setCheck(null);
+    setPrepared(null);
     try {
-      const result = await tier2CheckToken(mint, publicKey?.toBase58());
+      const [result, freshConfig] = await Promise.all([
+        tier2CheckToken(mint, publicKey?.toBase58()),
+        fetchTier2Config().catch(() => null),
+      ]);
+      if (freshConfig) setConfig(freshConfig);
       setCheck(result);
     } catch {
       setCheckError('The token check could not run, try again.');
@@ -261,59 +310,114 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     }
   }
 
-  async function onCreate() {
+  // Step one of creating: the API re-runs every check, reads
+  // the fee, seed and durations from the program config,
+  // builds the series transactions and co-signs as recorder.
+  // Nothing is signed yet. The prepared step below shows the
+  // exact fee and seed from that config read, the duration
+  // labels, and whether signing is once or once per
+  // transaction, before the wallet opens.
+  async function onPrepareCreate() {
     if (!check?.token || !check.ok) return;
     if (!publicKey) {
       onNeedWallet();
       return;
     }
-    const token = check.token;
-    // The API re-runs every check, builds the transaction and
-    // co-signs as recorder. The program refuses creation
-    // without that signature, so checks cannot be bypassed.
-    // Creator signs in their wallet and pays, same as before.
-    let prepared: Tier2PreparedCreate | null = null;
-    const sig = await runTx('Create market', async () => {
-      prepared = await tier2PrepareCreate(token.mint, publicKey.toBase58());
-      return Transaction.from(Buffer.from(prepared.transaction, 'base64'));
-    });
-    if (!sig || !prepared) return;
-    const ready: Tier2PreparedCreate = prepared;
-    const market = new PublicKey(ready.address);
-    const freshToken = ready.token;
-    // Read the market back for its close time, then record it
-    // so the list and the keeper see it.
-    let closeTs = Math.floor(Date.now() / 1000) + 86_400;
+    setBusy('Prepare series');
+    setNotice('');
     try {
-      const infos = await fetchTier2Accounts([market]);
-      const info = infos?.[0];
-      if (info && info.data.length >= 220) {
-        closeTs = decodeTier2Market(market, info.data).closeTs;
-      }
-    } catch {
-      // The listing close time falls back to 24 hours out, the
-      // chain read on the row corrects it.
+      const ready = await tier2PrepareCreate(check.token.mint, publicKey.toBase58());
+      setPrepared(ready);
+    } catch (err) {
+      setNotice(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Series creation could not be prepared, try again.',
+      );
+    } finally {
+      setBusy('');
     }
+  }
+
+  // Step two: send each prepared transaction in order, fee leg
+  // first, then record the whole series so the list and the
+  // keeper see every leg.
+  async function onSignPrepared() {
+    if (!prepared || !publicKey) return;
+    const ready = prepared;
+    const signatures: string[] = [];
+    setNotice('');
     try {
-      await tier2RecordMarket({
-        marketId: ready.marketId,
-        address: ready.address,
-        mint: freshToken.mint,
-        coingeckoId: freshToken.coingeckoId,
-        name: freshToken.name,
-        symbol: freshToken.symbol,
-        image: freshToken.image,
+      for (let i = 0; i < ready.transactions.length; i += 1) {
+        setBusy(
+          ready.transactions.length > 1
+            ? `Create series, transaction ${i + 1} of ${ready.transactions.length}`
+            : 'Create series',
+        );
+        const tx = Transaction.from(Buffer.from(ready.transactions[i], 'base64'));
+        const sig = await sendTransaction(tx, connection);
+        await confirmTransactionHttps(connection, sig);
+        signatures.push(sig);
+      }
+    } catch (err) {
+      const plain = tier2PlainTxError(err);
+      setPrepared(null);
+      setNotice(
+        signatures.length > 0
+          ? `Only part of the series was created, ${signatures.length} of ${ready.transactions.length} transactions confirmed. Check the list below before trying again.${plain ? ` ${plain}` : ''}`
+          : plain
+            ? `Create series failed. ${plain}`
+            : 'Create series failed, try again.',
+      );
+      void load();
+      return;
+    } finally {
+      setBusy('');
+    }
+    // Read every leg back for its close time, then record the
+    // series. A leg whose chain read has not landed falls back
+    // to its own prepared duration from now, and the server
+    // still verifies the exact close time on chain.
+    const legs = await Promise.all(
+      ready.markets.map(async (leg) => {
+        let closeTs = Math.floor(Date.now() / 1000) + leg.durationSecs;
+        try {
+          const infos = await fetchTier2Accounts([new PublicKey(leg.address)]);
+          const info = infos?.[0];
+          if (info && info.data.length >= 220) {
+            closeTs = decodeTier2Market(new PublicKey(leg.address), info.data).closeTs;
+          }
+        } catch {
+          // Keep the duration based fallback above.
+        }
+        return { ...leg, closeTs };
+      }),
+    );
+    const labels = [...ready.markets]
+      .sort((a, b) => a.durationSecs - b.durationSecs)
+      .map((leg) => formatTier2DurationLabel(leg.durationSecs))
+      .filter(Boolean)
+      .join(', ');
+    try {
+      await tier2RecordSeries({
+        seriesId: ready.seriesId,
+        markets: legs,
+        mint: ready.token.mint,
+        coingeckoId: ready.token.coingeckoId,
+        name: ready.token.name,
+        symbol: ready.token.symbol,
+        image: ready.token.image,
         creator: publicKey.toBase58(),
         startPriceUsd: ready.startPriceUsd,
-        closeTs,
-        signature: sig,
+        createTx: signatures[0],
       });
-      setNotice(`Market created for ${freshToken.symbol}. It closes in 24 hours.`);
+      setNotice(`Series live for ${ready.token.symbol}: ${labels}.`);
     } catch {
       setNotice(
-        'Your market was created, but it is not showing in the list yet. Check back in a moment.',
+        'Your series was created, but it is not showing in the list yet. Check back in a moment.',
       );
     }
+    setPrepared(null);
     setCheck(null);
     setMintInput('');
     void load();
@@ -417,7 +521,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       <div key={row.address} className="t2-market" id={`t2-${row.address}`}>
         <div className={`market-row t2-row${isLive ? '' : ' t2-row-closed'}`}>
           <p className="market-question">
-            Will {row.symbol} go up or down in 24 hours? Yes is up, No is down.{' '}
+            Will {row.symbol} go up or down
+            {formatTier2DurationLabel(durationOf(row))
+              ? ` in ${formatTier2DurationLabel(durationOf(row))}`
+              : ''}
+            ? Yes is up, No is down.{' '}
             {isLive
               ? `Closes ${new Date(closeTs * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })}, ${formatTimeLeft(closeTs - nowSecs)}.`
               : status === 1
@@ -544,18 +652,70 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     );
   }
 
+  // One token card per series: duration tabs across the top,
+  // the selected leg renders the existing row, bet panel,
+  // shares and pools underneath. A legacy single market has no
+  // tabs and renders its row directly.
+  function renderGroup(group: { key: string; legs: Tier2MarketListing[] }) {
+    const selected =
+      group.legs.find((leg) => leg.address === selectedLeg[group.key]) || group.legs[0];
+    if (group.legs.length === 1) return renderRow(selected);
+    return (
+      <div key={group.key} className="t2-series">
+        <div className="t2-duration-tabs" role="tablist" aria-label={`${selected.symbol} durations`}>
+          {group.legs.map((leg) => {
+            const label = formatTier2DurationLabel(durationOf(leg));
+            const active = leg.address === selected.address;
+            return (
+              <button
+                key={leg.address}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`t2-duration-tab${active ? ' active' : ''}`}
+                onClick={() =>
+                  setSelectedLeg((prev) => ({ ...prev, [group.key]: leg.address }))
+                }
+              >
+                {label || 'Market'}
+              </button>
+            );
+          })}
+        </div>
+        {renderRow(selected)}
+      </div>
+    );
+  }
+
+  const configLabels = config
+    ? [...config.seriesDurationsSecs]
+        .sort((a, b) => a - b)
+        .map((secs) => formatTier2DurationLabel(secs))
+        .filter(Boolean)
+    : [];
+  const configSeedTotal =
+    config && config.seriesDurationsSecs.length > 0
+      ? config.seedUsdc * config.seriesDurationsSecs.length
+      : null;
+
   return (
     <div className="t2-section">
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
 
       <section className="card" id="t2-create">
-        <h2>Create a market</h2>
+        <h2>Create a Market</h2>
         <p>
-          Any asset CoinGecko knows becomes a market. Paste a Solana token contract
-          address, Agora checks it, you sign{config ? ` and pay ${config.creatorFeeSol} SOL` : ''},
-          and the market goes live{config ? `, seeded with ${config.seedUsdc} USDC, half Yes and half No` : ''}.
-          You earn a share of the pool and cannot bet on your own market.
+          Any asset CoinGecko knows becomes a series. Paste a Solana token contract
+          address, Agora checks it, you sign
+          {configLabels.length > 0
+            ? `, and the series opens with ${configLabels.join(', ')} markets, all from the same starting price`
+            : ', and the series opens with markets at different durations, all from the same starting price'}
+          .
+          {config && configLabels.length > 0 && configSeedTotal !== null
+            ? ` Creating costs ${config.creatorFeeSol} SOL once for the series. Each market is seeded with ${config.seedUsdc} USDC, half Yes and half No, ${configSeedTotal} USDC across the series.`
+            : ''}
+          {' '}You earn a share of each pool and cannot bet on your own markets.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
         <input
@@ -565,6 +725,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             setMintInput(e.target.value);
             setCheck(null);
             setCheckError('');
+            setPrepared(null);
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void onCheck();
@@ -592,57 +753,94 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               {check.token.freezeAuthorityRevoked ? 'wallets cannot be frozen' : 'wallets can still be frozen'}
             </p>
             {check.creatorLiveCount !== null && publicKey && (
-              <p>You have {check.creatorLiveCount} live created markets.</p>
+              <p>You have {check.creatorLiveCount} live series.</p>
+            )}
+            {config && configLabels.length > 0 && configSeedTotal !== null && (
+              <p>
+                Series: {configLabels.join(', ')}. Fee {config.creatorFeeSol} SOL once.
+                Seed {config.seedUsdc} USDC per market, {configSeedTotal} USDC in total.
+              </p>
             )}
           </div>
         )}
         {check && check.liveMarket && (
           <p>
-            This token already has a live market.{' '}
-            <a href={`#t2-${check.liveMarket.address}`}>Go to that market and bet there.</a>
+            This token already has a live series.{' '}
+            <a href={`#t2-${check.liveMarket.address}`}>Go to that series and bet there.</a>
           </p>
         )}
         {check && !check.ok && check.reasons.length > 0 && (
           <div>
-            <p>This market cannot be created:</p>
+            <p>This series cannot be created:</p>
             {check.reasons.map((reason) => (
               <p key={reason}>{reason}</p>
             ))}
           </div>
         )}
-        {check?.ok && check.token && !check.liveMarket && (
+        {check?.ok && check.token && !check.liveMarket && !prepared && (
           <div>
             <p>
-              {config ? `Creating costs ${config.creatorFeeSol} SOL. ` : ''}The starting price is
-              the live price when you sign, about {formatTokenPriceUsd(check.token.priceUsd)}.
-              You earn a share of the pool at settlement and cannot bet on this market.
+              The starting price is the live price when the series is prepared, about{' '}
+              {formatTokenPriceUsd(check.token.priceUsd)}. You earn a share of each pool
+              at settlement and cannot bet on these markets.
             </p>
-            <button type="button" className="btn green" disabled={!!busy} onClick={() => void onCreate()}>
-              {publicKey ? (config ? `Create market, pay ${config.creatorFeeSol} SOL` : 'Create market') : 'Connect wallet to create'}
+            <button type="button" className="btn green" disabled={!!busy} onClick={() => void onPrepareCreate()}>
+              {publicKey ? 'Create series' : 'Connect wallet to create'}
+            </button>
+          </div>
+        )}
+        {prepared && (
+          <div className="info-panel">
+            <p>
+              <strong>{prepared.token.symbol}</strong> series ready:{' '}
+              {[...prepared.markets]
+                .sort((a, b) => a.durationSecs - b.durationSecs)
+                .map((leg) => formatTier2DurationLabel(leg.durationSecs))
+                .filter(Boolean)
+                .join(', ')}
+              . Starting price {formatTokenPriceUsd(prepared.startPriceUsd)}.
+            </p>
+            <p>
+              Fee {prepared.creatorFeeSol} SOL once for the series. Seed{' '}
+              {prepared.seedUsdcPerMarket} USDC per market, {prepared.seriesSeedUsdc} USDC
+              in total, half Yes and half No in each market.
+            </p>
+            <p>
+              {prepared.transactions.length === 1
+                ? 'You sign once in your wallet and the series goes live.'
+                : `The series is split into ${prepared.transactions.length} transactions. Sign each transaction in your wallet, in order, and the series goes live.`}
+            </p>
+            <button type="button" className="btn green" disabled={!!busy} onClick={() => void onSignPrepared()}>
+              {prepared.transactions.length === 1
+                ? `Sign once, pay ${prepared.creatorFeeSol} SOL`
+                : `Sign each transaction, pay ${prepared.creatorFeeSol} SOL once`}
+            </button>
+            <button type="button" className="btn" disabled={!!busy} onClick={() => setPrepared(null)}>
+              Cancel
             </button>
           </div>
         )}
       </section>
 
-
       <section className="market-list" aria-label="Long Tail">
         <h2>Long Tail</h2>
         <p className="market-note">
-          Will the price go up or down in 24 hours? Yes is up, No is down. Bets are{' '}
+          Each series has markets at different durations. Pick a duration: will the
+          price go up or down? Yes is up, No is down. Bets are{' '}
           {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
         </p>
         {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
         {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
-        {!loading && !listError && liveRows.length === 0 && (
-          <p className="market-note">No live memecoin markets yet. Create the first one above.</p>
+        {!loading && !listError && liveGroups.length === 0 && (
+          <p className="market-note">No live series yet. Create the first one above.</p>
         )}
-        {liveRows.map(renderRow)}
+        {liveGroups.map(renderGroup)}
       </section>
 
-      {closedRows.length > 0 && (
+      {closedGroups.length > 0 && (
         <section className="market-list" aria-label="Closed memecoin markets">
           <h2>Closed memecoin markets</h2>
-          {closedRows.map(renderRow)}
+          {closedGroups.map(renderGroup)}
         </section>
       )}
 

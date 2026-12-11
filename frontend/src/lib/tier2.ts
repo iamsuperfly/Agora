@@ -1,22 +1,26 @@
-// Tier 2 memecoin markets, 11 Dec 2026. User-created pool
-// markets on a second program, separate from Tier 1. The rules
-// are fixed: will the price go up or down in 24 hours, Yes up,
-// No down, starting price is the live price at creation. The
-// creator pastes a contract address, Agora checks the token,
-// the creator signs and pays the fee held in the program config
-// (1 SOL), and the house seeds the pool half Yes half No from
-// the seed vault. Bets are 1 to 50 USDC, repeat bets and both
-// sides allowed, no multi, no cash out. Winners split the pool
-// after a 2 percent fee, 1.5 percent to Agora and 0.5 percent
-// to the creator. One live market per token, max 3 live created
-// markets per wallet, both checked by the API before creation
-// and the creator block enforced on chain at bet time.
+// Tier 2 memecoin series, 11 Dec 2026. User-created pool
+// markets on a second program, separate from Tier 1. Creating
+// opens a series: one market per duration held in the program
+// config, read live from chain, never labelled from constants
+// here. Yes is price up, No is price down, and every leg in a
+// series shares the starting price, the live price at
+// creation. The creator pastes a contract address, Agora
+// checks the token, the creator signs and pays the fee held in
+// the program config once for the series, and the house seeds
+// every leg half Yes half No from the seed vault. Bets are 1
+// to 50 USDC, repeat bets and both sides allowed, no multi, no
+// cash out. Winners split the pool after a 2 percent fee, 1.5
+// percent to Agora and 0.5 percent to the creator. One live
+// series per token, max 3 live created series per wallet, both
+// checked by the API before creation and the creator block
+// enforced on chain at bet time.
 //
 // Program AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL, devnet.
 // Instruction discriminants and account order mirror
-// program-tier2/src/instructions.rs: CreateMarket 2, PlaceBet 3,
-// Claim 5. Account layouts mirror program-tier2/src/state.rs,
-// offsets documented there and repeated at each decoder below.
+// program-tier2/src/instructions.rs: CreateSeriesMarket 10,
+// PlaceBet 3, Claim 5. Account layouts mirror
+// program-tier2/src/state.rs, offsets documented there and
+// repeated at each decoder below.
 import {
   Connection,
   PublicKey,
@@ -45,6 +49,21 @@ export const TIER2_MAX_BET_USDC = 50;
 export const TIER2_FEE_BPS = 200;
 export const TIER2_CREATOR_FEE_BPS = 50;
 export const TIER2_MAX_LIVE_CREATED = 3;
+
+// Duration label derived from seconds, so a label always
+// matches the duration the config or the listing actually
+// holds. Whole minutes under an hour, whole or trimmed hours
+// under a day, then days.
+export function formatTier2DurationLabel(secs: number | null | undefined): string {
+  if (secs === null || secs === undefined || !(secs > 0)) return '';
+  if (secs < 3600) return `${Math.round(secs / 60)}m`;
+  if (secs < 86_400) {
+    const hours = secs / 3600;
+    return `${Number.isInteger(hours) ? hours : Number(hours.toFixed(1))}h`;
+  }
+  const days = secs / 86_400;
+  return `${Number.isInteger(days) ? days : Number(days.toFixed(1))}d`;
+}
 
 export function tier2ConfigPda(): [PublicKey, number] {
   return PublicKey.findProgramAddressSync([Buffer.from('t2config')], TIER2_PROGRAM_ID);
@@ -101,6 +120,7 @@ function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
   return Buffer.from(concat(new Uint8Array([discriminant]), ...parts));
 }
 
+// CreateSeriesMarket, discriminant 10, and the legacy
 // CreateMarket, discriminant 2. Accounts in program order:
 // creator (signer, payer), house wallet (fee destination),
 // config PDA, market PDA, market vault PDA, house position PDA,
@@ -112,12 +132,13 @@ function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
 // checks pass, so direct creation cannot exist. The site
 // gets a prepared, recorder-signed transaction from the API
 // instead of building this instruction itself.
-export function tier2CreateMarketIx(
+export function tier2CreateSeriesMarketIx(
   creator: PublicKey,
   marketId: bigint,
   tokenMint: PublicKey,
   coingeckoId: string,
   startPriceMicroUsd: bigint,
+  durationIndex: number,
 ): TransactionInstruction {
   const [config] = tier2ConfigPda();
   const [market] = tier2MarketPda(marketId);
@@ -143,11 +164,12 @@ export function tier2CreateMarketIx(
       { pubkey: KEEPER_PUBKEY, isSigner: true, isWritable: false },
     ],
     data: instructionData(
-      2,
+      10,
       borshU64(marketId),
       tokenMint.toBuffer(),
       coingeckoIdBytes,
       borshU64(startPriceMicroUsd),
+      new Uint8Array([durationIndex]),
     ),
   });
 }
@@ -319,21 +341,34 @@ export interface Tier2Config {
   creatorFeeSol: number;
   seedUsdc: number;
   durationSecs: number;
+  seriesDurationsSecs: number[];
 }
 
-// Config account layout, program-tier2 state.rs: fee lamports
-// at 40, seed base at 48, duration secs at 56, all u64 or i64
-// little endian.
+// Config account layout, program-tier2 state.rs, 153 bytes:
+// fee lamports at 40, seed base at 48, legacy duration secs at
+// 56, grace at 65, recorder at 73, and the four series
+// durations as i64 values at 121, all little endian. An older
+// shorter config reads with no series durations, and the page
+// then shows no duration labels or totals from constants.
 export async function fetchTier2Config(): Promise<Tier2Config | null> {
   const [config] = tier2ConfigPda();
   const infos = await fetchTier2Accounts([config]);
   const info = infos?.[0];
   if (!info || info.data.length < 64) return null;
   const view = new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength);
+  const rawSeriesDurations =
+    info.data.length >= 153
+      ? [121, 129, 137, 145].map((offset) => Number(view.getBigInt64(offset, true)))
+      : [];
+  const seriesDurationsSecs =
+    rawSeriesDurations.length === 4 && rawSeriesDurations.every((secs) => secs > 0)
+      ? rawSeriesDurations
+      : [];
   return {
     creatorFeeSol: Number(view.getBigUint64(40, true)) / 1_000_000_000,
     seedUsdc: Number(view.getBigUint64(48, true)) / 1_000_000,
     durationSecs: Number(view.getBigInt64(56, true)),
+    seriesDurationsSecs,
   };
 }
 
@@ -400,8 +435,8 @@ export function tier2ClaimableUsdc(
 // API contract, built in parallel with this section. The check
 // runs every token rule server side: CoinGecko listed, liquidity
 // at least 50,000, 24h volume at least 10,000, GT score at least
-// 60, mint and freeze authority revoked, one live market per
-// token, max 3 live created per wallet. Reasons come back in
+// 60, mint and freeze authority revoked, one live series per
+// token, max 3 live created series per wallet. Reasons come back in
 // plain words and are shown as written.
 export interface Tier2CheckToken {
   mint: string;
@@ -421,7 +456,13 @@ export interface Tier2CheckResult {
   ok: boolean;
   reasons: string[];
   token: Tier2CheckToken | null;
-  liveMarket: { marketId: number; address: string; closeTs: number } | null;
+  liveMarket: {
+    marketId: number;
+    address: string;
+    closeTs: number;
+    seriesId: string | null;
+    durationSecs: number | null;
+  } | null;
   creatorLiveCount: number | null;
 }
 
@@ -445,20 +486,33 @@ export async function tier2CheckToken(
   };
 }
 
-export interface Tier2PreparedCreate {
-  transaction: string;
+export interface Tier2PreparedSeriesMarket {
   marketId: number;
   address: string;
-  token: Tier2CheckToken;
-  startPriceUsd: number;
+  durationSecs: number;
 }
 
-// Ask the API to prepare creation. The API re-runs every
-// token check, builds the transaction and co-signs as
-// recorder. The creator then signs in their wallet and pays.
-// A market without the recorder signature cannot be created
-// on chain, so checks cannot be bypassed by calling the
-// program directly.
+export interface Tier2PreparedCreate {
+  transactions: string[];
+  markets: Tier2PreparedSeriesMarket[];
+  seriesId: string;
+  token: Tier2CheckToken;
+  startPriceUsd: number;
+  creatorFeeSol: number;
+  seedUsdcPerMarket: number;
+  seriesSeedUsdc: number;
+}
+
+// Ask the API to prepare creation. The API re-runs every token
+// check, reads the fee, seed and series durations from the
+// program config on chain, builds the series transactions and
+// co-signs as recorder. One transaction when the whole series
+// fits, otherwise two legs per transaction, so the creator
+// signs once or once per transaction. A series without the
+// recorder signature cannot be created on chain, so checks
+// cannot be bypassed by calling the program directly. The fee
+// and seed amounts returned here are the config values, and
+// the page shows only these, never constants.
 export async function tier2PrepareCreate(
   mint: string,
   creator: string,
@@ -471,14 +525,30 @@ export async function tier2PrepareCreate(
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || data.ok !== true) {
     const reasons = Array.isArray(data?.reasons) ? data.reasons.map(String) : [];
-    throw new Error(reasons[0] || data?.error || 'Market creation could not be prepared, try again.');
+    throw new Error(reasons[0] || data?.error || 'Series creation could not be prepared, try again.');
+  }
+  const transactions = Array.isArray(data.transactions)
+    ? data.transactions.map(String).filter(Boolean)
+    : [];
+  const markets = Array.isArray(data.markets)
+    ? data.markets.map((leg: Record<string, unknown>) => ({
+        marketId: Number(leg.marketId),
+        address: String(leg.address ?? ''),
+        durationSecs: Number(leg.durationSecs),
+      }))
+    : [];
+  if (transactions.length === 0 || markets.length === 0 || !data.seriesId) {
+    throw new Error('Series creation could not be prepared, try again.');
   }
   return {
-    transaction: String(data.transaction),
-    marketId: Number(data.marketId),
-    address: String(data.address),
+    transactions,
+    markets,
+    seriesId: String(data.seriesId),
     token: data.token,
     startPriceUsd: Number(data.startPriceUsd),
+    creatorFeeSol: Number(data.creatorFeeSol),
+    seedUsdcPerMarket: Number(data.seedUsdcPerMarket),
+    seriesSeedUsdc: Number(data.seriesSeedUsdc),
   };
 }
 
@@ -496,6 +566,8 @@ export interface Tier2MarketListing {
   status: number;
   winningSide: number;
   closePriceUsd: number | null;
+  seriesId: string | null;
+  durationSecs: number | null;
 }
 
 function normalizeStatus(value: unknown): number {
@@ -527,6 +599,10 @@ export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
     status: normalizeStatus(row.status),
     winningSide: Number(row.winningSide ?? 0),
     closePriceUsd: typeof row.closePriceUsd === 'number' ? row.closePriceUsd : null,
+    seriesId: typeof row.seriesId === 'string' && row.seriesId ? row.seriesId : null,
+    durationSecs: typeof row.durationSecs === 'number' && row.durationSecs > 0
+      ? row.durationSecs
+      : null,
   })).filter((row: Tier2MarketListing) => row.address.length > 0);
 }
 
@@ -551,6 +627,30 @@ export async function tier2RecordMarket(record: {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...record, createTx: record.signature }),
+  });
+  if (!res.ok) throw new Error('record failed');
+}
+
+// Record a created series after every create transaction
+// confirms, so the list, the one live series check and the
+// keeper all see every leg. The server verifies each leg on
+// chain before inserting the rows.
+export async function tier2RecordSeries(record: {
+  seriesId: string;
+  markets: { marketId: number; address: string; durationSecs: number; closeTs: number }[];
+  mint: string;
+  coingeckoId: string;
+  name: string;
+  symbol: string;
+  image: string | null;
+  creator: string;
+  startPriceUsd: number;
+  createTx: string;
+}): Promise<void> {
+  const res = await fetch('/api/tier2?action=markets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(record),
   });
   if (!res.ok) throw new Error('record failed');
 }
@@ -622,10 +722,10 @@ export function tier2PlainTxError(err: unknown): string {
     return 'This market cannot be voided yet.';
   }
   if (/Custom: 22|0x16\b|RecorderNotSet/i.test(text)) {
-    return 'Market creation is unavailable right now. Try again in a moment.';
+    return 'Series creation is unavailable right now. Try again in a moment.';
   }
   if (/Custom: 23|0x17\b|NotRecorder/i.test(text)) {
-    return 'This market was not approved by Agora checks, so it cannot be created.';
+    return 'This series was not approved by Agora checks, so it cannot be created.';
   }
   if (/insufficient funds|insufficient lamports/i.test(text)) {
     return 'Not enough in your wallet for that. Check your SOL and USDC, then try again.';

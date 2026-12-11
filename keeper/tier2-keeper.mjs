@@ -1,38 +1,59 @@
 // Agora Tier 2 keeper, devnet only, no real money.
 //
-// Settles recorded Long Tail markets at close, voids dead ones,
-// claims the house seed share back into the seed vault, and
-// keeps the Supabase user_markets row in step with chain state.
-// One pass per run, then exit. Schedule it every 5 minutes.
+// Settles recorded Long Tail series legs at each leg close,
+// voids dead legs, claims the house seed share back into the
+// seed vault, and keeps the Supabase user_markets row for
+// each leg in step with chain state. One pass per run, then
+// exit. Schedule it every 5 minutes.
+//
+// A series is the set of legs Agora opens together for one
+// token: the creator pastes the token only, never a
+// duration, and the leg durations come from program config,
+// read live by the API at creation. This keeper needs no
+// series logic of its own. Every leg is a recorded market
+// with its own close time, so settling each recorded market
+// at its close settles the series leg by leg as each leg
+// closes. Seed and fee amounts also live in program config
+// and are never hardcoded here: the creation fee is charged
+// once per series at creation, while the creator share of
+// the pool fee is paid per leg, inside Resolve, as each leg
+// resolves.
 //
 // Safety rule, agreed 11 Dec 2026: the keeper only settles
-// markets recorded in Supabase user_markets. Creation now
-// also requires the recorder signature held in program
-// config, given by the API only after the token checks pass,
-// so a market created by calling the program directly cannot
-// exist. If a recorded market is still unresolved after
-// close plus the grace window in config, anyone can void it
-// on chain and every stake refunds, so funds never lock.
+// legs recorded in Supabase user_markets. Creation also
+// requires the recorder signature held in program config,
+// given by the API only after the token checks pass, so a
+// leg created by calling the program directly cannot exist.
+// If a recorded leg is still unresolved after its close
+// plus the grace window in config, anyone can void that leg
+// on chain and every stake in it refunds, so funds never
+// lock.
 //
-// Close price: the live CoinGecko price read at or after close,
-// same pattern as the Tier 1 keeper. The program compares it
-// with the start price recorded at creation: above means Yes
-// wins, at or below means No wins. Fees come out of the pool
-// inside Resolve (1.5 percent house, 0.5 percent creator).
+// Close price: the live CoinGecko price read at or after the
+// leg close, same pattern as the Tier 1 keeper. The program
+// compares it with the start price recorded at creation:
+// above means Yes wins, at or below means No wins. The pool
+// fee comes out of that leg pool inside Resolve, house share
+// and creator share alike, so the creator fee is earned per
+// leg and aggregates across the series.
 //
 // Void thresholds, documented here because they are keeper
-// policy, not program rules:
+// policy, not program rules. A rug or a dead feed voids the
+// affected leg only: the other legs in the series keep
+// running and settle or void on their own close and their
+// own checks.
 // - Rug: onchain DEX liquidity below 5,000 USD at settle time
-//   voids the market. Creation required at least 50,000, so
+//   voids the leg. Creation required at least 50,000, so
 //   under 5,000 means the pool collapsed, the close price can
 //   be pushed by one wallet, and refunds are the fair outcome.
 // - Dead feed: no CoinGecko price for the token more than
-//   1 hour after close voids the market. Before that hour the
-//   pass skips with a logged reason and retries next pass, so
-//   a short CoinGecko outage never voids a live market.
-// A void refunds every stake in full, house seed included,
-// and takes no fee. Bettors claim their own refunds on the
-// site; this keeper only claims the house seed share.
+//   1 hour after the leg close voids the leg. Before that
+//   hour the pass skips with a logged reason and retries next
+//   pass, so a short CoinGecko outage never voids a live leg.
+// A void refunds every stake in that leg in full, house seed
+// included, and takes no fee from that leg. Bettors claim
+// their own refunds on the site; this keeper only claims the
+// house seed share.
 //
 // Supabase access: the local keeper holds no service role key,
 // same as the Tier 1 keeper. It reads the recorded market list

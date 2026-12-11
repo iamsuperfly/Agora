@@ -20,7 +20,11 @@ pub const MARKET_LEN: usize = 220;
 /// Borsh size of a Position account. See the offset table below.
 pub const POSITION_LEN: usize = 104;
 /// Borsh size of the Config account. See the offset table below.
-pub const CONFIG_LEN: usize = 121;
+pub const CONFIG_LEN: usize = 153;
+/// Config size before series durations were appended. Old
+/// accounts are migrated by SetRecorderGrace or
+/// SetSeriesDurations realloc.
+pub const CONFIG_LEN_V2: usize = 121;
 /// Config size before recorder and grace were added. Old
 /// accounts are migrated by SetRecorderGrace realloc.
 pub const CONFIG_LEN_V1: usize = 97;
@@ -217,16 +221,19 @@ impl Position {
 }
 
 
-/// Config account, 121 bytes Borsh. One per program, PDA seeds
+/// Config account, 153 bytes Borsh. One per program, PDA seeds
 /// ["t2config"]. Holds the creator fee, the house seed amount,
-/// the market duration, the permissionless void grace window
-/// and the recorder pubkey so CreateMarket and Void read them
-/// from chain state set by the admin, never from the caller
-/// and never from hardcoded constants that rot when the SOL
-/// price moves or testing needs a short market. The keeper
-/// updates values through UpdateConfig and SetRecorderGrace.
-/// Accounts created before recorder and grace existed are 97
-/// bytes; SetRecorderGrace reallocs them to 121.
+/// the market duration, the permissionless void grace window,
+/// the recorder pubkey and the four series durations so
+/// CreateMarket, CreateSeriesMarket and Void read them from
+/// chain state set by the admin, never from the caller and
+/// never from hardcoded constants that rot when the SOL price
+/// moves or testing needs a short market. The keeper updates
+/// values through UpdateConfig, SetRecorderGrace and
+/// SetSeriesDurations. Accounts created before recorder and
+/// grace existed are 97 bytes, accounts created before series
+/// durations existed are 121 bytes; SetRecorderGrace and
+/// SetSeriesDurations realloc either to 153.
 ///
 /// Offset table (all integers little endian):
 ///   0    discriminator          [u8; 8]  "AGT2CFG\0"
@@ -239,7 +246,14 @@ impl Position {
 ///                                        close plus this
 ///   73   recorder               Pubkey   must co-sign creation
 ///   105  reserved               [u8; 16]
-/// Total: 121.
+///   121  series_durations       [i64; 4] series leg lengths,
+///                                        seconds, shortest
+///                                        first; all zero
+///                                        until the admin sets
+///                                        them, and series
+///                                        creation fails
+///                                        closed while zero
+/// Total: 153.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub discriminator: [u8; 8],
@@ -251,6 +265,7 @@ pub struct Config {
     pub void_grace_secs: i64,
     pub recorder: Pubkey,
     pub reserved: [u8; 16],
+    pub series_durations: [i64; 4],
 }
 
 impl Config {
@@ -264,6 +279,7 @@ impl Config {
         bump: u8,
         void_grace_secs: i64,
         recorder: Pubkey,
+        series_durations: [i64; 4],
     ) -> Self {
         Self {
             discriminator: Self::DISCRIMINATOR,
@@ -275,6 +291,7 @@ impl Config {
             void_grace_secs,
             recorder,
             reserved: [0u8; 16],
+            series_durations,
         }
     }
 
@@ -330,6 +347,44 @@ pub fn void_allowed(now_ts: i64, close_ts: i64, void_grace_secs: i64, is_keeper:
 /// no recorder signature, cannot exist.
 pub fn recorder_authorized(config_recorder: &Pubkey, signer: &Pubkey, is_signer: bool) -> bool {
     *config_recorder != Pubkey::default() && is_signer && signer == config_recorder
+}
+
+/// Duration for one series leg, picked by index from the four
+/// durations held in config. None when the index is out of
+/// range or the selected duration is not positive, so series
+/// creation fails closed until the admin sets the durations.
+pub fn series_duration(series_durations: &[i64; 4], duration_index: u8) -> Option<i64> {
+    let duration = *series_durations.get(duration_index as usize)?;
+    if duration <= 0 {
+        return None;
+    }
+    Some(duration)
+}
+
+/// Creator fee for one series leg: the full config fee on the
+/// first leg only, nothing on the other legs, so a series is
+/// paid for once however many legs it opens. The house seed is
+/// not part of this: every leg draws the full config seed.
+pub fn series_creator_fee_lamports(
+    config_creator_fee_lamports: u64,
+    duration_index: u8,
+) -> u64 {
+    if duration_index == 0 {
+        config_creator_fee_lamports
+    } else {
+        0
+    }
+}
+
+/// Series durations the admin may set: all four positive and
+/// strictly increasing, shortest leg first, so every index
+/// names one distinct leg length and no leg can close before
+/// it opens.
+pub fn valid_series_durations(series_durations: &[i64; 4]) -> bool {
+    series_durations[0] > 0
+        && series_durations[0] < series_durations[1]
+        && series_durations[1] < series_durations[2]
+        && series_durations[2] < series_durations[3]
 }
 
 /// Seed vault PDA. The token account lives at this address and
@@ -438,19 +493,19 @@ mod tests {
     }
 
     #[test]
-    fn config_layout_size_is_121() {
-        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254, 3_600, Pubkey::default());
+    fn config_layout_size_is_153() {
+        let config = Config::new(Pubkey::default(), 123_456_789, 12_345_678, 86_400, 254, 3_600, Pubkey::default(), [111, 222, 333, 444]);
         let bytes = borsh::to_vec(&config).unwrap();
         assert_eq!(bytes.len(), CONFIG_LEN);
         assert_eq!(&bytes[0..8], b"AGT2CFG\0");
         // Spot check documented offsets.
         assert_eq!(
             u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
-            1_000_000_000
+            123_456_789
         );
         assert_eq!(
             u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
-            57_600_000
+            12_345_678
         );
         assert_eq!(
             i64::from_le_bytes(bytes[56..64].try_into().unwrap()),
@@ -462,6 +517,53 @@ mod tests {
             3_600
         );
         assert_eq!(&bytes[73..105], Pubkey::default().as_ref());
+        assert_eq!(&bytes[105..121], &[0u8; 16]);
+        // Series durations appended at offset 121, one i64
+        // each, so the 121 byte prefix never moves.
+        for (i, expected) in [111i64, 222, 333, 444].iter().enumerate() {
+            let start = 121 + i * 8;
+            assert_eq!(
+                i64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()),
+                *expected
+            );
+        }
+        assert_eq!(CONFIG_LEN_V1, 97);
+        assert_eq!(CONFIG_LEN_V2, 121);
+        assert_eq!(CONFIG_LEN, 153);
+    }
+
+    #[test]
+    fn series_duration_selection_fails_closed() {
+        let durations = [111, 222, 333, 444];
+        assert_eq!(series_duration(&durations, 0), Some(111));
+        assert_eq!(series_duration(&durations, 3), Some(444));
+        // Index outside the four legs.
+        assert_eq!(series_duration(&durations, 4), None);
+        assert_eq!(series_duration(&durations, 255), None);
+        // Not set yet: zero durations fail closed.
+        assert_eq!(series_duration(&[0, 0, 0, 0], 0), None);
+        assert_eq!(series_duration(&[111, 0, 333, 444], 1), None);
+        assert_eq!(series_duration(&[111, -5, 333, 444], 1), None);
+    }
+
+    #[test]
+    fn series_fee_only_on_first_leg() {
+        let fee = 123_456_789;
+        assert_eq!(series_creator_fee_lamports(fee, 0), fee);
+        assert_eq!(series_creator_fee_lamports(fee, 1), 0);
+        assert_eq!(series_creator_fee_lamports(fee, 2), 0);
+        assert_eq!(series_creator_fee_lamports(fee, 3), 0);
+    }
+
+    #[test]
+    fn series_durations_must_be_positive_and_increasing() {
+        assert!(valid_series_durations(&[111, 222, 333, 444]));
+        assert!(!valid_series_durations(&[0, 222, 333, 444]));
+        assert!(!valid_series_durations(&[-1, 222, 333, 444]));
+        assert!(!valid_series_durations(&[111, 111, 333, 444]));
+        assert!(!valid_series_durations(&[444, 333, 222, 111]));
+        assert!(!valid_series_durations(&[111, 222, 333, 333]));
+        assert!(!valid_series_durations(&[0, 0, 0, 0]));
     }
 
     #[test]
@@ -495,21 +597,23 @@ mod tests {
 
     #[test]
     fn config_update_zero_keeps_current_values() {
-        let mut config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254, 3_600, Pubkey::default());
+        let mut config = Config::new(Pubkey::default(), 123_456_789, 12_345_678, 86_400, 254, 3_600, Pubkey::default(), [111, 222, 333, 444]);
         // Both zero: nothing moves.
         config.apply_update(0, 0, 0);
-        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
-        assert_eq!(config.seed_base, 57_600_000);
+        assert_eq!(config.creator_fee_lamports, 123_456_789);
+        assert_eq!(config.seed_base, 12_345_678);
         assert_eq!(config.duration_secs, 86_400);
         // Zeros keep current values: only named values move.
-        config.apply_update(0, 60_000_000, 0);
-        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
-        assert_eq!(config.seed_base, 60_000_000);
+        config.apply_update(0, 23_456_789, 0);
+        assert_eq!(config.creator_fee_lamports, 123_456_789);
+        assert_eq!(config.seed_base, 23_456_789);
         assert_eq!(config.duration_secs, 86_400);
-        config.apply_update(900_000_000, 0, 180);
-        assert_eq!(config.creator_fee_lamports, 900_000_000);
-        assert_eq!(config.seed_base, 60_000_000);
+        config.apply_update(98_765_432, 0, 180);
+        assert_eq!(config.creator_fee_lamports, 98_765_432);
+        assert_eq!(config.seed_base, 23_456_789);
         assert_eq!(config.duration_secs, 180);
+        // UpdateConfig never touches the series durations.
+        assert_eq!(config.series_durations, [111, 222, 333, 444]);
     }
 
     #[test]
@@ -518,10 +622,10 @@ mod tests {
         // the fee transfer is config.creator_fee_lamports and
         // the seed moved and split is config.seed_base. There
         // is no caller supplied amount left to influence either.
-        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_001, 86_400, 254, 3_600, Pubkey::default());
-        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
+        let config = Config::new(Pubkey::default(), 123_456_789, 12_345_679, 86_400, 254, 3_600, Pubkey::default(), [111, 222, 333, 444]);
+        assert_eq!(config.creator_fee_lamports, 123_456_789);
         let (yes_half, no_half) = split_seed(config.seed_base);
-        assert_eq!((yes_half, no_half), (28_800_001, 28_800_000));
+        assert_eq!((yes_half, no_half), (6_172_840, 6_172_839));
         assert_eq!(yes_half + no_half, config.seed_base);
         assert_eq!(config.duration_secs, 86_400);
     }
@@ -530,7 +634,7 @@ mod tests {
     fn seed_split_even_and_odd() {
         assert_eq!(split_seed(50_000_000), (25_000_000, 25_000_000));
         // Odd seed: extra base unit to Yes, sum exact.
-        assert_eq!(split_seed(57_600_001), (28_800_001, 28_800_000));
+        assert_eq!(split_seed(12_345_679), (6_172_840, 6_172_839));
         assert_eq!(split_seed(1), (1, 0));
     }
 

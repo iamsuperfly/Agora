@@ -1,9 +1,11 @@
 // My Long Tail, 11 Dec 2026. The creator view on the profile
-// page: markets the connected wallet created, and the fees
+// page: series legs the connected wallet created, and the fees
 // they earned. The creator fee is 0.5 percent of the pool and
 // the program pays it straight to the creator wallet at
 // resolve, so there is no claim button here, only the record.
-// Void markets pay no fee. Pool totals and status come from
+// Void markets pay no fee. The live count is distinct series,
+// a legacy row with no series counts as one, and total fees
+// aggregate every leg. Pool totals and status come from
 // the chain in one batched read, same as the Long Tail rows,
 // so the fee shown is exact, never a cached listing number.
 //
@@ -18,6 +20,7 @@ import {
   TIER2_SIDE_YES,
   decodeTier2Market,
   fetchTier2Accounts,
+  formatTier2DurationLabel,
   formatTokenPriceUsd,
   tier2CreatorFeeBaseUnits,
   tier2FetchMarkets,
@@ -102,7 +105,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         });
       }
     } catch {
-      setListError('Your created markets are unavailable right now, retrying.');
+      setListError('Your created series are unavailable right now, retrying.');
     } finally {
       setLoading(false);
       loadInFlight.current = false;
@@ -136,6 +139,19 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
 
   const liveRows = listings.filter(isLive);
   const closedRows = listings.filter((row) => !isLive(row));
+  // Live series, not live legs: legs sharing a series count
+  // once, a legacy row with no series counts as one series.
+  const liveSeriesCount = new Set(
+    liveRows.map((row) => row.seriesId || row.address),
+  ).size;
+  const durationLabelOf = (row: Tier2MarketListing): string => {
+    if (row.durationSecs) return formatTier2DurationLabel(row.durationSecs);
+    const chain = chainMarkets[row.address];
+    if (chain && chain.closeTs > chain.createdTs) {
+      return formatTier2DurationLabel(chain.closeTs - chain.createdTs);
+    }
+    return '';
+  };
 
   // Total fees earned: resolved markets only, exact from chain
   // pool totals. A resolved market whose chain read has not
@@ -176,7 +192,12 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         <span className="creator-row-main">
           {row.image ? <img src={row.image} alt="" width="28" height="28" /> : null}
           <span className="creator-row-name">
-            <strong>{row.symbol}</strong>
+            <strong>
+              {row.symbol}
+              {durationLabelOf(row) ? (
+                <span className="creator-row-duration">{durationLabelOf(row)}</span>
+              ) : null}
+            </strong>
             <span>{row.name}</span>
           </span>
           <span className="creator-row-status">
@@ -216,18 +237,18 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         <div className="creator-total-big">{formatUsdc(totalFeesUsdc)} USDC</div>
         <div className="creator-total-lbl">Total earned from creator fees</div>
         <p>
-          {liveRows.length} of {TIER2_MAX_LIVE_CREATED} live created markets. Creator fees
+          {liveSeriesCount} of {TIER2_MAX_LIVE_CREATED} live series. Creator fees
           are {TIER2_CREATOR_FEE_BPS / 100} percent of the pool, paid to your wallet automatically when a market
-          resolves. There is nothing to claim.
+          resolves, across every leg of your series. There is nothing to claim.
         </p>
       </div>
-      {loading && listings.length === 0 && <p>Loading your created markets...</p>}
+      {loading && listings.length === 0 && <p>Loading your created series...</p>}
       {listError && listings.length === 0 && <p>{listError}</p>}
       {!loading && !listError && listings.length === 0 && (
         <div>
-          <p>You have not created a market yet.</p>
+          <p>You have not created a series yet.</p>
           <button type="button" className="btn green" onClick={onOpenLongTail}>
-            Create a market on Long Tail
+            Create a series on Long Tail
           </button>
         </div>
       )}

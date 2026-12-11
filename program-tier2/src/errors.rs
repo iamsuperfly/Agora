@@ -1,6 +1,6 @@
 //! Error codes for the Agora Tier 2 pool market program.
 //!
-//! Numbered errors, codes 0-23. The numbering is kept stable so
+//! Numbered errors, codes 0-25. The numbering is kept stable so
 //! clients can match on the codes, same convention as the Tier 1
 //! program.
 
@@ -67,6 +67,14 @@ pub enum Tier2Error {
     /// CreateMarket recorder account is missing, did not sign,
     /// or is not the recorder held in config.
     NotRecorder = 23,
+    /// CreateSeriesMarket duration index is outside the four
+    /// series durations held in config.
+    InvalidDurationIndex = 24,
+    /// Series durations are not configured yet (the selected
+    /// duration is zero or negative), or a SetSeriesDurations
+    /// value is not four positive, strictly increasing
+    /// durations.
+    InvalidSeriesDurations = 25,
 }
 
 impl From<Tier2Error> for ProgramError {

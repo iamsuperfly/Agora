@@ -1,4 +1,5 @@
 import {
+  ComputeBudgetProgram,
   Connection,
   Keypair,
   PublicKey,
@@ -24,8 +25,8 @@ import {
 // server side because the program cannot read CoinGecko: token
 // listed on CoinGecko, DEX liquidity at least 50,000 USD, 24h
 // DEX volume at least 10,000 USD, GT score at least 60, mint
-// and freeze authority revoked, one live market per token, max
-// 3 live created markets per wallet. Answer is always JSON
+// and freeze authority revoked, one live series per token, max
+// 3 live created series per wallet. Answer is always JSON
 // with ok and plain English reasons, one per failed check.
 // Upstream failure is ok false with a retry reason, never a
 // 500 stack. This action only checks, it creates nothing.
@@ -33,7 +34,7 @@ import {
 // GET /api/tier2?action=markets: live markets (open, close in
 // the future) and recently closed ones (closed in the last 7
 // days) from Supabase user_markets, newest close first. The
-// site shows a closed market for 24 hours after close, then
+// site shows a closed market for a day after close, then
 // only to a wallet with an unclaimed claim on it, and creator
 // fee history reads the same 7 day window, so the data stays
 // complete here and the display rule lives in the site. Pool
@@ -41,9 +42,12 @@ import {
 // the site, this list is the index of which markets exist.
 //
 // POST /api/tier2?action=prepare-create { mint, creator }:
-// re-runs every check, then builds the create transaction and
-// co-signs it as recorder. The program requires the recorder
-// signature held in its config, so a market created by
+// re-runs every check, reads the series durations, creator
+// fee and per market seed live from the program config, then
+// builds the series create transactions and co-signs them as
+// recorder. One transaction when the serialized size fits,
+// otherwise two legs per transaction. The program requires the recorder
+// signature held in its config, so a series created by
 // calling the program directly cannot exist. Creator still
 // signs in their wallet and pays the fee and rent. Recorder
 // key is the house wallet secret already in Vercel env for
@@ -54,15 +58,16 @@ import {
 // market account after the Tier 2 keeper settles or voids,
 // because the local keeper holds no service role key.
 //
-// POST /api/tier2?action=markets: records a market after the
-// creator signed the create transaction. The record is never
-// taken on trust: the market account is read from devnet and
-// must belong to the Tier 2 program, and creator, token mint,
-// start price, close time and market id must match what is on
-// chain. One live market per token and max 3 live created
-// markets per wallet are checked again here, and a duplicate
-// market address is rejected. The keeper settles from this
-// table, so a market that is not recorded here does not settle.
+// POST /api/tier2?action=markets: records a series after the
+// creator signed the create transactions, or one legacy single
+// market. The record is never taken on trust: every leg
+// account is read from devnet and must belong to the Tier 2
+// program, and creator, token mint, start price, close time,
+// duration and market id must match what is on chain. One
+// live series per token and max 3 live created series per
+// wallet are checked again here, and duplicate market
+// addresses are rejected. The keeper settles from this table,
+// so a market that is not recorded here does not settle.
 //
 // Sources: CoinGecko onchain token and token info endpoints,
 // Solana mainnet mint account (mint and freeze authority),
@@ -75,7 +80,7 @@ const DEVNET_RPC = HELIUS_API_KEY
   ? `https://devnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`
   : 'https://api.devnet.solana.com';
 const TIER2_PROGRAM_ID = 'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL';
-const MAX_LIVE_PER_CREATOR = 3;
+const MAX_LIVE_SERIES_PER_CREATOR = 3;
 const RECENT_CLOSED_SECS = 7 * 24 * 3600;
 // Markets hidden from every listing, by address. The ANSEM
 // keeper test market from 11 Dec 2026 proved settlement, it
@@ -170,7 +175,8 @@ async function sb(path: string, method = 'GET', body?: unknown, prefer?: string)
 
 const SELECT =
   'market_id,market_address,token_mint,coingecko_id,token_name,token_symbol,token_image,' +
-  'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at';
+  'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at,' +
+  'series_id,duration_secs';
 
 function shapeMarket(row: any): any {
   return {
@@ -192,7 +198,26 @@ function shapeMarket(row: any): any {
         : Number(row.close_price_usd),
     createTx: row.create_tx || null,
     createdAt: row.created_at || null,
+    seriesId: row.series_id ? String(row.series_id) : null,
+    durationSecs:
+      row.duration_secs === null || row.duration_secs === undefined
+        ? null
+        : Number(row.duration_secs),
   };
+}
+
+// A live series is the set of open legs sharing one series_id.
+// A legacy row with no series_id counts as one series on its
+// own, keyed by its market address.
+function liveSeriesCount(rows: any, excludeSeriesId?: string): number {
+  if (!Array.isArray(rows)) return 0;
+  const keys = new Set<string>();
+  for (const row of rows) {
+    const seriesId = row.series_id ? String(row.series_id) : null;
+    if (excludeSeriesId && seriesId === excludeSeriesId) continue;
+    keys.add(seriesId || `legacy:${row.market_address || row.id || ''}`);
+  }
+  return keys.size;
 }
 
 // Tier 2 market account, 220 bytes: discriminator 0, creator 8,
@@ -227,6 +252,7 @@ async function readTier2Market(address: string): Promise<any | null> {
       creator: base58Encode(buf.subarray(8, 40)),
       tokenMint: base58Encode(buf.subarray(40, 72)),
       startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
+      createdTs: Number(buf.readBigInt64LE(120)),
       closePriceMicroUsd: Number(buf.readBigUInt64LE(112)),
       closeTs: Number(buf.readBigInt64LE(128)),
       yesTotalBase: Number(buf.readBigUInt64LE(144)),
@@ -246,11 +272,11 @@ async function handleGet(res: any): Promise<void> {
   const [live, recent] = await Promise.all([
     sb(
       `user_markets?status=eq.open&close_ts=gt.${now}&select=${SELECT}` +
-        `&order=close_ts.asc&limit=100`,
+        `&order=close_ts.asc&limit=200`,
     ),
     sb(
       `user_markets?close_ts=lte.${now}&close_ts=gt.${now - RECENT_CLOSED_SECS}&select=${SELECT}` +
-        `&order=close_ts.desc&limit=50`,
+        `&order=close_ts.desc&limit=200`,
     ),
   ]);
   const visible = (rows: any) =>
@@ -264,12 +290,169 @@ async function handleGet(res: any): Promise<void> {
   });
 }
 
+
+// Series record: four legs, one row each, all verified on
+// chain before anything is inserted. The legs must share the
+// creator, mint and start price, each close time must match
+// the chain exactly, and each duration must match the leg's
+// close minus created time on chain within two minutes, which
+// covers the gap between the transactions landing.
+async function handleSeriesPost(body: any, res: any): Promise<void> {
+  const seriesId = typeof body.seriesId === 'string' ? body.seriesId.trim() : '';
+  const legs = Array.isArray(body.markets) ? body.markets : [];
+  const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+  const coingeckoId = typeof body.coingeckoId === 'string' ? body.coingeckoId.trim() : '';
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+  const symbol = typeof body.symbol === 'string' ? body.symbol.trim().slice(0, 20) : '';
+  const image = typeof body.image === 'string' ? body.image.trim().slice(0, 500) : '';
+  const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
+  const startPriceUsd = Number(body.startPriceUsd);
+  const createTx = typeof body.createTx === 'string' ? body.createTx.trim() : '';
+
+  if (!seriesId || seriesId.length > 100) {
+    json(res, 400, { ok: false, error: 'seriesId is required' });
+    return;
+  }
+  if (legs.length !== 4) {
+    json(res, 400, { ok: false, error: 'A series has four markets' });
+    return;
+  }
+  if (!isPubkey(mint) || !isPubkey(creator)) {
+    json(res, 400, { ok: false, error: 'mint and creator must be Solana addresses' });
+    return;
+  }
+  if (!coingeckoId || coingeckoId.length > 100) {
+    json(res, 400, { ok: false, error: 'coingeckoId is required' });
+    return;
+  }
+  if (!Number.isFinite(startPriceUsd) || startPriceUsd <= 0) {
+    json(res, 400, { ok: false, error: 'startPriceUsd must be above zero' });
+    return;
+  }
+  if (createTx && !/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(createTx)) {
+    json(res, 400, { ok: false, error: 'createTx is not a transaction signature' });
+    return;
+  }
+  const parsedLegs = legs.map((leg: any) => ({
+    marketId: Number(leg?.marketId),
+    address: typeof leg?.address === 'string' ? leg.address.trim() : '',
+    durationSecs: Number(leg?.durationSecs),
+    closeTs: Number(leg?.closeTs),
+  }));
+  for (const leg of parsedLegs) {
+    if (
+      !Number.isInteger(leg.marketId) || leg.marketId <= 0 ||
+      !isPubkey(leg.address) ||
+      !Number.isInteger(leg.durationSecs) || leg.durationSecs <= 0 ||
+      !Number.isInteger(leg.closeTs) || leg.closeTs <= 0
+    ) {
+      json(res, 400, { ok: false, error: 'Each series market needs a marketId, address, durationSecs and closeTs' });
+      return;
+    }
+  }
+  if (
+    new Set(parsedLegs.map((leg: any) => leg.address)).size !== parsedLegs.length ||
+    new Set(parsedLegs.map((leg: any) => leg.marketId)).size !== parsedLegs.length ||
+    new Set(parsedLegs.map((leg: any) => leg.durationSecs)).size !== parsedLegs.length
+  ) {
+    json(res, 400, { ok: false, error: 'Series markets must not repeat an address, marketId or duration' });
+    return;
+  }
+
+  let onChainLegs: any[];
+  try {
+    onChainLegs = await Promise.all(parsedLegs.map((leg: any) => readTier2Market(leg.address)));
+  } catch {
+    json(res, 502, { ok: false, error: 'Could not read the series on chain. Try again in a moment.' });
+    return;
+  }
+  for (let i = 0; i < parsedLegs.length; i += 1) {
+    const leg = parsedLegs[i];
+    const onChain = onChainLegs[i];
+    if (!onChain) {
+      json(res, 400, { ok: false, error: 'That series was not found on chain' });
+      return;
+    }
+    if (
+      onChain.marketId !== leg.marketId ||
+      onChain.creator !== creator ||
+      onChain.tokenMint !== mint ||
+      onChain.closeTs !== leg.closeTs ||
+      Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1 ||
+      Math.abs(onChain.closeTs - onChain.createdTs - leg.durationSecs) > 120
+    ) {
+      json(res, 400, { ok: false, error: 'Series details do not match the chain' });
+      return;
+    }
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const addressList = parsedLegs.map((leg: any) => leg.address).join(',');
+  const [dup, liveForToken, creatorLive] = await Promise.all([
+    sb(`user_markets?market_address=in.(${addressList})&select=market_address&limit=10`),
+    sb(
+      `user_markets?token_mint=eq.${encodeURIComponent(mint)}&status=eq.open&close_ts=gt.${now}` +
+        `&select=market_address,series_id&limit=20`,
+    ),
+    sb(
+      `user_markets?creator_wallet=eq.${encodeURIComponent(creator)}&status=eq.open&close_ts=gt.${now}` +
+        `&select=market_address,series_id&limit=100`,
+    ),
+  ]);
+  if (Array.isArray(dup) && dup.length > 0) {
+    json(res, 409, { ok: false, error: 'This series is already recorded' });
+    return;
+  }
+  const otherLiveForToken = (Array.isArray(liveForToken) ? liveForToken : []).filter(
+    (row: any) => String(row.series_id || '') !== seriesId,
+  );
+  if (otherLiveForToken.length > 0) {
+    json(res, 409, { ok: false, error: 'This token already has a live series' });
+    return;
+  }
+  if (liveSeriesCount(creatorLive, seriesId) >= MAX_LIVE_SERIES_PER_CREATOR) {
+    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
+    return;
+  }
+
+  await sb('users', 'POST', { wallet_address: creator }, 'resolution=ignore-duplicates');
+
+  const rows = parsedLegs.map((leg: any) => ({
+    creator_wallet: creator,
+    coingecko_id: coingeckoId,
+    token_mint: mint,
+    direction: 'yes',
+    threshold_usd: startPriceUsd,
+    close_ts: leg.closeTs,
+    status: 'open',
+    market_id: leg.marketId,
+    market_address: leg.address,
+    token_name: name || null,
+    token_symbol: symbol || null,
+    token_image: image || null,
+    create_tx: createTx || null,
+    series_id: seriesId,
+    duration_secs: leg.durationSecs,
+  }));
+  const saved = await sb('user_markets', 'POST', rows, 'return=representation');
+  const savedRows = Array.isArray(saved) ? saved : rows;
+  json(res, 200, {
+    ok: true,
+    seriesId,
+    markets: savedRows.map((row: any, i: number) => shapeMarket({ ...rows[i], ...row })),
+  });
+}
+
 async function handlePost(req: any, res: any): Promise<void> {
   let body: any = {};
   try {
     body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
   } catch {
     body = {};
+  }
+  if (Array.isArray(body.markets) || typeof body.seriesId === 'string') {
+    await handleSeriesPost(body, res);
+    return;
   }
   const marketId = Number(body.marketId);
   const address = typeof body.address === 'string' ? body.address.trim() : '';
@@ -341,7 +524,7 @@ async function handlePost(req: any, res: any): Promise<void> {
     ),
     sb(
       `user_markets?creator_wallet=eq.${encodeURIComponent(creator)}&status=eq.open&close_ts=gt.${now}` +
-        `&select=id&limit=10`,
+        `&select=market_address,series_id&limit=100`,
     ),
   ]);
   if (Array.isArray(dup) && dup.length > 0) {
@@ -349,11 +532,11 @@ async function handlePost(req: any, res: any): Promise<void> {
     return;
   }
   if (Array.isArray(liveForToken) && liveForToken.length > 0) {
-    json(res, 409, { ok: false, error: 'This token already has a live market' });
+    json(res, 409, { ok: false, error: 'This token already has a live series' });
     return;
   }
-  if (Array.isArray(creatorLive) && creatorLive.length >= MAX_LIVE_PER_CREATOR) {
-    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_PER_CREATOR} live markets` });
+  if (liveSeriesCount(creatorLive) >= MAX_LIVE_SERIES_PER_CREATOR) {
+    json(res, 409, { ok: false, error: `Creator already has ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
     return;
   }
 
@@ -375,6 +558,8 @@ async function handlePost(req: any, res: any): Promise<void> {
     token_symbol: symbol || null,
     token_image: image || null,
     create_tx: createTx || null,
+    series_id: null,
+    duration_secs: Math.max(0, onChain.closeTs - onChain.createdTs),
   };
   const saved = await sb('user_markets', 'POST', row, 'return=representation');
   const savedRow = Array.isArray(saved) ? saved[0] : saved;
@@ -599,12 +784,12 @@ async function checkToken(mint: string, creator: string): Promise<any> {
     mintAuthorities(mint),
     sb(
       `user_markets?token_mint=eq.${encodeURIComponent(mint)}&status=eq.open&close_ts=gt.${now}` +
-        `&select=market_id,market_address,close_ts&order=close_ts.asc&limit=1`,
+        `&select=market_id,market_address,close_ts,series_id,duration_secs&order=close_ts.asc&limit=20`,
     ).catch(() => null),
     creator
       ? sb(
           `user_markets?creator_wallet=eq.${encodeURIComponent(creator)}&status=eq.open&close_ts=gt.${now}` +
-            `&select=id&limit=10`,
+            `&select=market_address,series_id&limit=100`,
         ).catch(() => null)
       : Promise.resolve(null),
   ]);
@@ -612,7 +797,7 @@ async function checkToken(mint: string, creator: string): Promise<any> {
   // CoinGecko token: listing, liquidity, volume, price.
   const attrs = cgToken.data?.data?.attributes;
   if (cgToken.status === 404) {
-    reasons.push('This token is not listed on CoinGecko, so it cannot have a market yet.');
+    reasons.push('This token is not listed on CoinGecko, so it cannot have a series yet.');
   } else if (cgToken.status !== 200 || !attrs) {
     reasons.push('Could not check this token on CoinGecko right now. Try again in a moment.');
   } else {
@@ -634,7 +819,7 @@ async function checkToken(mint: string, creator: string): Promise<any> {
       freezeAuthorityRevoked: auth.kind === 'ok' ? auth.freezeRevoked : null,
     };
     if (!token.coingeckoId) {
-      reasons.push('This token is not listed on CoinGecko, so it cannot have a market yet.');
+      reasons.push('This token is not listed on CoinGecko, so it cannot have a series yet.');
     }
     if (token.liquidityUsd === null || token.liquidityUsd < MIN_LIQUIDITY_USD) {
       reasons.push(
@@ -665,33 +850,40 @@ async function checkToken(mint: string, creator: string): Promise<any> {
     reasons.push('Could not check this token right now. Try again in a moment.');
   } else {
     if (!auth.mintRevoked) {
-      reasons.push('More of this token can still be created, so the supply is not fixed. It cannot have a market.');
+      reasons.push('More of this token can still be created, so the supply is not fixed. It cannot have a series.');
     }
     if (!auth.freezeRevoked) {
-      reasons.push('Wallets holding this token can still be frozen. It cannot have a market.');
+      reasons.push('Wallets holding this token can still be frozen. It cannot have a series.');
     }
   }
 
-  // One live market per token, max 3 live per creator.
+  // One live series per token, max 3 live series per creator.
+  // Any open leg blocks a new series for the token, and the
+  // link points at the earliest closing leg of the live series.
   if (liveRows === null) {
-    reasons.push('Could not check for an existing market right now. Try again in a moment.');
+    reasons.push('Could not check for an existing series right now. Try again in a moment.');
   } else if (Array.isArray(liveRows) && liveRows.length > 0) {
     const row = liveRows[0];
     liveMarket = {
       marketId: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
       address: row.market_address || null,
       closeTs: Number(row.close_ts),
+      seriesId: row.series_id ? String(row.series_id) : null,
+      durationSecs:
+        row.duration_secs === null || row.duration_secs === undefined
+          ? null
+          : Number(row.duration_secs),
     };
-    reasons.push('This token already has a live market. Bet on that one instead.');
+    reasons.push('This token already has a live series. Bet on that one instead.');
   }
   if (creator) {
     if (creatorRows === null) {
-      reasons.push('Could not check your live markets right now. Try again in a moment.');
+      reasons.push('Could not check your live series right now. Try again in a moment.');
     } else if (Array.isArray(creatorRows)) {
-      creatorLiveCount = creatorRows.length;
-      if (creatorLiveCount >= MAX_LIVE_PER_CREATOR) {
+      creatorLiveCount = liveSeriesCount(creatorRows);
+      if (creatorLiveCount >= MAX_LIVE_SERIES_PER_CREATOR) {
         reasons.push(
-          `You already have ${creatorLiveCount} live markets. The limit is ${MAX_LIVE_PER_CREATOR} at a time, wait for one to close.`,
+          `You already have ${creatorLiveCount} live series. The limit is ${MAX_LIVE_SERIES_PER_CREATOR} at a time, wait for one to close.`,
         );
       }
     }
@@ -734,6 +926,37 @@ function pda(seeds: (Buffer | Uint8Array)[], programId: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync(seeds, programId)[0];
 }
 
+
+// Program config, 153 bytes: creator fee lamports at 40, seed
+// base units at 48, legacy duration at 56, grace at 65,
+// recorder at 73, and the four series durations as i64 values
+// at 121. Fee, seed and durations are read live from chain
+// here, never held as constants, so the amounts and durations
+// returned to the site always match what the program charges
+// and opens. A config shorter than 153 bytes, or any series
+// duration unset, means series creation is not switched on.
+async function readTier2Config(connection: Connection): Promise<{
+  creatorFeeSol: number;
+  seedUsdcPerMarket: number;
+  seriesDurationsSecs: number[];
+} | null> {
+  const programId = new PublicKey(TIER2_PROGRAM_ID);
+  const config = pda([Buffer.from('t2config')], programId);
+  const info = await connection.getAccountInfo(config).catch(() => null);
+  if (!info || !info.owner.equals(programId) || info.data.length < 153) return null;
+  const buf = Buffer.from(info.data);
+  const seriesDurationsSecs = [121, 129, 137, 145].map((offset) =>
+    Number(buf.readBigInt64LE(offset)),
+  );
+  if (seriesDurationsSecs.some((secs) => !(secs > 0))) return null;
+  if (new Set(seriesDurationsSecs).size !== seriesDurationsSecs.length) return null;
+  return {
+    creatorFeeSol: Number(buf.readBigUInt64LE(40)) / 1_000_000_000,
+    seedUsdcPerMarket: Number(buf.readBigUInt64LE(48)) / 1_000_000,
+    seriesDurationsSecs,
+  };
+}
+
 async function handlePrepareCreate(req: any, res: any): Promise<void> {
   if (req.method !== 'POST') {
     json(res, 405, { error: 'POST only' });
@@ -748,7 +971,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
   const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
   const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
   if (!isPubkey(creator)) {
-    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then create the market.'] });
+    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then create the series.'] });
     return;
   }
   // Every check runs again here. A check result from the
@@ -761,23 +984,23 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
   const token = check.token;
   const startPriceMicroUsd = Math.round(token.priceUsd * 1_000_000);
   if (!(startPriceMicroUsd > 0)) {
-    json(res, 200, { ok: false, reasons: ['This token price is too small to start a market.'] });
+    json(res, 200, { ok: false, reasons: ['This token price is too small to start a series.'] });
     return;
   }
   const walletSecret = process.env.DEPLOY_WALLET_SECRET;
   if (!walletSecret) {
-    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
     return;
   }
   let recorder: Keypair;
   try {
     recorder = Keypair.fromSecretKey(base58Decode(walletSecret.trim()));
   } catch {
-    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
     return;
   }
   if (recorder.publicKey.toBase58() !== KEEPER_WALLET) {
-    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
     return;
   }
   try {
@@ -786,38 +1009,55 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
     const houseKey = new PublicKey(KEEPER_WALLET);
     const mintKey = new PublicKey(mint);
     const usdcMint = new PublicKey(USDC_MINT_DEVNET);
-    const marketId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
-    const idBytes = Buffer.alloc(8);
-    idBytes.writeBigUInt64LE(BigInt(marketId));
-    const market = pda([Buffer.from('t2market'), idBytes], programId);
-    const vault = pda([Buffer.from('t2vault'), market.toBuffer()], programId);
-    const housePosition = pda(
-      [Buffer.from('t2position'), market.toBuffer(), houseKey.toBuffer()],
-      programId,
-    );
     const config = pda([Buffer.from('t2config')], programId);
     const seedVault = pda([Buffer.from('t2seedvault')], programId);
     const connection = new Connection(DEVNET_RPC, 'confirmed');
-    const tx = new Transaction();
-    // Creator fee at resolve lands in the creator USDC
-    // account, make sure it exists in the same transaction.
-    const creatorAta = getAssociatedTokenAddressSync(usdcMint, creatorKey);
-    const ataInfo = await connection.getAccountInfo(creatorAta).catch(() => null);
-    if (!ataInfo) {
-      tx.add(createAssociatedTokenAccountInstruction(creatorKey, creatorAta, creatorKey, usdcMint));
+    // Fee, seed and durations come from the config account on
+    // chain. If the series durations are not set there, series
+    // creation fails plainly here instead of guessing values.
+    const chainConfig = await readTier2Config(connection);
+    if (!chainConfig) {
+      json(res, 200, {
+        ok: false,
+        reasons: ['Series creation is not switched on yet. Try again in a moment.'],
+      });
+      return;
     }
+    const durations = chainConfig.seriesDurationsSecs;
+    // One base id for the series, one distinct market id per
+    // leg. The series id is the first market id as a string.
+    const baseMarketId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    const legs = durations.map((durationSecs, durationIndex) => {
+      const marketId = baseMarketId + durationIndex;
+      const idBytes = Buffer.alloc(8);
+      idBytes.writeBigUInt64LE(BigInt(marketId));
+      const market = pda([Buffer.from('t2market'), idBytes], programId);
+      return { marketId, idBytes, market, durationSecs, durationIndex };
+    });
+    const seriesId = String(legs[0].marketId);
     const coingeckoIdBytes = Buffer.alloc(32);
     coingeckoIdBytes.write(String(token.coingeckoId).slice(0, 32), 'utf8');
     const priceBytes = Buffer.alloc(8);
     priceBytes.writeBigUInt64LE(BigInt(startPriceMicroUsd));
-    tx.add(
-      new TransactionInstruction({
+    // CreateSeriesMarket, instruction 10, same accounts as the
+    // legacy create. The program charges the creator fee only
+    // on the first leg, seeds every leg with the config seed,
+    // and takes each leg duration from the config list by
+    // index, so nothing about amounts or durations is decided
+    // by this endpoint or the browser.
+    const legInstruction = (leg: (typeof legs)[number]): TransactionInstruction => {
+      const vault = pda([Buffer.from('t2vault'), leg.market.toBuffer()], programId);
+      const housePosition = pda(
+        [Buffer.from('t2position'), leg.market.toBuffer(), houseKey.toBuffer()],
+        programId,
+      );
+      return new TransactionInstruction({
         programId,
         keys: [
           { pubkey: creatorKey, isSigner: true, isWritable: true },
           { pubkey: houseKey, isSigner: false, isWritable: true },
           { pubkey: config, isSigner: false, isWritable: false },
-          { pubkey: market, isSigner: false, isWritable: true },
+          { pubkey: leg.market, isSigner: false, isWritable: true },
           { pubkey: vault, isSigner: false, isWritable: true },
           { pubkey: housePosition, isSigner: false, isWritable: true },
           { pubkey: seedVault, isSigner: false, isWritable: true },
@@ -828,28 +1068,85 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
           { pubkey: recorder.publicKey, isSigner: true, isWritable: false },
         ],
         data: Buffer.concat([
-          Buffer.from([2]),
-          idBytes,
+          Buffer.from([10]),
+          leg.idBytes,
           mintKey.toBuffer(),
           coingeckoIdBytes,
           priceBytes,
+          Buffer.from([leg.durationIndex]),
         ]),
-      }),
-    );
+      });
+    };
+    // Creator fee at resolve lands in the creator USDC
+    // account, make sure it exists in the first transaction.
+    const creatorAta = getAssociatedTokenAddressSync(usdcMint, creatorKey);
+    const ataInfo = await connection.getAccountInfo(creatorAta).catch(() => null);
     const { blockhash } = await connection.getLatestBlockhash('confirmed');
-    tx.recentBlockhash = blockhash;
-    tx.feePayer = creatorKey;
-    tx.partialSign(recorder);
+    const MAX_TX_BYTES = 1232;
+    // Build one candidate transaction for a group of legs and
+    // measure its real serialized size. A compute budget is
+    // added only when the group is big enough to need the
+    // headroom and the serialized size still fits: four legs
+    // in one transaction, or any group carrying the token
+    // account creation. Smaller groups keep the default budget.
+    const buildTx = (group: typeof legs, withAta: boolean): Transaction | null => {
+      const attempts: boolean[] = group.length > 2 || withAta ? [true, false] : [false];
+      for (const withBudget of attempts) {
+        const tx = new Transaction();
+        if (withBudget) {
+          tx.add(
+            ComputeBudgetProgram.setComputeUnitLimit({
+              units: Math.min(1_400_000, 350_000 * group.length + (withAta ? 50_000 : 0)),
+            }),
+          );
+        }
+        if (withAta) {
+          tx.add(createAssociatedTokenAccountInstruction(creatorKey, creatorAta, creatorKey, usdcMint));
+        }
+        for (const leg of group) tx.add(legInstruction(leg));
+        tx.recentBlockhash = blockhash;
+        tx.feePayer = creatorKey;
+        tx.partialSign(recorder);
+        const size = tx.serialize({ requireAllSignatures: false }).length;
+        if (size <= MAX_TX_BYTES) return tx;
+      }
+      return null;
+    };
+    // One transaction for the whole series when it fits,
+    // otherwise two legs per transaction, in duration index
+    // order so the fee leg always lands first.
+    let txs: Transaction[] | null = null;
+    const whole = buildTx(legs, !ataInfo);
+    if (whole) {
+      txs = [whole];
+    } else {
+      const first = buildTx(legs.slice(0, 2), !ataInfo);
+      const second = buildTx(legs.slice(2), false);
+      if (first && second) txs = [first, second];
+    }
+    if (!txs) {
+      json(res, 502, { ok: false, error: 'Series creation could not be prepared. Try again in a moment.' });
+      return;
+    }
     json(res, 200, {
       ok: true,
-      transaction: tx.serialize({ requireAllSignatures: false }).toString('base64'),
-      marketId,
-      address: market.toBase58(),
+      transactions: txs.map((tx) =>
+        tx.serialize({ requireAllSignatures: false }).toString('base64'),
+      ),
+      markets: legs.map((leg) => ({
+        marketId: leg.marketId,
+        address: leg.market.toBase58(),
+        durationSecs: leg.durationSecs,
+      })),
+      seriesId,
       token,
       startPriceUsd: token.priceUsd,
+      creatorFeeSol: chainConfig.creatorFeeSol,
+      seedUsdcPerMarket: chainConfig.seedUsdcPerMarket,
+      seriesSeedUsdc: chainConfig.seedUsdcPerMarket * legs.length,
     });
   } catch {
-    json(res, 502, { ok: false, error: 'Market creation could not be prepared. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Series creation could not be prepared. Try again in a moment.' });
   }
 }
 
