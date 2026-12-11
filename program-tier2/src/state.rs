@@ -1,0 +1,526 @@
+//! Account layouts, seeds, constants and pool maths.
+//!
+//! Layouts are fixed-size Borsh, no padding. The frontend and the
+//! keeper decode these accounts manually, so every field offset
+//! is documented below and must not move once markets exist.
+//! Spare room lives in the reserved tail of each account.
+
+use borsh::{BorshDeserialize, BorshSerialize};
+use solana_program::pubkey::Pubkey;
+use std::str::FromStr;
+
+pub const MARKET_SEED: &[u8] = b"t2market";
+pub const VAULT_SEED: &[u8] = b"t2vault";
+pub const POSITION_SEED: &[u8] = b"t2position";
+pub const SEED_VAULT_SEED: &[u8] = b"t2seedvault";
+pub const CONFIG_SEED: &[u8] = b"t2config";
+
+/// Borsh size of a Market account. See the offset table below.
+pub const MARKET_LEN: usize = 220;
+/// Borsh size of a Position account. See the offset table below.
+pub const POSITION_LEN: usize = 104;
+/// Borsh size of the Config account. See the offset table below.
+pub const CONFIG_LEN: usize = 97;
+
+/// Devnet USDC mint (Circle), 6 decimals.
+pub const USDC_MINT_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+/// Mainnet USDC mint (Circle), 6 decimals. Both mints are
+/// accepted so the same program works on devnet now and mainnet
+/// later without a redeploy. A market vault is created against
+/// whichever mint the creator passes, and every later transfer
+/// checks the token account mint, so the two can never mix
+/// inside one market.
+pub const USDC_MINT_MAINNET: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+pub fn usdc_mint_devnet() -> Pubkey {
+    Pubkey::from_str(USDC_MINT_DEVNET).expect("devnet USDC mint is a valid pubkey")
+}
+
+pub fn usdc_mint_mainnet() -> Pubkey {
+    Pubkey::from_str(USDC_MINT_MAINNET).expect("mainnet USDC mint is a valid pubkey")
+}
+
+pub fn is_accepted_usdc_mint(mint: &Pubkey) -> bool {
+    *mint == usdc_mint_devnet() || *mint == usdc_mint_mainnet()
+}
+
+/// Keeper and house wallet: the only account allowed to init and
+/// fund the seed vault, resolve and void markets, and the wallet
+/// creator fees are paid to. Same wallet as Tier 1.
+pub const KEEPER_PUBKEY_STR: &str = "H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9";
+
+pub fn keeper_pubkey() -> Pubkey {
+    Pubkey::from_str(KEEPER_PUBKEY_STR).expect("keeper pubkey is a valid pubkey")
+}
+
+/// Bet limits per bet, USDC base units (6 decimals): 1 to 50
+/// USDC. Repeat bets are allowed, so these bound one bet, not
+/// one wallet's total.
+pub const MIN_BET_BASE: u64 = 1_000_000;
+pub const MAX_BET_BASE: u64 = 50_000_000;
+
+/// Pool fee taken at resolve, basis points of the whole pool:
+/// 200 total, 150 to the house, 50 to the creator. No fee on a
+/// void market.
+pub const HOUSE_FEE_BPS: u64 = 150;
+pub const CREATOR_FEE_BPS: u64 = 50;
+pub const BPS_DENOMINATOR: u64 = 10_000;
+
+/// Market status.
+pub const STATUS_OPEN: u8 = 0;
+pub const STATUS_RESOLVED: u8 = 1;
+pub const STATUS_VOID: u8 = 2;
+
+/// Bet side. Winning side 0 means not settled yet.
+pub const SIDE_NONE: u8 = 0;
+pub const SIDE_YES: u8 = 1;
+pub const SIDE_NO: u8 = 2;
+
+/// Market account, 220 bytes Borsh.
+///
+/// Offset table (all integers little endian):
+///   0    discriminator      [u8; 8]   "AGT2MKT\0"
+///   8    creator            Pubkey
+///   40   token_mint         Pubkey    the memecoin mint
+///   72   coingecko_id       [u8; 32]  zero padded CoinGecko id
+///   104  start_price_micro_usd  u64   live price at creation
+///   112  close_price_micro_usd  u64   0 until resolved
+///   120  created_ts         i64
+///   128  close_ts           i64       created_ts + config duration
+///   136  seed_base          u64       house seed, USDC base units
+///   144  yes_total          u64       includes the Yes seed half
+///   152  no_total           u64       includes the No seed half
+///   160  distributable_base u64       pool after fees, set at resolve
+///   168  resolved_ts        i64       0 until resolved or void
+///   176  market_id          u64
+///   184  status             u8        0 open, 1 resolved, 2 void
+///   185  winning_side       u8        0 none, 1 yes, 2 no
+///   186  bump               u8        market PDA bump
+///   187  vault_bump         u8        vault PDA bump
+///   188  reserved           [u8; 32]
+/// Total: 220.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Market {
+    pub discriminator: [u8; 8],
+    pub creator: Pubkey,
+    pub token_mint: Pubkey,
+    pub coingecko_id: [u8; 32],
+    pub start_price_micro_usd: u64,
+    pub close_price_micro_usd: u64,
+    pub created_ts: i64,
+    pub close_ts: i64,
+    pub seed_base: u64,
+    pub yes_total: u64,
+    pub no_total: u64,
+    pub distributable_base: u64,
+    pub resolved_ts: i64,
+    pub market_id: u64,
+    pub status: u8,
+    pub winning_side: u8,
+    pub bump: u8,
+    pub vault_bump: u8,
+    pub reserved: [u8; 32],
+}
+
+impl Market {
+    pub const DISCRIMINATOR: [u8; 8] = *b"AGT2MKT\0";
+
+    pub fn market_pda(program_id: &Pubkey, market_id: u64) -> (Pubkey, u8) {
+        Pubkey::find_program_address(
+            &[MARKET_SEED, &market_id.to_le_bytes()],
+            program_id,
+        )
+    }
+
+    pub fn vault_pda(program_id: &Pubkey, market: &Pubkey) -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[VAULT_SEED, market.as_ref()], program_id)
+    }
+
+    pub fn pool_base(&self) -> u64 {
+        self.yes_total.saturating_add(self.no_total)
+    }
+
+    pub fn winning_total(&self) -> u64 {
+        if self.winning_side == SIDE_YES {
+            self.yes_total
+        } else {
+            self.no_total
+        }
+    }
+}
+
+/// Position account, 104 bytes Borsh. One per bettor per market.
+/// Both sides can be non-zero: repeat bets and betting both
+/// sides are allowed. The house seed sits in a position owned by
+/// the house wallet, so it settles through the same claim maths
+/// as every bettor.
+///
+/// Offset table (all integers little endian):
+///   0    discriminator  [u8; 8]  "AGT2POS\0"
+///   8    bettor         Pubkey
+///   40   market         Pubkey
+///   72   yes_amount     u64
+///   80   no_amount      u64
+///   88   claimed        u8       0 or 1
+///   89   bump           u8       position PDA bump
+///   90   reserved       [u8; 14]
+/// Total: 104.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub discriminator: [u8; 8],
+    pub bettor: Pubkey,
+    pub market: Pubkey,
+    pub yes_amount: u64,
+    pub no_amount: u64,
+    pub claimed: u8,
+    pub bump: u8,
+    pub reserved: [u8; 14],
+}
+
+impl Position {
+    pub const DISCRIMINATOR: [u8; 8] = *b"AGT2POS\0";
+
+    pub fn new(bettor: Pubkey, market: Pubkey, bump: u8) -> Self {
+        Self {
+            discriminator: Self::DISCRIMINATOR,
+            bettor,
+            market,
+            yes_amount: 0,
+            no_amount: 0,
+            claimed: 0,
+            bump,
+            reserved: [0u8; 14],
+        }
+    }
+
+    pub fn position_pda(
+        program_id: &Pubkey,
+        market: &Pubkey,
+        bettor: &Pubkey,
+    ) -> (Pubkey, u8) {
+        Pubkey::find_program_address(
+            &[POSITION_SEED, market.as_ref(), bettor.as_ref()],
+            program_id,
+        )
+    }
+
+    pub fn amount_on(&self, side: u8) -> u64 {
+        if side == SIDE_YES {
+            self.yes_amount
+        } else {
+            self.no_amount
+        }
+    }
+}
+
+
+/// Config account, 97 bytes Borsh. One per program, PDA seeds
+/// ["t2config"]. Holds the creator fee, the house seed amount
+/// and the market duration so CreateMarket reads all three from
+/// chain state set by the admin, never from the caller and
+/// never from hardcoded constants that rot when the SOL price
+/// moves or testing needs a short market. The keeper updates
+/// the values through UpdateConfig as needed.
+///
+/// Offset table (all integers little endian):
+///   0    discriminator          [u8; 8]  "AGT2CFG\0"
+///   8    admin                  Pubkey   keeper wallet
+///   40   creator_fee_lamports   u64      SOL fee per creation
+///   48   seed_base              u64      house seed, USDC base
+///   56   duration_secs          i64      market length, seconds
+///   64   bump                   u8       config PDA bump
+///   65   reserved               [u8; 32]
+/// Total: 97.
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub discriminator: [u8; 8],
+    pub admin: Pubkey,
+    pub creator_fee_lamports: u64,
+    pub seed_base: u64,
+    pub duration_secs: i64,
+    pub bump: u8,
+    pub reserved: [u8; 32],
+}
+
+impl Config {
+    pub const DISCRIMINATOR: [u8; 8] = *b"AGT2CFG\0";
+
+    pub fn new(
+        admin: Pubkey,
+        creator_fee_lamports: u64,
+        seed_base: u64,
+        duration_secs: i64,
+        bump: u8,
+    ) -> Self {
+        Self {
+            discriminator: Self::DISCRIMINATOR,
+            admin,
+            creator_fee_lamports,
+            seed_base,
+            duration_secs,
+            bump,
+            reserved: [0u8; 32],
+        }
+    }
+
+    pub fn config_pda(program_id: &Pubkey) -> (Pubkey, u8) {
+        Pubkey::find_program_address(&[CONFIG_SEED], program_id)
+    }
+
+    /// Apply an admin update. A value of 0 keeps the current
+    /// value, same convention as the Tier 1 config, so the
+    /// keeper can move one value without restating the others.
+    /// Values can therefore never be set back to zero.
+    pub fn apply_update(
+        &mut self,
+        creator_fee_lamports: u64,
+        seed_base: u64,
+        duration_secs: i64,
+    ) {
+        if creator_fee_lamports != 0 {
+            self.creator_fee_lamports = creator_fee_lamports;
+        }
+        if seed_base != 0 {
+            self.seed_base = seed_base;
+        }
+        if duration_secs != 0 {
+            self.duration_secs = duration_secs;
+        }
+    }
+}
+
+/// Seed vault PDA. The token account lives at this address and
+/// is its own authority: the program signs for it with these
+/// seeds when it moves seed into a new market vault.
+pub fn seed_vault_pda(program_id: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[SEED_VAULT_SEED], program_id)
+}
+
+// Pool maths. Pure functions, unit tested below, no validator
+// needed. All amounts are USDC base units.
+
+/// Split the house seed half Yes, half No. An odd seed gives
+/// the extra base unit to Yes, so yes + no always equals the
+/// seed exactly.
+pub fn split_seed(seed_base: u64) -> (u64, u64) {
+    let no_half = seed_base / 2;
+    let yes_half = seed_base - no_half;
+    (yes_half, no_half)
+}
+
+/// Fees on the whole pool at resolve: house 150 bps, creator 50
+/// bps, both integer floor. Returns (house fee, creator fee,
+/// distributable). The floor dust stays in the distributable,
+/// so winners split pool minus the two fees exactly.
+pub fn pool_fees(pool_base: u64) -> (u64, u64, u64) {
+    let pool = pool_base as u128;
+    let house_fee = (pool * HOUSE_FEE_BPS as u128 / BPS_DENOMINATOR as u128) as u64;
+    let creator_fee = (pool * CREATOR_FEE_BPS as u128 / BPS_DENOMINATOR as u128) as u64;
+    let distributable = pool_base - house_fee - creator_fee;
+    (house_fee, creator_fee, distributable)
+}
+
+/// A winner's share of the distributable pool: their stake on
+/// the winning side over the winning side total, integer floor,
+/// u128 maths so big pools cannot overflow. Floor dust from all
+/// claims stays in the vault.
+pub fn winner_payout(
+    amount_on_winning_side: u64,
+    winning_total: u64,
+    distributable_base: u64,
+) -> u64 {
+    if amount_on_winning_side == 0 || winning_total == 0 {
+        return 0;
+    }
+    ((amount_on_winning_side as u128 * distributable_base as u128)
+        / winning_total as u128) as u64
+}
+
+/// Void refund: the whole stake back, both sides, no fee.
+pub fn void_refund(yes_amount: u64, no_amount: u64) -> Option<u64> {
+    yes_amount.checked_add(no_amount)
+}
+
+/// Winning side from prices: close above start means Yes wins,
+/// close at or below start means No wins. Equal counts as No:
+/// the price did not go up.
+pub fn winning_side(start_price_micro_usd: u64, close_price_micro_usd: u64) -> u8 {
+    if close_price_micro_usd > start_price_micro_usd {
+        SIDE_YES
+    } else {
+        SIDE_NO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn market_layout_size_is_220() {
+        let market = Market {
+            discriminator: Market::DISCRIMINATOR,
+            creator: Pubkey::default(),
+            token_mint: Pubkey::default(),
+            coingecko_id: [0u8; 32],
+            start_price_micro_usd: 0,
+            close_price_micro_usd: 0,
+            created_ts: 0,
+            close_ts: 0,
+            seed_base: 0,
+            yes_total: 0,
+            no_total: 0,
+            distributable_base: 0,
+            resolved_ts: 0,
+            market_id: 0,
+            status: 0,
+            winning_side: 0,
+            bump: 0,
+            vault_bump: 0,
+            reserved: [0u8; 32],
+        };
+        let bytes = borsh::to_vec(&market).unwrap();
+        assert_eq!(bytes.len(), MARKET_LEN);
+        // Spot check documented offsets.
+        assert_eq!(&bytes[0..8], b"AGT2MKT\0");
+    }
+
+    #[test]
+    fn position_layout_size_is_104() {
+        let position = Position::new(Pubkey::default(), Pubkey::default(), 255);
+        let bytes = borsh::to_vec(&position).unwrap();
+        assert_eq!(bytes.len(), POSITION_LEN);
+        assert_eq!(&bytes[0..8], b"AGT2POS\0");
+        assert_eq!(bytes[89], 255);
+    }
+
+    #[test]
+    fn config_layout_size_is_97() {
+        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254);
+        let bytes = borsh::to_vec(&config).unwrap();
+        assert_eq!(bytes.len(), CONFIG_LEN);
+        assert_eq!(&bytes[0..8], b"AGT2CFG\0");
+        // Spot check documented offsets.
+        assert_eq!(
+            u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            1_000_000_000
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            57_600_000
+        );
+        assert_eq!(
+            i64::from_le_bytes(bytes[56..64].try_into().unwrap()),
+            86_400
+        );
+        assert_eq!(bytes[64], 254);
+    }
+
+    #[test]
+    fn config_update_zero_keeps_current_values() {
+        let mut config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_000, 86_400, 254);
+        // Both zero: nothing moves.
+        config.apply_update(0, 0, 0);
+        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
+        assert_eq!(config.seed_base, 57_600_000);
+        assert_eq!(config.duration_secs, 86_400);
+        // Zeros keep current values: only named values move.
+        config.apply_update(0, 60_000_000, 0);
+        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
+        assert_eq!(config.seed_base, 60_000_000);
+        assert_eq!(config.duration_secs, 86_400);
+        config.apply_update(900_000_000, 0, 180);
+        assert_eq!(config.creator_fee_lamports, 900_000_000);
+        assert_eq!(config.seed_base, 60_000_000);
+        assert_eq!(config.duration_secs, 180);
+    }
+
+    #[test]
+    fn create_uses_config_amounts() {
+        // The amounts CreateMarket moves come from config alone:
+        // the fee transfer is config.creator_fee_lamports and
+        // the seed moved and split is config.seed_base. There
+        // is no caller supplied amount left to influence either.
+        let config = Config::new(Pubkey::default(), 1_000_000_000, 57_600_001, 86_400, 254);
+        assert_eq!(config.creator_fee_lamports, 1_000_000_000);
+        let (yes_half, no_half) = split_seed(config.seed_base);
+        assert_eq!((yes_half, no_half), (28_800_001, 28_800_000));
+        assert_eq!(yes_half + no_half, config.seed_base);
+        assert_eq!(config.duration_secs, 86_400);
+    }
+
+    #[test]
+    fn seed_split_even_and_odd() {
+        assert_eq!(split_seed(50_000_000), (25_000_000, 25_000_000));
+        // Odd seed: extra base unit to Yes, sum exact.
+        assert_eq!(split_seed(57_600_001), (28_800_001, 28_800_000));
+        assert_eq!(split_seed(1), (1, 0));
+    }
+
+    #[test]
+    fn fee_split_on_round_pool() {
+        // Pool 170 USDC: house 1.5 percent = 2.55, creator 0.5
+        // percent = 0.85, distributable 166.60.
+        let (house, creator, distributable) = pool_fees(170_000_000);
+        assert_eq!(house, 2_550_000);
+        assert_eq!(creator, 850_000);
+        assert_eq!(distributable, 166_600_000);
+    }
+
+    #[test]
+    fn fee_split_floors_and_keeps_dust_for_winners() {
+        // Pool of 1 base unit: both fees floor to 0.
+        assert_eq!(pool_fees(1), (0, 0, 1));
+        // Pool 9999: house floor(149.985) = 149, creator
+        // floor(49.995) = 49, rest to winners.
+        let (house, creator, distributable) = pool_fees(9_999);
+        assert_eq!(house, 149);
+        assert_eq!(creator, 49);
+        assert_eq!(house + creator + distributable, 9_999);
+    }
+
+    #[test]
+    fn winner_share_including_house_seed() {
+        // Seed 50 (25/25), bettors add 100 Yes and 20 No.
+        // Pool 170, distributable 166.60, Yes total 125.
+        // A 100 USDC Yes bettor takes 100/125 of 166.60.
+        assert_eq!(
+            winner_payout(100_000_000, 125_000_000, 166_600_000),
+            133_280_000
+        );
+        // The house seed position claims the same way: its 25
+        // Yes takes 25/125 of 166.60 = 33.32 back on 50 seeded.
+        assert_eq!(
+            winner_payout(25_000_000, 125_000_000, 166_600_000),
+            33_320_000
+        );
+        // If No wins instead, No total is 45 and the house 25
+        // No takes 25/45 of 166.60.
+        assert_eq!(
+            winner_payout(25_000_000, 45_000_000, 166_600_000),
+            92_555_555
+        );
+    }
+
+    #[test]
+    fn winner_share_edges() {
+        assert_eq!(winner_payout(0, 100, 100), 0);
+        assert_eq!(winner_payout(100, 0, 100), 0);
+        // Sole winner takes the whole distributable.
+        assert_eq!(winner_payout(7, 7, 123_456), 123_456);
+    }
+
+    #[test]
+    fn void_refund_returns_both_sides() {
+        assert_eq!(void_refund(10_000_000, 5_000_000), Some(15_000_000));
+        assert_eq!(void_refund(0, 0), Some(0));
+        assert_eq!(void_refund(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn equal_price_is_no() {
+        assert_eq!(winning_side(100, 101), SIDE_YES);
+        assert_eq!(winning_side(100, 100), SIDE_NO);
+        assert_eq!(winning_side(100, 99), SIDE_NO);
+    }
+}

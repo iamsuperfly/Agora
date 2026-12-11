@@ -1,0 +1,547 @@
+// Tier 2 memecoin markets, 11 Dec 2026. User-created pool
+// markets on a second program, separate from Tier 1. The rules
+// are fixed: will the price go up or down in 24 hours, Yes up,
+// No down, starting price is the live price at creation. The
+// creator pastes a contract address, Agora checks the token,
+// the creator signs and pays the fee held in the program config
+// (1 SOL), and the house seeds the pool half Yes half No from
+// the seed vault. Bets are 1 to 50 USDC, repeat bets and both
+// sides allowed, no multi, no cash out. Winners split the pool
+// after a 2 percent fee, 1.5 percent to Agora and 0.5 percent
+// to the creator. One live market per token, max 3 live created
+// markets per wallet, both checked by the API before creation
+// and the creator block enforced on chain at bet time.
+//
+// Program AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL, devnet.
+// Instruction discriminants and account order mirror
+// program-tier2/src/instructions.rs: CreateMarket 2, PlaceBet 3,
+// Claim 5. Account layouts mirror program-tier2/src/state.rs,
+// offsets documented there and repeated at each decoder below.
+import {
+  Connection,
+  PublicKey,
+  SystemProgram,
+  SYSVAR_RENT_PUBKEY,
+  TransactionInstruction,
+} from '@solana/web3.js';
+import {
+  TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountInstruction,
+  getAssociatedTokenAddress,
+} from '@solana/spl-token';
+import { KEEPER_PUBKEY, RPC_ENDPOINTS, USDC_MINT_DEVNET, connection as makeConnection } from './solana';
+
+export const TIER2_PROGRAM_ID = new PublicKey(
+  'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL',
+);
+export const TIER2_SIDE_YES = 1;
+export const TIER2_SIDE_NO = 2;
+export const TIER2_MIN_BET_USDC = 1;
+export const TIER2_MAX_BET_USDC = 50;
+// Display values. The program reads the real fee and seed from
+// its config account on chain, so these only label the page.
+export const TIER2_CREATOR_FEE_SOL = 1;
+export const TIER2_SEED_USDC = 57;
+export const TIER2_FEE_BPS = 200;
+
+export function tier2ConfigPda(): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([Buffer.from('t2config')], TIER2_PROGRAM_ID);
+}
+
+export function tier2SeedVaultPda(): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([Buffer.from('t2seedvault')], TIER2_PROGRAM_ID);
+}
+
+export function tier2MarketPda(marketId: bigint): [PublicKey, number] {
+  const idBytes = new Uint8Array(8);
+  new DataView(idBytes.buffer).setBigUint64(0, marketId, true);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('t2market'), idBytes],
+    TIER2_PROGRAM_ID,
+  );
+}
+
+export function tier2VaultPda(market: PublicKey): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('t2vault'), market.toBuffer()],
+    TIER2_PROGRAM_ID,
+  );
+}
+
+export function tier2PositionPda(
+  market: PublicKey,
+  bettor: PublicKey,
+): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('t2position'), market.toBuffer(), bettor.toBuffer()],
+    TIER2_PROGRAM_ID,
+  );
+}
+
+function borshU64(v: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, v, true);
+  return out;
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
+  // Borsh enum discriminant is 1 byte, same as Tier 1.
+  return Buffer.from(concat(new Uint8Array([discriminant]), ...parts));
+}
+
+// CreateMarket, discriminant 2. Accounts in program order:
+// creator (signer, payer), house wallet (fee destination),
+// config PDA, market PDA, market vault PDA, house position PDA,
+// seed vault PDA, USDC mint, token program, system program,
+// rent. The fee and seed amounts are not arguments: the program
+// reads both from the config account, so the caller cannot
+// change either one.
+export function tier2CreateMarketIx(
+  creator: PublicKey,
+  marketId: bigint,
+  tokenMint: PublicKey,
+  coingeckoId: string,
+  startPriceMicroUsd: bigint,
+): TransactionInstruction {
+  const [config] = tier2ConfigPda();
+  const [market] = tier2MarketPda(marketId);
+  const [vault] = tier2VaultPda(market);
+  const [housePosition] = tier2PositionPda(market, KEEPER_PUBKEY);
+  const [seedVault] = tier2SeedVaultPda();
+  const coingeckoIdBytes = new Uint8Array(32);
+  coingeckoIdBytes.set(new TextEncoder().encode(coingeckoId).slice(0, 32));
+  return new TransactionInstruction({
+    programId: TIER2_PROGRAM_ID,
+    keys: [
+      { pubkey: creator, isSigner: true, isWritable: true },
+      { pubkey: KEEPER_PUBKEY, isSigner: false, isWritable: true },
+      { pubkey: config, isSigner: false, isWritable: false },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: housePosition, isSigner: false, isWritable: true },
+      { pubkey: seedVault, isSigner: false, isWritable: true },
+      { pubkey: USDC_MINT_DEVNET, isSigner: false, isWritable: false },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(
+      2,
+      borshU64(marketId),
+      tokenMint.toBuffer(),
+      coingeckoIdBytes,
+      borshU64(startPriceMicroUsd),
+    ),
+  });
+}
+
+// PlaceBet, discriminant 3. Accounts: bettor (signer, payer for
+// a new position), market PDA, position PDA, bettor token
+// account, market vault PDA, token program, system program,
+// rent. Side 1 Yes, 2 No. Amount in USDC base units.
+export async function tier2PlaceBetIx(
+  bettor: PublicKey,
+  market: PublicKey,
+  side: number,
+  amountBaseUnits: bigint,
+): Promise<TransactionInstruction> {
+  const [position] = tier2PositionPda(market, bettor);
+  const [vault] = tier2VaultPda(market);
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: TIER2_PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: position, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(3, new Uint8Array([side]), borshU64(amountBaseUnits)),
+  });
+}
+
+// Claim, discriminant 5, no args. Accounts: bettor (signer),
+// market PDA, position PDA, market vault PDA, destination token
+// account, token program. Pays a winner share on a resolved
+// market, or the full stake back on a void market.
+export async function tier2ClaimIx(
+  bettor: PublicKey,
+  market: PublicKey,
+): Promise<TransactionInstruction> {
+  const [position] = tier2PositionPda(market, bettor);
+  const [vault] = tier2VaultPda(market);
+  const bettorAta = await getAssociatedTokenAddress(USDC_MINT_DEVNET, bettor);
+  return new TransactionInstruction({
+    programId: TIER2_PROGRAM_ID,
+    keys: [
+      { pubkey: bettor, isSigner: true, isWritable: true },
+      { pubkey: market, isSigner: false, isWritable: true },
+      { pubkey: position, isSigner: false, isWritable: true },
+      { pubkey: vault, isSigner: false, isWritable: true },
+      { pubkey: bettorAta, isSigner: false, isWritable: true },
+      { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: instructionData(5),
+  });
+}
+
+// The creator fee at resolve is paid to the creator USDC token
+// account, and a claim pays to the bettor token account. If that
+// account does not exist yet, create it in the same transaction
+// so resolve and claim never fail on a missing account. Returns
+// null when the account already exists.
+export async function tier2EnsureUsdcAtaIx(
+  conn: Connection,
+  payer: PublicKey,
+  owner: PublicKey,
+): Promise<TransactionInstruction | null> {
+  const ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, owner);
+  const info = await conn.getAccountInfo(ata).catch(() => null);
+  if (info) return null;
+  return createAssociatedTokenAccountInstruction(payer, ata, owner, USDC_MINT_DEVNET);
+}
+
+export interface Tier2MarketState {
+  address: PublicKey;
+  creator: PublicKey;
+  tokenMint: PublicKey;
+  coingeckoId: string;
+  startPriceMicroUsd: bigint;
+  closePriceMicroUsd: bigint;
+  createdTs: number;
+  closeTs: number;
+  seedBase: bigint;
+  yesTotal: bigint;
+  noTotal: bigint;
+  distributableBase: bigint;
+  resolvedTs: number;
+  marketId: bigint;
+  status: number;
+  winningSide: number;
+}
+
+// Market account, 220 bytes. Offsets from state.rs: creator 8,
+// token mint 40, coingecko id 72 (32 bytes), start price 104,
+// close price 112, created 120, close 128, seed 136, yes total
+// 144, no total 152, distributable 160, resolved 168, market id
+// 176, status 184, winning side 185. Status 0 open, 1 resolved,
+// 2 void. Winning side 0 none, 1 Yes, 2 No.
+export function decodeTier2Market(address: PublicKey, data: Uint8Array): Tier2MarketState {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    address,
+    creator: new PublicKey(data.slice(8, 40)),
+    tokenMint: new PublicKey(data.slice(40, 72)),
+    coingeckoId: new TextDecoder().decode(data.slice(72, 104)).replace(/\0+$/, ''),
+    startPriceMicroUsd: d.getBigUint64(104, true),
+    closePriceMicroUsd: d.getBigUint64(112, true),
+    createdTs: Number(d.getBigInt64(120, true)),
+    closeTs: Number(d.getBigInt64(128, true)),
+    seedBase: d.getBigUint64(136, true),
+    yesTotal: d.getBigUint64(144, true),
+    noTotal: d.getBigUint64(152, true),
+    distributableBase: d.getBigUint64(160, true),
+    resolvedTs: Number(d.getBigInt64(168, true)),
+    marketId: d.getBigUint64(176, true),
+    status: data[184],
+    winningSide: data[185],
+  };
+}
+
+export interface Tier2PositionState {
+  bettor: PublicKey;
+  market: PublicKey;
+  yesAmount: bigint;
+  noAmount: bigint;
+  claimed: boolean;
+}
+
+// Position account, 104 bytes. Offsets from state.rs: bettor 8,
+// market 40, yes amount 72, no amount 80, claimed 88.
+export function decodeTier2Position(data: Uint8Array): Tier2PositionState {
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    bettor: new PublicKey(data.slice(8, 40)),
+    market: new PublicKey(data.slice(40, 72)),
+    yesAmount: d.getBigUint64(72, true),
+    noAmount: d.getBigUint64(80, true),
+    claimed: data[88] !== 0,
+  };
+}
+
+// Batched account read with the same endpoint fallback as the
+// Tier 1 row markets: the /api/rpc proxy first, the public
+// devnet RPC second, because the proxy allowlist has no
+// getMultipleAccountsInfo. Null per address means not read.
+export async function fetchTier2Accounts(
+  addresses: PublicKey[],
+): Promise<({ data: Uint8Array } | null)[] | null> {
+  if (addresses.length === 0) return [];
+  for (const url of RPC_ENDPOINTS) {
+    try {
+      const endpointConn = makeConnection(url);
+      const infos = await Promise.race([
+        endpointConn.getMultipleAccountsInfo(addresses),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('request timed out')), 8_000),
+        ),
+      ]);
+      return infos.map((info) => (info ? { data: new Uint8Array(info.data) } : null));
+    } catch {
+      // Try the next endpoint.
+    }
+  }
+  return null;
+}
+
+// Pool maths, same as the program: fees floor at resolve, the
+// distributable is the pool minus both fees, a winner takes
+// their stake over the winning side total of the distributable.
+// The preview adds the new stake to the pool and to its side
+// first, because the bet itself moves the split.
+export function tier2PayoutPreviewUsdc(
+  stakeUsdc: number,
+  sideTotalUsdc: number,
+  poolUsdc: number,
+): number {
+  if (!(stakeUsdc > 0) || sideTotalUsdc < 0 || poolUsdc < 0) return 0;
+  const poolAfter = poolUsdc + stakeUsdc;
+  const distributable = poolAfter - Math.floor((poolAfter * 1_000_000 * 150) / 10_000) / 1_000_000
+    - Math.floor((poolAfter * 1_000_000 * 50) / 10_000) / 1_000_000;
+  return (stakeUsdc / (sideTotalUsdc + stakeUsdc)) * distributable;
+}
+
+export function tier2ClaimableUsdc(
+  market: Tier2MarketState,
+  position: Tier2PositionState,
+): number {
+  if (position.claimed) return 0;
+  if (market.status === 2) {
+    return Number(position.yesAmount + position.noAmount) / 1_000_000;
+  }
+  if (market.status !== 1) return 0;
+  const mine = market.winningSide === TIER2_SIDE_YES ? position.yesAmount : position.noAmount;
+  const total = market.winningSide === TIER2_SIDE_YES ? market.yesTotal : market.noTotal;
+  if (mine === 0n || total === 0n) return 0;
+  return Number((mine * market.distributableBase) / total) / 1_000_000;
+}
+
+// API contract, built in parallel with this section. The check
+// runs every token rule server side: CoinGecko listed, liquidity
+// at least 50,000, 24h volume at least 10,000, GT score at least
+// 60, mint and freeze authority revoked, one live market per
+// token, max 3 live created per wallet. Reasons come back in
+// plain words and are shown as written.
+export interface Tier2CheckToken {
+  mint: string;
+  coingeckoId: string;
+  name: string;
+  symbol: string;
+  image: string | null;
+  priceUsd: number;
+  liquidityUsd: number;
+  volume24hUsd: number;
+  gtScore: number;
+  mintAuthorityRevoked: boolean;
+  freezeAuthorityRevoked: boolean;
+}
+
+export interface Tier2CheckResult {
+  ok: boolean;
+  reasons: string[];
+  token: Tier2CheckToken | null;
+  liveMarket: { marketId: number; address: string; closeTs: number } | null;
+  creatorLiveCount: number | null;
+}
+
+export async function tier2CheckToken(
+  mint: string,
+  creator?: string,
+): Promise<Tier2CheckResult> {
+  const res = await fetch('/api/tier2-check', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(creator ? { mint, creator } : { mint }),
+  });
+  if (!res.ok) throw new Error('The token check could not run, try again.');
+  const data = await res.json();
+  return {
+    ok: data.ok === true,
+    reasons: Array.isArray(data.reasons) ? data.reasons.map(String) : [],
+    token: data.token ?? null,
+    liveMarket: data.liveMarket ?? null,
+    creatorLiveCount: typeof data.creatorLiveCount === 'number' ? data.creatorLiveCount : null,
+  };
+}
+
+export interface Tier2MarketListing {
+  marketId: number;
+  address: string;
+  mint: string;
+  coingeckoId: string;
+  name: string;
+  symbol: string;
+  image: string | null;
+  creator: string;
+  startPriceUsd: number;
+  closeTs: number;
+  status: number;
+  winningSide: number;
+  closePriceUsd: number | null;
+}
+
+function normalizeStatus(value: unknown): number {
+  if (typeof value === 'number') return value;
+  const text = String(value ?? '').toLowerCase();
+  if (text === 'resolved' || text === 'settled') return 1;
+  if (text === 'void' || text === 'voided') return 2;
+  return 0;
+}
+
+export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
+  const res = await fetch('/api/tier2-markets');
+  if (!res.ok) throw new Error('Memecoin markets are unavailable right now, retrying.');
+  const data = await res.json();
+  const rows = Array.isArray(data)
+    ? data
+    : [...(Array.isArray(data?.live) ? data.live : []), ...(Array.isArray(data?.recentlyClosed) ? data.recentlyClosed : [])];
+  return rows.map((row: Record<string, unknown>) => ({
+    marketId: Number(row.marketId),
+    address: String(row.address ?? ''),
+    mint: String(row.mint ?? ''),
+    coingeckoId: String(row.coingeckoId ?? ''),
+    name: String(row.name ?? ''),
+    symbol: String(row.symbol ?? ''),
+    image: typeof row.image === 'string' && row.image ? row.image : null,
+    creator: String(row.creator ?? ''),
+    startPriceUsd: Number(row.startPriceUsd ?? 0),
+    closeTs: Number(row.closeTs ?? 0),
+    status: normalizeStatus(row.status),
+    winningSide: Number(row.winningSide ?? 0),
+    closePriceUsd: typeof row.closePriceUsd === 'number' ? row.closePriceUsd : null,
+  })).filter((row: Tier2MarketListing) => row.address.length > 0);
+}
+
+// Record a created market after the create transaction
+// confirms, so the list, the one-live-market check and the
+// keeper all see it. The full listing is sent, the server keeps
+// what it needs.
+export async function tier2RecordMarket(record: {
+  marketId: number;
+  address: string;
+  mint: string;
+  coingeckoId: string;
+  name: string;
+  symbol: string;
+  image: string | null;
+  creator: string;
+  startPriceUsd: number;
+  closeTs: number;
+  signature: string;
+}): Promise<void> {
+  const res = await fetch('/api/tier2-markets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...record, createTx: record.signature }),
+  });
+  if (!res.ok) throw new Error('record failed');
+}
+
+// Live prices for the listed tokens, through the same
+// /api/coingecko proxy the Tier 1 prices use, so the key stays
+// server side. One call for every CoinGecko id on the list.
+// last_updated_at drives the price age line, same trust UI as
+// Tier 1. A missing price shows as unavailable, never a guess.
+export async function tier2FetchLivePrices(
+  coingeckoIds: string[],
+): Promise<Record<string, { priceUsd: number; updatedAt: number } | null>> {
+  const out: Record<string, { priceUsd: number; updatedAt: number } | null> = {};
+  const ids = [...new Set(coingeckoIds.filter(Boolean))];
+  for (const id of ids) out[id] = null;
+  if (ids.length === 0) return out;
+  try {
+    const res = await fetch(
+      `/api/coingecko?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`,
+    );
+    if (!res.ok) return out;
+    const data = await res.json();
+    for (const id of ids) {
+      const entry = data?.[id];
+      const price = entry?.usd;
+      if (typeof price === 'number' && price > 0) {
+        out[id] = {
+          priceUsd: price,
+          updatedAt: typeof entry.last_updated_at === 'number'
+            ? entry.last_updated_at
+            : Math.floor(Date.now() / 1000),
+        };
+      }
+    }
+  } catch {
+    // Prices stay unavailable, the rows still show pools.
+  }
+  return out;
+}
+
+// Plain language for a failed Tier 2 transaction. Program error
+// codes from program-tier2/src/errors.rs: 2 market not open, 3
+// market closed for betting, 4 bet too small, 5 bet too large,
+// 6 creator cannot bet, 7 already claimed, 8 nothing to claim.
+export function tier2PlainTxError(err: unknown): string {
+  const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
+  if (/Custom: 6|0x6\b|CreatorCannotBet/i.test(text)) {
+    return 'You created this market, so you cannot bet on it.';
+  }
+  if (/Custom: 3|0x3\b|MarketClosedForBetting/i.test(text)) {
+    return 'This market has closed for betting.';
+  }
+  if (/Custom: 2|0x2\b|MarketNotOpen/i.test(text)) {
+    return 'This market is not open any more.';
+  }
+  if (/Custom: 4|0x4\b|BetTooSmall/i.test(text)) {
+    return `The smallest bet is ${TIER2_MIN_BET_USDC} USDC.`;
+  }
+  if (/Custom: 5|0x5\b|BetTooLarge/i.test(text)) {
+    return `The biggest bet is ${TIER2_MAX_BET_USDC} USDC.`;
+  }
+  if (/Custom: 7|0x7\b|AlreadyClaimed/i.test(text)) {
+    return 'That payout was already claimed.';
+  }
+  if (/Custom: 8|0x8\b|NothingToClaim/i.test(text)) {
+    return 'There is nothing to claim on this market.';
+  }
+  if (/insufficient funds|insufficient lamports/i.test(text)) {
+    return 'Not enough in your wallet for that. Check your SOL and USDC, then try again.';
+  }
+  if (/user rejected|rejected the request/i.test(text)) {
+    return 'You cancelled it in your wallet.';
+  }
+  if (/simulation failed/i.test(text)) {
+    return 'The chain refused it. Check the amount and try again.';
+  }
+  return '';
+}
+
+export function formatTokenPriceUsd(price: number): string {
+  if (!(price > 0)) return 'Price unavailable';
+  if (price >= 1) {
+    return `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+  }
+  // Memecoin prices sit far below a cent, two decimals would
+  // read as $0.00. Show up to 8 significant decimals instead.
+  return `$${price.toLocaleString(undefined, { maximumFractionDigits: 8 })}`;
+}

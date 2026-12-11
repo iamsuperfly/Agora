@@ -1,0 +1,20 @@
+[package]
+name = "agora-tier2"
+version = "0.1.0"
+edition = "2021"
+description = "User-created winner-takes-all pool markets on Solana devnet, settled on the CoinGecko price at close by the keeper"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+# Standalone crate, not part of the agora workspace above it.
+[workspace]
+
+[dependencies]
+solana-program = "1.18"
+spl-token = { version = "4.0", features = ["no-entrypoint"] }
+borsh = "0.10"
+
+[dev-dependencies]
+solana-program = "1.18"

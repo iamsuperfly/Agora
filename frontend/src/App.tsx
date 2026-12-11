@@ -77,6 +77,7 @@ import {
   type SentimentSample,
 } from './lib/sentiment';
 import { AGORA_LOGO_URL } from './lib/logo';
+import Tier2 from './Tier2';
 import {
   fetchMyBets,
   fetchMyMultiBets,
@@ -352,7 +353,7 @@ export default function App() {
   // Serious SportyBet layout, 8 Dec 2026: Crypto and Stocks tabs
   // across the top, a market list in the centre, and a sticky
   // bet slip on the right, with Cash Out and My Bets tabs below it.
-  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks'>('crypto');
+  const [assetClass, setAssetClass] = useState<'crypto' | 'stocks' | 'memecoins'>('crypto');
   // The slip is one panel now, always visible, so the tabs below
   // it only switch Cash Out and My Bets. One pick on the slip
   // places as a single bet, two or more place as one slip.
@@ -856,6 +857,7 @@ export default function App() {
   useEffect(() => {
     let stop = false;
     const load = async () => {
+      if (assetClass === 'memecoins') return;
       setTierLoading(true);
       try {
         if (assetClass === 'crypto') {
@@ -899,7 +901,7 @@ export default function App() {
   useEffect(() => {
     if (assetClass === 'crypto') {
       if (tierStocks.some((r) => r.symbol === asset)) setAsset('SOL');
-    } else if (tierStocks.length > 0) {
+    } else if (assetClass === 'stocks' && tierStocks.length > 0) {
       if (tierCrypto.some((r) => r.symbol === asset)) setAsset(tierStocks[0].symbol);
     }
   }, [assetClass, asset, tierCrypto, tierStocks]);
@@ -3827,10 +3829,12 @@ export default function App() {
       <nav className="assetbar" aria-label="Asset class and market time">
         <button type="button" className={`asset-tab${assetClass === 'crypto' ? ' active' : ''}`} onClick={() => setAssetClass('crypto')}>Crypto</button>
         <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => setAssetClass('stocks')}>Stocks</button>
+        <button type="button" className={`asset-tab${assetClass === 'memecoins' ? ' active' : ''}`} onClick={() => setAssetClass('memecoins')}>Memecoin markets</button>
         <span className="spacer" />
-        {assetSeries.map((s, i) => (
+        {assetClass !== 'memecoins' && assetSeries.map((s, i) => (
           <button key={s.label} type="button" className={`duration-tab${i === duration ? ' active' : ''}`} onClick={() => setDuration(i)}>{s.label}</button>
         ))}
+        {assetClass !== 'memecoins' && (
         <span className="live-line">
           {livePrice ? <>LIVE {asset} ${livePrice.priceUsd.toFixed(2)}{pctText ? <> <span className={pctClass} title="24h change">{pctText}</span></> : null} via {livePrice.source}{(() => {
             const age = postedAgeSecs(asset);
@@ -3838,11 +3842,21 @@ export default function App() {
             return <> · <span className={`price-age ${fresh ? 'fresh' : 'stale'}`}>{age === null ? 'price age unknown' : `updated ${formatPriceAge(age)} ago`}</span></>;
           })()}</> : (priceError || 'Loading live price')}
         </span>
+        )}
       </nav>
 
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
 
+      {assetClass === 'memecoins' ? (
+        <Tier2
+          connection={connection}
+          publicKey={publicKey}
+          sendTransaction={sendTransaction}
+          onNeedWallet={() => setWalletModalVisible(true)}
+        />
+      ) : (
+      <>
       {sharedBetMissing && (
         <section className="card" id="shared">
           <h2>Shared bet</h2>
@@ -4276,6 +4290,8 @@ export default function App() {
           </div>
         </aside>
       </main>
+      </>
+      )}
 
       <footer>
         <div className="footer-inner">

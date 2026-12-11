@@ -202,3 +202,34 @@ footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; }
   font-size: 13px;
   font-weight: 800;
 }
+
+/* Tier 2 memecoin markets, 11 Dec 2026. Same colours and flat
+   borders as Tier 1, no gradients. Rows reuse .market-row, with
+   a pool totals cell and a bet panel under the row. */
+.t2-section { margin-top: 16px; }
+.t2-market { border-bottom: 1px solid #ddd; }
+.t2-market:last-child { border-bottom: 0; }
+.t2-market .market-row { border-bottom: 0; }
+.t2-name { display: flex; align-items: center; gap: 10px; }
+.t2-name img { display: block; width: 28px; height: 28px; border-radius: 50%; }
+.t2-name strong { display: block; font-size: 14px; }
+.t2-name span span { font-size: 12px; color: #666; }
+.t2-start { display: block; margin-top: 2px; font-size: 11px; font-weight: 400; color: #666; }
+.t2-pools { display: flex; flex-direction: column; gap: 2px; font-size: 13px; text-align: right; white-space: nowrap; }
+.t2-closed-note { font-size: 13px; color: #333; text-align: right; }
+.t2-bet-panel, .t2-position { padding: 0 12px 12px; font-size: 14px; }
+.t2-bet-panel label { display: block; font-size: 12px; margin: 0 0 4px; text-transform: uppercase; letter-spacing: 0.06em; color: #333; }
+.t2-bet-panel input { border: 1px solid #050505; padding: 10px; font-size: 14px; background: #fff; color: #050505; border-radius: 0; }
+.t2-bet-panel p, .t2-position p { margin: 8px 0 0; line-height: 1.5; }
+.t2-token-img { vertical-align: middle; margin-right: 8px; border-radius: 50%; }
+@media (max-width: 560px) {
+  .t2-row {
+    grid-template-areas:
+      "question question"
+      "name price"
+      "pools pools"
+      "yes no";
+  }
+  .t2-pools { grid-area: pools; flex-direction: row; justify-content: space-between; text-align: left; }
+  .t2-closed-note { grid-area: pools; text-align: left; }
+}
