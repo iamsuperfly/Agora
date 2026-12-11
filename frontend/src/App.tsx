@@ -3739,8 +3739,8 @@ export default function App() {
   );
 
   // /profile is a profile-only page: header with the wallet connect
-  // button, a Go home button, then Your profile and My bets.
-  // Nothing else from the betting page is shown.
+  // button, then Your profile and My bets. Nothing else from the
+  // betting page is shown. Home is the header logo and bottom nav.
   if (isProfilePage) {
     return (
       <div className="page">
@@ -3750,7 +3750,6 @@ export default function App() {
         </header>
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
-        <p style={{ marginTop: 16 }}><button className="btn" type="button" onClick={() => window.location.assign('/')}>Go home</button></p>
         {profileSection}
         <CreatorMarkets publicKey={publicKey} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
         {myBetsSection}
