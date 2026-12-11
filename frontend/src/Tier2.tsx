@@ -829,7 +829,23 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           price go up or down? Yes is up, No is down. Bets are{' '}
           {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
         </p>
-        {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
+        {loading && listings.length === 0 && (
+          <>
+            <p className="market-note">Loading memecoin markets...</p>
+            {[0, 1].map((i) => (
+              <div key={i} className="t2-market" aria-hidden="true">
+                <div className="market-row t2-row">
+                  <p className="market-question">Loading market...</p>
+                  <div className="market-name t2-name"><span><strong>Loading</strong><span>token</span></span></div>
+                  <div className="market-price">--</div>
+                  <div className="t2-pools"><span>Yes pool loading</span><span>No pool loading</span></div>
+                  <button type="button" disabled className="odds-btn yes stale">Yes</button>
+                  <button type="button" disabled className="odds-btn no stale">No</button>
+                </div>
+              </div>
+            ))}
+          </>
+        )}
         {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
         {!loading && !listError && liveGroups.length === 0 && (
           <p className="market-note">No live series yet. Create the first one above.</p>

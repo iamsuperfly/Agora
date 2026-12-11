@@ -4016,7 +4016,18 @@ export default function App() {
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
         <p className="market-note">{displayQuestion} Closes {formatCloseTime(displayCloseTs)}, in {formatTimeLeft(timeLeft)}.</p>
         {tierLoading && tierRows.length === 0 && (
-          <p className="market-note">Loading top list from CoinGecko...</p>
+          <>
+            <p className="market-note">Loading top list from CoinGecko...</p>
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div key={i} className="market-row" aria-hidden="true">
+                <div className="market-name"><strong>Loading</strong><span>market</span></div>
+                <div className="market-price">--</div>
+                <div className="market-change" />
+                <button type="button" disabled className="odds-btn yes stale">Yes</button>
+                <button type="button" disabled className="odds-btn no stale">No</button>
+              </div>
+            ))}
+          </>
         )}
         {tierError && tierRows.length === 0 && (
           <p className="market-note">{tierError}</p>
@@ -4074,12 +4085,13 @@ export default function App() {
                 })()}
               </div>
               <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}% 24h`}</div>
-              {odds ? (
-                <>
-                  <button type="button" disabled={!!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
-                  <button type="button" disabled={!!busy || rowStaleNo} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : `No ${formatOdds(odds.no)}`}</button>
-                </>
-              ) : null}
+              {/* Buttons render with the row, 11 Dec 2026: odds
+                  need the live price and the on-chain market read,
+                  which can lag the row. Show plain disabled Yes
+                  and No buttons straight away, odds fill in when
+                  ready, never a blank gap where buttons belong. */}
+              <button type="button" disabled={!!busy || rowStaleYes || !odds} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : !odds ? 'Odds loading' : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : odds ? `Yes ${formatOdds(odds.yes)}` : 'Yes'}</button>
+              <button type="button" disabled={!!busy || rowStaleNo || !odds} title={rowStaleNo ? `Too many bets already on No for ${row.symbol}` : !odds ? 'Odds loading' : undefined} className={`odds-btn no${rowInSlipNo ? ' selected' : ''}${rowStaleNo || !odds ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_NO); }}>{rowStaleNo ? 'No full' : odds ? `No ${formatOdds(odds.no)}` : 'No'}</button>
             </div>
           );
         })}
