@@ -129,9 +129,9 @@ input, select { font-family: inherit; }
 .bets-filter-option:last-child { border-bottom: 0; }
 .bets-filter-option.selected { background: #ffd400; color: #000; }
 /* Footer matches Gerda, 11 Dec 2026: full width of the page
-   container, yellow top border, signature and links on one
-   top row over a hairline, giant faded AGORA, then the
-   centred powered line. */
+   container, yellow top border, signature on one top row
+   over a hairline, giant faded AGORA, then the centred
+   powered line. */
 footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; margin: 56px -16px 0; overflow: hidden; }
 .footer-inner { max-width: 1240px; margin: 0 auto; padding: 0 20px; }
 .footer-top { display: flex; justify-content: space-between; align-items: center; gap: 16px 32px; flex-wrap: wrap; padding: 28px 0 18px; border-bottom: 1px solid #333; }
@@ -141,18 +141,14 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
 .footer-signature span { color: #bdbdbd; font-size: 14px; font-family: Georgia, serif; }
 .footer-signature span a { color: #ffd400; text-decoration: none; font-weight: 600; }
 .footer-signature span a:hover { text-decoration: underline; }
-footer nav { display: flex; gap: 20px; flex-wrap: wrap; }
-footer nav a { font-size: 13px; color: #bdbdbd; text-decoration: none; font-family: ui-monospace, monospace; }
-footer nav a:hover { text-decoration: underline; }
 .footer-giant { font-weight: 900; font-size: clamp(70px, 18vw, 300px); line-height: 0.74; letter-spacing: -0.05em; color: #ffd400; opacity: 0.14; text-align: center; white-space: nowrap; user-select: none; width: 100%; margin: 16px 0 -0.13em; padding: 0; }
 .footer-powered { margin: 0.13em 0 0; padding: 16px 20px 20px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.7; color: #bdbdbd; }
 .footer-powered a { color: #ffd400; text-decoration: none; font-weight: 600; }
 .footer-powered a:hover { text-decoration: underline; }
 @media (max-width: 560px) {
-  /* Stack cleanly on mobile: signature row, links on their own
-     row, attribution split into two centred lines so no single
-     word is left alone. Page bottom padding already clears
-     the fixed bottom nav. */
+  /* Stack cleanly on mobile: signature row, attribution split
+     into two centred lines so no single word is left alone.
+     Page bottom padding already clears the fixed bottom nav. */
   .footer-inner { padding: 0 16px; }
   .footer-top { flex-direction: column; align-items: flex-start; gap: 14px; padding: 24px 0 16px; }
   .footer-powered { padding: 14px 16px 22px; }
