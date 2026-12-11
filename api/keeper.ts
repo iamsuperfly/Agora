@@ -1312,6 +1312,125 @@ export default async function handler(req: any, res: any): Promise<void> {
     return close;
   }
 
+  // Batched settle submission, 11 Dec 2026. Measured: one RPC
+  // call costs about 150ms, bursts collapse (40 parallel
+  // confirmation polls took 4.4 to 8.9 seconds). A fresh roll
+  // fired 120 transactions, 160 single reads and per-transaction
+  // polling through one free RPC key, median settle 36 to 41
+  // seconds. Now one transaction per asset partition carries
+  // PostPrice plus its resolves, one blockhash serves the whole
+  // pass, confirmation is one batched status poll per wave, and
+  // verify is one batched account read. A settle still counts
+  // only after the batched verify read shows status 1.
+  type SettleContext = {
+    blockhash: string | null;
+    blockhashAtMs: number;
+    blockhashPromise: Promise<string> | null;
+    refreshQueue: PublicKey[];
+  };
+  type PendingSettle = {
+    part: { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] };
+    close: { priceUsd: number; priceTs: number };
+    sig: string;
+  };
+
+  function newSettleContext(): SettleContext {
+    return { blockhash: null, blockhashAtMs: 0, blockhashPromise: null, refreshQueue: [] };
+  }
+
+  async function passBlockhash(
+    connection: Connection,
+    ctx: SettleContext,
+    label: string,
+    force = false,
+  ): Promise<string> {
+    if (!force && ctx.blockhash && Date.now() - ctx.blockhashAtMs < 45000) return ctx.blockhash;
+    if (!force && ctx.blockhashPromise) return ctx.blockhashPromise;
+    ctx.blockhashPromise = withRpcRetry(
+      () => connection.getLatestBlockhash('confirmed'),
+      `${label} blockhash`,
+    ).then((latest: any) => {
+      ctx.blockhash = latest.blockhash;
+      ctx.blockhashAtMs = Date.now();
+      ctx.blockhashPromise = null;
+      return ctx.blockhash as string;
+    }).catch((e: any) => {
+      ctx.blockhashPromise = null;
+      throw e;
+    });
+    return ctx.blockhashPromise;
+  }
+
+  // Send one settle transaction raw on the pass blockhash, no
+  // confirmation wait: executeSettle confirms the whole wave in
+  // one batched poll. Blockhash not found refreshes the pass
+  // blockhash and retries, same guard as sendAndConfirmHttps.
+  async function sendSettleTx(
+    connection: Connection,
+    ctx: SettleContext,
+    tx: Transaction,
+    keeper: Keypair,
+    label: string,
+  ): Promise<string> {
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await sleep(attempt === 1 ? 1000 : 2000);
+        log({ action: 'blockhash retry', label, attempt: attempt + 1, error: String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 200) });
+      }
+      try {
+        tx.recentBlockhash = await passBlockhash(connection, ctx, label, attempt > 0);
+        tx.feePayer = keeper.publicKey;
+        tx.sign(keeper);
+        return await withRpcRetry(
+          () => connection.sendRawTransaction(tx.serialize()),
+          `${label} send`,
+        );
+      } catch (e: any) {
+        if (!isBlockhashNotFound(e) || attempt === 2) throw e;
+        lastErr = e;
+        ctx.blockhash = null;
+      }
+    }
+    throw lastErr;
+  }
+
+  // Confirm many signatures with one getSignatureStatuses poll
+  // per interval instead of one polling loop per transaction.
+  // Returns a Map of signature to { err } or { unconfirmed }.
+  async function confirmSignatures(
+    connection: Connection,
+    sigs: string[],
+  ): Promise<Map<string, { err: any; unconfirmed?: boolean }>> {
+    const out = new Map<string, { err: any; unconfirmed?: boolean }>();
+    const pendingSigs = new Set(sigs);
+    const deadline = Date.now() + 20_000;
+    while (pendingSigs.size > 0 && Date.now() < deadline && timeLeft() > 1000) {
+      let values: any[] | null = null;
+      try {
+        const res = await connection.getSignatureStatuses([...pendingSigs], { searchTransactionHistory: true });
+        values = res && res.value;
+      } catch {
+        await sleep(1000);
+        continue;
+      }
+      [...pendingSigs].forEach((sig, i) => {
+        const v = values ? values[i] : null;
+        if (!v) return;
+        if (v.err) {
+          out.set(sig, { err: v.err });
+          pendingSigs.delete(sig);
+        } else if (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized') {
+          out.set(sig, { err: null });
+          pendingSigs.delete(sig);
+        }
+      });
+      if (pendingSigs.size > 0) await sleep(400);
+    }
+    for (const sig of pendingSigs) out.set(sig, { err: null, unconfirmed: true });
+    return out;
+  }
+
   type SettleGroup = {
     asset: string;
     closeTs: number;
@@ -1341,8 +1460,10 @@ export default async function handler(req: any, res: any): Promise<void> {
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
     shared: SharedPrices,
     seriesByAsset: Map<string, (typeof SERIES)[number]>,
-  ): Promise<void> {
+    ctx: SettleContext,
+  ): Promise<PendingSettle[]> {
     const { asset, closeTs, list } = group;
+    const pendingSettles: PendingSettle[] = [];
     const partitions = new Map<string, { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] }>();
     for (const c of list) {
       const stored = (c.storedSourceId || '').trim() || asset;
@@ -1351,10 +1472,71 @@ export default async function handler(req: any, res: any): Promise<void> {
       partitions.get(stored)!.list.push(c);
     }
     for (const part of partitions.values()) {
-      await settlePartition(connection, keeper, part, closeTs, closeCache, shared);
+      pendingSettles.push(...await settlePartition(connection, keeper, part, closeTs, closeCache, shared, ctx));
     }
+    return pendingSettles;
   }
 
+  // Fallback for one partition when the batched transaction
+  // fails: the old per-market path, post once then one resolve
+  // transaction per market, so one bad resolve cannot block the
+  // rest. Error codes and race handling match the old path: a
+  // failure re-reads the market, status 1 counts as settled by
+  // the other keeper, only a still-open market is a failure.
+  async function settlePartitionFallback(
+    connection: Connection,
+    keeper: Keypair,
+    part: { asset: string; series: (typeof SERIES)[number]; list: SettleGroup['list'] },
+    close: { priceUsd: number; priceTs: number },
+    ctx: SettleContext,
+  ): Promise<void> {
+    const { asset, list } = part;
+    const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
+    try {
+      const postTx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
+      await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${asset}`);
+    } catch (e: any) {
+      for (const c of list) errors.push(`settle failed for ${asset} ${c.marketId}: ${String(e && e.message ? e.message : e)}`);
+      return;
+    }
+    await Promise.all(list.map(async (c) => {
+      const [market] = marketPda(keeper.publicKey, c.marketId);
+      try {
+        const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, asset));
+        const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${asset}`);
+        const info = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle ${asset} ${c.marketId}`);
+        const decoded = info ? decodeMarket(info.data) : null;
+        if (!decoded || decoded.status !== 1) {
+          errors.push(`settle not verified for ${asset} ${c.marketId}: status ${decoded ? decoded.status : null}`);
+          return;
+        }
+        resolved.push({ series: c.series.label, asset, id: c.marketId, signature: sig, priceUsd: close.priceUsd, winningSide: decoded.winningSide });
+        log({ action: 'market resolved', asset, id: c.marketId, priceUsd: close.priceUsd, signature: sig });
+        ctx.refreshQueue.push(market);
+      } catch (e: any) {
+        const msg = String(e && e.message ? e.message : e);
+        try {
+          const verifyInfo = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle failure ${asset} ${c.marketId}`);
+          const verifyDecoded = verifyInfo ? decodeMarket(verifyInfo.data) : null;
+          if (verifyDecoded && verifyDecoded.status === 1) {
+            resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close.priceUsd, winningSide: verifyDecoded.winningSide, alreadySettled: true });
+            log({ action: 'already settled by the other keeper', asset, id: c.marketId, error: msg, winningSide: verifyDecoded.winningSide });
+            return;
+          }
+        } catch (verifyErr: any) {
+          log({ action: 'settle failed, verification read failed', asset, id: c.marketId, error: msg });
+        }
+        errors.push(`settle failed for ${asset} ${c.marketId}: ${msg}`);
+      }
+    }));
+  }
+
+  // One partition: one stored source at one close. The close
+  // price is fetched once, then ONE transaction carries the
+  // PostPrice and every Resolve for the partition. Submission
+  // only: executeSettle confirms the wave in one batched poll
+  // and verifies with one batched read. If submission itself
+  // fails, the per-market fallback runs immediately.
   async function settlePartition(
     connection: Connection,
     keeper: Keypair,
@@ -1362,7 +1544,8 @@ export default async function handler(req: any, res: any): Promise<void> {
     closeTs: number,
     closeCache: Map<string, { priceUsd: number; priceTs: number }>,
     shared: SharedPrices,
-  ): Promise<void> {
+    ctx: SettleContext,
+  ): Promise<PendingSettle[]> {
     const { asset, series, list } = part;
     let close: { priceUsd: number; priceTs: number } | null = null;
     // A late close is historical: the chart either has the
@@ -1377,74 +1560,23 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
     if (!close) {
       for (const c of list) skipped.push({ series: c.series.label, asset, id: c.marketId, action: 'close price not ready' });
-      return;
+      return [];
     }
     const priceMicroUsd = Math.round(close.priceUsd * 1_000_000);
-    try {
-      const postTx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
-      await sendAndConfirmHttps(connection, postTx, [keeper], `post close price ${asset}`);
-    } catch (e: any) {
-      for (const c of list) errors.push(`settle failed for ${asset} ${c.marketId}: ${String(e && e.message ? e.message : e)}`);
-      return;
-    }
-    await Promise.all(list.map(async (c) => {
+    const tx = new Transaction().add(postPriceIx(keeper.publicKey, asset, priceMicroUsd, close.priceTs));
+    for (const c of list) {
       const [market] = marketPda(keeper.publicKey, c.marketId);
-      // Race guard: the local keeper settles the same markets
-      // on the same schedule, and the close price fetch above
-      // takes seconds, so the other keeper may have resolved
-      // this market since the candidate read. Re-check status
-      // right before sending: a market already status 1 is
-      // settled, not failed. If the re-check read itself fails,
-      // proceed with the resolve; the catch below re-reads and
-      // sorts the race from a real failure.
-      try {
-        const already = await withRpcRetry(() => connection.getAccountInfo(market), `re-check settle ${asset} ${c.marketId}`);
-        const alreadyDecoded = already ? decodeMarket(already.data) : null;
-        if (alreadyDecoded && alreadyDecoded.status === 1) {
-          resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: alreadyDecoded.winningSide, alreadySettled: true });
-          log({ action: 'already settled by the other keeper', asset, id: c.marketId, winningSide: alreadyDecoded.winningSide });
-          return;
-        }
-      } catch (recheckErr: any) {
-        log({ action: 'settle re-check failed, proceeding with resolve', asset, id: c.marketId, error: String(recheckErr && recheckErr.message ? recheckErr.message : recheckErr) });
-      }
-      try {
-        const resolveTx = new Transaction().add(resolveIx(keeper.publicKey, market, asset));
-        const sig = await sendAndConfirmHttps(connection, resolveTx, [keeper], `resolve ${asset}`);
-        const info = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle ${asset} ${c.marketId}`);
-        const decoded = info ? decodeMarket(info.data) : null;
-        if (!decoded || decoded.status !== 1) {
-          errors.push(`settle not verified for ${asset} ${c.marketId}: status ${decoded ? decoded.status : null}`);
-          return;
-        }
-        resolved.push({ series: c.series.label, asset, id: c.marketId, signature: sig, priceUsd: close!.priceUsd, winningSide: decoded.winningSide });
-        log({ action: 'market resolved', asset, id: c.marketId, priceUsd: close!.priceUsd, signature: sig });
-        await refreshSupabaseBets(keeper, market);
-        await refreshSupabaseMultis(keeper, market);
-      } catch (e: any) {
-        // The other keeper may have resolved the market between
-        // the re-check and the send. A 0x3 AlreadyResolved means
-        // exactly that, but any resolve failure can be a race:
-        // re-read the market on every failure, and if it is
-        // status 1 now this was the race, not a failure. Only
-        // count a real failure when the market is still open.
-        // The on-chain re-read is ground truth, so this does
-        // not depend on the error message at all.
-        const msg = String(e && e.message ? e.message : e);
-        try {
-          const verifyInfo = await withRpcRetry(() => connection.getAccountInfo(market), `verify settle failure ${asset} ${c.marketId}`);
-          const verifyDecoded = verifyInfo ? decodeMarket(verifyInfo.data) : null;
-          if (verifyDecoded && verifyDecoded.status === 1) {
-            resolved.push({ series: c.series.label, asset, id: c.marketId, signature: null, priceUsd: close!.priceUsd, winningSide: verifyDecoded.winningSide, alreadySettled: true });
-            log({ action: 'already settled by the other keeper', asset, id: c.marketId, error: msg, winningSide: verifyDecoded.winningSide });
-            return;
-          }
-        } catch (verifyErr: any) {
-          log({ action: 'settle failed, verification read failed', asset, id: c.marketId, error: msg });
-        }
-        errors.push(`settle failed for ${asset} ${c.marketId}: ${msg}`);
-      }
-    }));
+      tx.add(resolveIx(keeper.publicKey, market, asset));
+    }
+    try {
+      const sig = await sendSettleTx(connection, ctx, tx, keeper, `settle ${asset}`);
+      return [{ part, close, sig }];
+    } catch (e: any) {
+      const msg = String(e && e.message ? e.message : e);
+      log({ action: 'batched settle submit failed, falling back per market', asset, error: msg });
+      await settlePartitionFallback(connection, keeper, part, close, ctx);
+      return [];
+    }
   }
 
   // Settle every still-open market that closed inside the
@@ -1692,6 +1824,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     const orderedInShard = shardFilter
       ? ordered.filter((g) => shardOfSeries(g.list[0].series) === shardFilter)
       : ordered;
+    const ctx = newSettleContext();
     const closes = [...new Set(orderedInShard.map((g) => g.closeTs))].sort((a, b) => b - a);
     for (const closeTs of closes) {
       for (let shard = 0; shard < 3; shard++) {
@@ -1700,12 +1833,72 @@ export default async function handler(req: any, res: any): Promise<void> {
         if (timeLeft() < 5000) return;
         const shardName = shardFilter || shardNames[shard];
         log({ action: 'settle shard start', shard: shardName, closeTs, assets: shardGroups.length });
-        const assetTasks = shardGroups.map((g) => async () => {
-          await settleAsset(connection, keeper, g, closeCache, shared, seriesByAsset);
-        });
-        await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task());
+        const assetTasks = shardGroups.map((g) => async () => settleAsset(connection, keeper, g, closeCache, shared, seriesByAsset, ctx));
+        const shardResults = await runSharded(assetTasks, SETTLE_SHARD_CONCURRENCY, (task) => task());
+        const wavePending: PendingSettle[] = shardResults.flat();
+        // Confirm the whole wave in one batched status poll,
+        // then verify every market in one batched read. A
+        // partition whose transaction failed on chain, timed
+        // out, or did not verify falls back to the per-market
+        // path for its still-open markets only.
+        if (wavePending.length > 0) {
+          const confirmations = await confirmSignatures(connection, wavePending.map((p) => p.sig));
+          const verifyAddresses = wavePending.flatMap((p) => p.part.list.map((c) => marketPda(keeper.publicKey, c.marketId)[0]));
+          let verifyInfos: (any | null)[] | null = null;
+          try {
+            const batches: PublicKey[][] = [];
+            for (let start = 0; start < verifyAddresses.length; start += 100) {
+              batches.push(verifyAddresses.slice(start, start + 100));
+            }
+            const parts = await Promise.all(batches.map((batch) => withRpcRetry(
+              () => connection.getMultipleAccountsInfo(batch),
+              'getMultipleAccountsInfo',
+            )));
+            verifyInfos = parts.flat();
+          } catch (e: any) {
+            log({ action: 'settle verify batch read failed', error: String(e && e.message ? e.message : e) });
+          }
+          let verifyIdx = 0;
+          for (const p of wavePending) {
+            const { asset, list } = p.part;
+            const conf = confirmations.get(p.sig) || { err: null, unconfirmed: true };
+            const stillOpen: SettleGroup['list'] = [];
+            for (const c of list) {
+              const info = verifyInfos ? verifyInfos[verifyIdx] : null;
+              verifyIdx += 1;
+              const decoded = info ? decodeMarket(info.data) : null;
+              if (decoded && decoded.status === 1) {
+                const already = Boolean(conf.err || conf.unconfirmed);
+                resolved.push({ series: c.series.label, asset, id: c.marketId, signature: already ? null : p.sig, priceUsd: p.close.priceUsd, winningSide: decoded.winningSide, ...(already ? { alreadySettled: true } : {}) });
+                log({ action: already ? 'already settled by the other keeper' : 'market resolved', asset, id: c.marketId, priceUsd: p.close.priceUsd, signature: already ? null : p.sig });
+                if (!already) ctx.refreshQueue.push(marketPda(keeper.publicKey, c.marketId)[0]);
+              } else {
+                stillOpen.push(c);
+              }
+            }
+            if (stillOpen.length > 0) {
+              const reason = conf.err
+                ? `batched settle failed on chain: ${formatTxErr(conf.err)}`
+                : conf.unconfirmed
+                  ? 'batched settle sent but not confirmed in time'
+                  : 'batched settle confirmed but status not 1 on chain';
+              log({ action: 'batched settle fallback', asset, markets: stillOpen.length, error: reason });
+              await settlePartitionFallback(connection, keeper, { ...p.part, list: stillOpen }, p.close, ctx);
+            }
+          }
+        }
         log({ action: 'settle shard done', shard: shardName, closeTs });
       }
+    }
+    // Supabase refreshes run after settlement, in parallel,
+    // never inside the per-market settle path: 2 awaited HTTP
+    // calls per market stretched the roll. Failures are logged
+    // inside the refresh helpers and never block settlement.
+    if (ctx.refreshQueue.length > 0 && timeLeft() > 2000) {
+      await Promise.all(ctx.refreshQueue.flatMap((market) => [
+        refreshSupabaseBets(keeper, market),
+        refreshSupabaseMultis(keeper, market),
+      ]));
     }
   }
 
@@ -1862,8 +2055,8 @@ export default async function handler(req: any, res: any): Promise<void> {
           // settlePartition re-reads each market right before
           // resolving.
           await ensureConfig(connection, keeper);
-          const prepared = await prepareSettle(connection, keeper, allSeries, nextClose + 2, shard, false);
-          await sleep(Math.max(0, (nextClose + 2) * 1000 - Date.now()));
+          const prepared = await prepareSettle(connection, keeper, allSeries, nextClose, shard, false);
+          await sleep(Math.max(0, nextClose * 1000 - Date.now()));
           await executeSettle(connection, keeper, prepared, shard);
           settleNow = -1;
         }
