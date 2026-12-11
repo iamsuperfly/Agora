@@ -208,16 +208,18 @@ async function withRpcRetry(fn, label, attempts = 5) {
 // web3.js 1.x names this getMultipleAccountsInfo; the 2.x
 // name getMultipleAccounts does not exist here and throws.
 async function getMultipleAccountsSafe(connection, addresses) {
-  const out = [];
+  // Batches run in parallel, order preserved: the settle
+  // candidate read is up to 9 batches and running them one
+  // after another put seconds between close and first resolve.
+  const batches = [];
   for (let start = 0; start < addresses.length; start += 100) {
-    const batch = addresses.slice(start, start + 100);
-    const infos = await withRpcRetry(
-      () => connection.getMultipleAccountsInfo(batch),
-      'getMultipleAccountsInfo',
-    );
-    out.push(...infos);
+    batches.push(addresses.slice(start, start + 100));
   }
-  return out;
+  const parts = await Promise.all(batches.map((batch) => withRpcRetry(
+    () => connection.getMultipleAccountsInfo(batch),
+    'getMultipleAccountsInfo',
+  )));
+  return parts.flat();
 }
 
 // Run items through fn with at most concurrency workers in
@@ -1089,7 +1091,9 @@ async function sendAndConfirmHttps(connection, tx, signers, label) {
       return sig;
     }
     if (result?.err) throw new Error(`${label} failed on chain: ${formatTxErr(result?.err)}`);
-    await sleep(2000);
+    // Poll fast: a 2 second sleep here added up to 2 seconds
+    // to every post and every resolve, twice per asset.
+    await sleep(400);
   }
   throw new Error(`${label} sent but not confirmed in time`);
 }
@@ -1737,9 +1741,16 @@ async function main() {
   const connection = new Connection(RPC_URL, 'confirmed');
   const secret = JSON.parse(fs.readFileSync(KEYPAIR_PATH, 'utf8'));
   const keeper = Keypair.fromSecretKey(Uint8Array.from(secret));
-  const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
+  // Startup reads in parallel: balance, chain clock and the
+  // Top 20 series load used to run one after another before
+  // the first settle, seconds of the settlement delay.
+  const balancePromise = withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
+  const offsetPromise = measureChainOffset(connection);
+  const seriesPromise = loadAllSeries();
+  seriesPromise.catch(() => {});
+  const balance = await balancePromise;
   log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, dryRun, settleOnly, createOnly, pricesOnly, shard: shardArg || 'all', now });
-  await measureChainOffset(connection);
+  await offsetPromise;
 
   // Two separate keepers, two separate processes, two separate
   // crons. The settle keeper only settles, the create keeper
@@ -1749,7 +1760,7 @@ async function main() {
   // full pass below (no flag) still runs both phases in order
   // for manual use, but no cron runs it.
   if (settleOnly) {
-    const { allSeries } = await loadAllSeries();
+    const { allSeries } = await seriesPromise;
     await settleOnlyPass(connection, keeper, dryRun, allSeries, shardArg);
     return;
   }
@@ -1759,14 +1770,14 @@ async function main() {
   // every asset, so the price accounts stay under 60 seconds
   // old between passes.
   if (pricesOnly) {
-    const { allSeries } = await loadAllSeries();
+    const { allSeries } = await seriesPromise;
     const prices = await fetchLivePricesForSeries(allSeries);
     await postLivePricesPhase(connection, keeper, allSeries, prices, now, dryRun);
     return;
   }
 
   await ensureConfig(connection, keeper, dryRun);
-  const { allSeries } = await loadAllSeries();
+  const { allSeries } = await seriesPromise;
 
   if (!createOnly) {
     // Settle phase, only in the full pass. The settle keeper

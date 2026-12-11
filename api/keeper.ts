@@ -1200,7 +1200,9 @@ export default async function handler(req: any, res: any): Promise<void> {
         return sig;
       }
       if (result?.err) throw new Error(`${label} failed on chain: ${formatTxErr(result?.err)}`);
-      await sleep(2000);
+      // Poll fast: a 2 second sleep here added up to 2 seconds
+      // to every post and every resolve, twice per asset.
+      await sleep(400);
     }
     // Sent but not confirmed in budget. The next pass will see
     // the market on chain, so this is pending, not a failure.
@@ -1475,14 +1477,16 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
     let infos: (any | null)[] = [];
     try {
+      // Batches in parallel, order preserved.
+      const batches: typeof shardCandidates[] = [];
       for (let start = 0; start < shardCandidates.length; start += 100) {
-        const batch = shardCandidates.slice(start, start + 100);
-        const part = await withRpcRetry(
-          () => connection.getMultipleAccountsInfo(batch.map((c) => marketPda(keeper.publicKey, c.marketId)[0])),
-          'getMultipleAccountsInfo',
-        );
-        infos.push(...part);
+        batches.push(shardCandidates.slice(start, start + 100));
       }
+      const parts = await Promise.all(batches.map((batch) => withRpcRetry(
+        () => connection.getMultipleAccountsInfo(batch.map((c) => marketPda(keeper.publicKey, c.marketId)[0])),
+        'getMultipleAccountsInfo',
+      )));
+      infos = parts.flat();
     } catch (e: any) {
       log({ action: 'settle phase, market read failed', error: String(e && e.message ? e.message : e) });
       for (const c of shardCandidates) errors.push(`settle read failed for ${c.series.asset} ${c.marketId}`);
@@ -1620,9 +1624,24 @@ export default async function handler(req: any, res: any): Promise<void> {
     const secretBytes = base58Decode(walletSecret.trim());
     if (secretBytes.length !== 64) throw new Error('Keeper wallet secret is not a 64 byte key');
     const keeper = Keypair.fromSecretKey(secretBytes);
-    const balance = await withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet');
+    // Startup reads in parallel: balance, chain clock and the
+    // Top 20 lock load used to run one after another before
+    // the first settle, seconds of the settlement delay.
+    const lockPromise = (async () => {
+      let lock = await fetchTop20Lock();
+      let lockSource = 'top20';
+      if (!lock) {
+        lock = await buildLockFromCoinGecko();
+        lockSource = 'coingecko';
+      }
+      return { lock, lockSource };
+    })();
+    lockPromise.catch(() => {});
+    const [balance, chainOffset] = await Promise.all([
+      withRpcRetry(() => connection.getBalance(keeper.publicKey), 'getBalance deploy wallet'),
+      measureChainOffset(connection),
+    ]);
     log({ keeper: keeper.publicKey.toBase58(), balanceLamports: balance, balanceSol: balance / 1e9, now });
-    const chainOffset = await measureChainOffset(connection);
     log({ action: 'chain clock measured', offsetSecs: chainOffset });
 
     // The full series for this pass: the old 12 plus four
@@ -1638,12 +1657,7 @@ export default async function handler(req: any, res: any): Promise<void> {
     // list is not starved every pass by the same head.
     let allSeries: (typeof SERIES)[number][] = SERIES;
     {
-      let lock = await fetchTop20Lock();
-      let lockSource = 'top20';
-      if (!lock) {
-        lock = await buildLockFromCoinGecko();
-        lockSource = 'coingecko';
-      }
+      const { lock, lockSource } = await lockPromise;
       if (!lock) {
         log({ action: 'top20 lock unavailable, running old 12 series only' });
       } else {
@@ -1737,8 +1751,12 @@ export default async function handler(req: any, res: any): Promise<void> {
       const existing = new Set<string>();
       let readFailed = false;
       try {
+        // Batches in parallel.
+        const batches: typeof checkList[] = [];
         for (let start = 0; start < checkList.length; start += 100) {
-          const batch = checkList.slice(start, start + 100);
+          batches.push(checkList.slice(start, start + 100));
+        }
+        await Promise.all(batches.map(async (batch) => {
           const infos = await withRpcRetry(
             () => connection.getMultipleAccountsInfo(batch.map((m) => m.address)),
             'getMultipleAccountsInfo',
@@ -1746,7 +1764,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           infos.forEach((info, i) => {
             if (info) existing.add(batch[i].address.toBase58());
           });
-        }
+        }));
       } catch (e: any) {
         // A failed existence read must never turn into blind
         // creates: without the read every market looks missing.
