@@ -307,8 +307,18 @@ pub const HOUSE_MIN_ODDS_MILLI: u32 = 1010; // 1.01x
 pub const HOUSE_MAX_ODDS_MILLI: u32 = 50_000; // 50.00x
 pub const HOUSE_OVERROUND_BPS: u64 = 10500; // 1.05x, 5 percent margin
 pub const HOUSE_SIGMA_HOURLY_BPS: u64 = 300; // 3.0 percent per hour, x10000, cash out v2 5 Dec 2026, was 150
-pub const HOUSE_SKEW_WEIGHT_BPS: u64 = 3500; // 0.35, x10000, inventory skew fix 2, 5 Dec 2026: replaces the 0.05 stake flow weight
-pub const HOUSE_SKEW_SCALE_BASE: u64 = 50_000_000; // 50 USDC, inventory skew saturation: liability of 50 USDC reaches half the max shift
+/// Soft skew defaults, 11 Dec 2026: the old 0.35 weight at
+/// 50 USDC scale collapsed a copied 7-pick slip from 51.862x
+/// to 2.24x live, one slip liability shifted every leg about
+/// 27 probability points and social copying broke. Max shift
+/// is now 6 probability points, half of it at 200 USDC total
+/// liability. These are defaults only: the live values live
+/// in the config account reserved[9..15], set by UpdateSkew,
+/// so tuning needs no redeploy. The 70 percent book cap and
+/// the aggregate cap are the solvency guards, skew is only a
+/// gentle nudge pulling later money the other way.
+pub const DEFAULT_SKEW_MAX_BPS: u16 = 600; // 0.06 probability points max
+pub const DEFAULT_SKEW_SCALE_USDC: u32 = 200; // half max shift at 200 USDC liability
 pub const HOUSE_CASHOUT_FEE_BPS: u64 = 500; // 5 percent house cut on cash out
 
 /// Aggregate exposure cap, fix 3, 5 Dec 2026, raised to 1500
@@ -988,6 +998,24 @@ impl Config {
     pub fn set_total_liability_base(&mut self, v: u64) {
         self.reserved[1..9].copy_from_slice(&v.to_le_bytes());
     }
+    /// Soft skew max shift, reserved[9..11], bps of probability.
+    /// 0 means unset, the soft default applies.
+    pub fn skew_max_bps(&self) -> u16 {
+        let v = u16::from_le_bytes(self.reserved[9..11].try_into().unwrap());
+        if v == 0 { DEFAULT_SKEW_MAX_BPS } else { v }
+    }
+    pub fn set_skew_max_bps(&mut self, v: u16) {
+        self.reserved[9..11].copy_from_slice(&v.to_le_bytes());
+    }
+    /// Soft skew scale, reserved[11..15], whole USDC liability
+    /// at half the max shift. 0 means unset, default applies.
+    pub fn skew_scale_usdc(&self) -> u32 {
+        let v = u32::from_le_bytes(self.reserved[11..15].try_into().unwrap());
+        if v == 0 { DEFAULT_SKEW_SCALE_USDC } else { v }
+    }
+    pub fn set_skew_scale_usdc(&mut self, v: u32) {
+        self.reserved[11..15].copy_from_slice(&v.to_le_bytes());
+    }
 }
 
 /// Global book cap check: total promised payout plus the new
@@ -1061,5 +1089,17 @@ mod book_cap_tests {
         let back = Config::try_from_slice(&bytes).unwrap();
         assert_eq!(back.book_cap_percent(), 70);
         assert_eq!(back.total_liability_base(), 1_843_559_368);
+        // Skew unset reads soft defaults, set values round trip
+        // without disturbing book cap fields.
+        assert_eq!(back.skew_max_bps(), DEFAULT_SKEW_MAX_BPS);
+        assert_eq!(back.skew_scale_usdc(), DEFAULT_SKEW_SCALE_USDC);
+        let mut c2 = back.clone();
+        c2.set_skew_max_bps(600);
+        c2.set_skew_scale_usdc(200);
+        let back2 = Config::try_from_slice(&borsh::to_vec(&c2).unwrap()).unwrap();
+        assert_eq!(back2.skew_max_bps(), 600);
+        assert_eq!(back2.skew_scale_usdc(), 200);
+        assert_eq!(back2.book_cap_percent(), 70);
+        assert_eq!(back2.total_liability_base(), 1_843_559_368);
     }
 }

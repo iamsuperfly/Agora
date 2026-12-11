@@ -29,7 +29,7 @@ use solana_program::{
 use crate::errors::PredictionMarketError;
 use crate::oracle::{
     cashout_payout, combined_odds_milli, combined_odds_raw_milli, house_claim_payout,
-    house_odds_milli_with_sigma, multi_capped_payout, multi_cashout_payout,
+    house_odds_milli_with_sigma_and_skew, multi_capped_payout, multi_cashout_payout,
     multi_claim_outcome, posted_price_from_account,
     posted_price_from_account_for_settlement, validate_settlement_price, MultiClaimOutcome,
 };
@@ -203,6 +203,11 @@ pub enum PredictionMarketInstruction {
     /// recalibrate total outstanding liability. Admin only.
     /// Percent 0 keeps current. Accounts: admin, config PDA.
     UpdateBookCap { percent: u8, total_liability_base: u64, set_total: u8 },
+    /// Set soft skew params in config reserved[9..15]. Admin
+    /// only. max_bps is the max probability shift in bps,
+    /// scale_usdc whole USDC liability at half max shift.
+    /// Accounts: admin, config PDA.
+    UpdateSkew { max_bps: u16, scale_usdc: u32 },
 }
 
 /// One leg of a multi bet as passed in the PlaceMultiBet data:
@@ -281,6 +286,8 @@ pub fn process_instruction(
         PredictionMarketInstruction::ResolvePyth => resolve_pyth(program_id, accounts),
         PredictionMarketInstruction::UpdateBookCap { percent, total_liability_base, set_total } =>
             update_book_cap(program_id, accounts, percent, total_liability_base, set_total),
+        PredictionMarketInstruction::UpdateSkew { max_bps, scale_usdc } =>
+            update_skew(program_id, accounts, max_bps, scale_usdc),
     }
 }
 
@@ -427,6 +434,23 @@ fn update_book_cap(program_id: &Pubkey, accounts: &[AccountInfo], percent: u8, t
     if set_total == 1 { config.set_total_liability_base(total_liability_base); }
     save_config(config_account, &config)?;
     msg!("Book cap updated: percent {} total liability {}", config.book_cap_percent(), config.total_liability_base());
+    Ok(())
+}
+
+fn update_skew(program_id: &Pubkey, accounts: &[AccountInfo], max_bps: u16, scale_usdc: u32) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    if !admin.is_signer { return Err(PredictionMarketError::Unauthorized.into()); }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin { return Err(PredictionMarketError::Unauthorized.into()); }
+    if max_bps == 0 || max_bps > 2000 || scale_usdc == 0 {
+        return Err(PredictionMarketError::InvalidAmount.into());
+    }
+    config.set_skew_max_bps(max_bps);
+    config.set_skew_scale_usdc(scale_usdc);
+    save_config(config_account, &config)?;
+    msg!("Skew updated: max {} bps scale {} USDC", config.skew_max_bps(), config.skew_scale_usdc());
     Ok(())
 }
 
@@ -999,7 +1023,7 @@ fn place_bet(
         clock.unix_timestamp,
         MAX_POSTED_PRICE_AGE_SECS,
     )?;
-    let locked_odds_milli = house_odds_milli_with_sigma(
+    let locked_odds_milli = house_odds_milli_with_sigma_and_skew(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
@@ -1007,6 +1031,8 @@ fn place_bet(
         agg_no,
         side,
         market.sigma_hourly_bps(),
+        config.skew_max_bps(),
+        config.skew_scale_usdc() as u64 * 1_000_000,
     )?;
     // Pool solvency, on the capped payout only: after this stake
     // lands in the pool, the pool must cover the capped payouts
@@ -1519,7 +1545,7 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     } else {
         agg_no
     };
-    let current_odds = house_odds_milli_with_sigma(
+    let current_odds = house_odds_milli_with_sigma_and_skew(
         price.price_micro_usd,
         market.threshold_micro_usd,
         time_left,
@@ -1527,6 +1553,8 @@ fn cash_out(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         no_liability_ex,
         position.side,
         market.sigma_hourly_bps(),
+        config.skew_max_bps(),
+        config.skew_scale_usdc() as u64 * 1_000_000,
     )?;
     // Cash out v3: a single bet has no won legs, so the cash
     // out is capped at 0.95 x stake, won product 1000. A single
@@ -1905,7 +1933,7 @@ fn place_multi_bet(
         )?;
         let time_left = market.close_ts - clock.unix_timestamp;
         let (agg_yes, agg_no) = aggregate_for_source(&market.source_id);
-        let odds = house_odds_milli_with_sigma(
+        let odds = house_odds_milli_with_sigma_and_skew(
             price.price_micro_usd,
             market.threshold_micro_usd,
             time_left,
@@ -1913,6 +1941,8 @@ fn place_multi_bet(
             agg_no,
             leg.side,
             market.sigma_hourly_bps(),
+            config.skew_max_bps(),
+            config.skew_scale_usdc() as u64 * 1_000_000,
         )?;
         leg_odds.push(odds);
     }
@@ -2302,6 +2332,18 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
     if sibling_accounts.len() != expected_siblings.len() {
         return Err(PredictionMarketError::Unauthorized.into());
     }
+    // Soft skew params from config when the trailing config
+    // account is passed, soft defaults for old clients.
+    let (skew_max_bps, skew_scale_base) = match book_config_account {
+        Some(a) => {
+            let cfg = load_config(program_id, a)?;
+            (cfg.skew_max_bps(), cfg.skew_scale_usdc() as u64 * 1_000_000)
+        }
+        None => (
+            crate::state::DEFAULT_SKEW_MAX_BPS,
+            crate::state::DEFAULT_SKEW_SCALE_USDC as u64 * 1_000_000,
+        ),
+    };
     let mut sibling_labs: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(expected_siblings.len());
     for (i, (pda, feed)) in expected_siblings.iter().enumerate() {
         let (y, n) = sibling_liabilities(&sibling_accounts[i], pda, clock.unix_timestamp)?;
@@ -2421,7 +2463,7 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                 } else {
                     agg_no
                 };
-                let odds = house_odds_milli_with_sigma(
+                let odds = house_odds_milli_with_sigma_and_skew(
                     price.price_micro_usd,
                     market.threshold_micro_usd,
                     time_left,
@@ -2429,6 +2471,8 @@ fn cash_out_multi(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResul
                     no_liability_ex,
                     leg_side,
                     market.sigma_hourly_bps(),
+                    skew_max_bps,
+                    skew_scale_base,
                 )?;
                 current_odds.push(odds);
                 locked_cashout_odds.push(leg_locked_odds_milli);

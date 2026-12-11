@@ -65,18 +65,18 @@ export function sigmaUsdForMarket(sigmaBps: number | undefined | null, asset: st
   return sigmaForAsset(asset, isStock);
 }
 export const HOUSE_OVERROUND = 1.05;
-// Inventory skew, fix 2, 5 Dec 2026: odds are priced from the
-// capped payouts owed on each side, not from stakes. The old
-// 0.05 stake flow weight capped the shift at 0.05 no matter how
-// much money piled on, so 12 bettors all buying Yes still got
-// 1.90x each. Weight 0.35, scale 50 USDC: the shift is
-// 0.35 * (yesLiab - noLiab) / (yesLiab + noLiab)
-//      * (yesLiab + noLiab) / (yesLiab + noLiab + 50),
-// 0 when the book is empty, at most 0.35 when it is large and
-// one sided. Same formula as liability_skew_shift in
-// program/src/oracle.rs, so the preview and the locked odds agree.
-export const HOUSE_SKEW_WEIGHT = 0.35;
-export const HOUSE_SKEW_SCALE_USDC = 50;
+// Soft skew, 11 Dec 2026: the old weight 0.35 at 50 USDC
+// scale collapsed a copied 7-pick slip from 51.862x locked
+// to 2.24x live, one slip shifted every leg about 27
+// probability points. Max shift is now 6 points by default,
+// half at 200 USDC liability. Defaults only: live values
+// come from the config account, passed in by the caller,
+// same params the program reads. Solvency rests on the
+// 70 percent book cap and the aggregate cap, skew is a
+// gentle nudge. Same formula as liability_skew_shift in
+// program/src/oracle.rs.
+export const HOUSE_SKEW_WEIGHT = 0.06;
+export const HOUSE_SKEW_SCALE_USDC = 200;
 // Aggregate exposure cap, fix 3, 5 Dec 2026, raised to 1500
 // USDC on 8 Dec 2026: total capped payout owed on one side
 // of one asset, summed across all four open markets of that
@@ -173,12 +173,15 @@ export interface HouseOddsInput {
   // four open markets of that asset. When given, the inventory
   // skew reads the aggregate book, not just this market's two
   // numbers, so a pile on across durations shortens the odds
-  // on every duration of that asset. Same formula, same weight
-  // 0.35, same scale 50 USDC, only the inputs are aggregate.
+  // on every duration of that asset. Same formula and config skew params, only inputs aggregate.
   // Omit both only when the market has no series siblings,
   // in which case the aggregate is this market's own book.
   aggYesLiabilityUsdc?: number;
   aggNoLiabilityUsdc?: number;
+  // Soft skew params from the config account. Omit only
+  // before the config read lands, defaults match program.
+  skewMaxBps?: number;
+  skewScaleUsdc?: number;
   // Optional sentiment shift, Fear and Greed now minus Fear and
   // Greed at market open, in points, -100 to +100. Default 0, no
   // shift, so existing callers and vectors are unchanged.
@@ -226,12 +229,14 @@ function clamp(v: number, lo: number, hi: number): number {
 export function liabilitySkewShift(
   yesLiabilityUsdc: number,
   noLiabilityUsdc: number,
+  skewMaxBps: number = HOUSE_SKEW_WEIGHT * 10000,
+  skewScaleUsdc: number = HOUSE_SKEW_SCALE_USDC,
 ): number {
   const total = yesLiabilityUsdc + noLiabilityUsdc;
-  if (total <= 0) return 0;
+  if (total <= 0 || skewMaxBps <= 0) return 0;
   const netShare = (yesLiabilityUsdc - noLiabilityUsdc) / total;
-  const scale = total / (total + HOUSE_SKEW_SCALE_USDC);
-  return HOUSE_SKEW_WEIGHT * netShare * scale;
+  const scale = total / (total + skewScaleUsdc);
+  return (skewMaxBps / 10000) * netShare * scale;
 }
 
 export function houseOdds(input: HouseOddsInput): HouseOdds {
@@ -254,6 +259,8 @@ export function houseOdds(input: HouseOddsInput): HouseOdds {
       liabilitySkewShift(
         input.aggYesLiabilityUsdc ?? input.yesLiabilityUsdc ?? 0,
         input.aggNoLiabilityUsdc ?? input.noLiabilityUsdc ?? 0,
+        input.skewMaxBps,
+        input.skewScaleUsdc,
       ),
     0.01,
     0.99,

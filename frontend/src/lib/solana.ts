@@ -542,6 +542,8 @@ export interface ConfigState {
   aggregateMaxLiabilityBase: bigint;
   bookCapPercent: number;
   totalLiabilityBase: bigint;
+  skewMaxBps: number;
+  skewScaleUsdc: number;
 }
 
 export function decodeConfig(data: Uint8Array): ConfigState | null {
@@ -558,6 +560,10 @@ export function decodeConfig(data: Uint8Array): ConfigState | null {
     aggregateMaxLiabilityBase: readU64(d, 97),
     bookCapPercent: data[105],
     totalLiabilityBase: readU64(d, 106),
+    // Soft skew params, reserved[9..15]. 0 means unset, the
+    // soft defaults match the program defaults.
+    skewMaxBps: d.getUint16(114, true) || 600,
+    skewScaleUsdc: d.getUint32(116, true) || 200,
   };
 }
 

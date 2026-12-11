@@ -230,44 +230,54 @@ pub fn house_odds_milli(
 }
 
 /// Inventory skew shift, in probability points, from the capped
-/// payouts owed on each side of one market.
+/// payouts owed on each side of one asset aggregate book.
+///
+/// Soft skew, 11 Dec 2026. The old formula, weight 0.35 at
+/// 50 USDC scale, shifted a leg about 27 probability points
+/// from one slip liability, a copied 7-pick slip collapsed
+/// from 51.862x locked to 2.24x live and social copying
+/// broke. Now the shift is capped at the config max, 6
+/// probability points by default, half of it at the config
+/// scale, 200 USDC total liability by default:
 ///
 /// ```text
 /// total = yes_liability + no_liability
 /// net_share = (yes_liability - no_liability) / total, in [-1, 1]
-/// scale = total / (total + 50 USDC), 0 when total is 0, near 1 when total is large
-/// shift = 0.35 * net_share * scale, in [-0.35, 0.35]
-/// p_yes = clamp(p_yes + shift, 0.01, 0.99)
+/// scale = total / (total + skew_scale), 0 empty, near 1 large
+/// shift = skew_max * net_share * scale, in [-0.06, 0.06] default
 /// ```
 ///
-/// Why liability, not stakes: a 5 USDC bet at 50x owes the house
-/// 1000 USDC capped if it wins, a 5 USDC bet at 1.01x owes 5.05.
-/// Stakes count them equal, liability counts the real risk, so
-/// the side the house owes most on shortens. Why the scale: a
-/// 1 USDC liability must not swing the odds, so the shift grows
-/// with the size of the book and only reaches the full 0.35
-/// weight when the book is large. At 50 USDC total liability
-/// the scale is 0.5. The weight 0.35 caps the shift well short
-/// of the 1.01 floor on its own: at p_yes 0.5 a fully one sided
-/// large book prices Yes 1.12x and No 6.35x, never 1.01x from
-/// skew alone. Fix 3, 5 Dec 2026: callers pass the aggregate
-/// liabilities for the asset, summed across all four open
-/// markets of that asset, not just this market's two numbers.
-/// A pile on across durations moves the odds on every duration
-/// of that asset, because the four markets are one directional
-/// bet. When a market has no series siblings the aggregate is
-/// its own two numbers, so the old per market vectors are
-/// unchanged. See HOUSE_ODDS_DESIGN.md section 2.3.
-pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
+/// One 100 USDC one-sided liability shifts about 2 points,
+/// a 1500 USDC aggregate book about 5.3 points. Odds stay
+/// usable for copying, later money is still pulled the other
+/// way, and solvency rests on the 70 percent book cap and
+/// the aggregate cap, not on skew. Params come from the
+/// config account, never hardcoded at call sites.
+pub fn liability_skew_shift_with_params(
+    yes_liability: u64,
+    no_liability: u64,
+    skew_max_bps: u16,
+    skew_scale_base: u64,
+) -> f64 {
     let total = (yes_liability as u128).saturating_add(no_liability as u128);
-    if total == 0 {
+    if total == 0 || skew_max_bps == 0 {
         return 0.0;
     }
     let total_f = total as f64;
     let net_share = (yes_liability as f64 - no_liability as f64) / total_f;
-    let scale = total_f
-        / (total_f + crate::state::HOUSE_SKEW_SCALE_BASE as f64);
-    (crate::state::HOUSE_SKEW_WEIGHT_BPS as f64 / 10000.0) * net_share * scale
+    let scale = total_f / (total_f + skew_scale_base as f64);
+    (skew_max_bps as f64 / 10000.0) * net_share * scale
+}
+
+/// Default-params form for tests and old clients without a
+/// config account in hand. Live paths pass config values.
+pub fn liability_skew_shift(yes_liability: u64, no_liability: u64) -> f64 {
+    liability_skew_shift_with_params(
+        yes_liability,
+        no_liability,
+        crate::state::DEFAULT_SKEW_MAX_BPS,
+        crate::state::DEFAULT_SKEW_SCALE_USDC as u64 * 1_000_000,
+    )
 }
 
 /// Aggregate exposure cap check, fix 3, 5 Dec 2026, raised
@@ -308,6 +318,28 @@ pub fn house_odds_milli_with_sigma(
     side: u8,
     sigma_hourly_bps: u64,
 ) -> Result<u32, PredictionMarketError> {
+    house_odds_milli_with_sigma_and_skew(
+        price_micro_usd, threshold_micro_usd, time_left_secs,
+        yes_liability, no_liability, side, sigma_hourly_bps,
+        crate::state::DEFAULT_SKEW_MAX_BPS,
+        crate::state::DEFAULT_SKEW_SCALE_USDC as u64 * 1_000_000,
+    )
+}
+
+/// House odds with config skew params. Live bet, multi and
+/// cash out paths call this with the config account values,
+/// the frontend mirrors the same params from the same config.
+pub fn house_odds_milli_with_sigma_and_skew(
+    price_micro_usd: i64,
+    threshold_micro_usd: u64,
+    time_left_secs: i64,
+    yes_liability: u64,
+    no_liability: u64,
+    side: u8,
+    sigma_hourly_bps: u64,
+    skew_max_bps: u16,
+    skew_scale_base: u64,
+) -> Result<u32, PredictionMarketError> {
     if price_micro_usd <= 0 || threshold_micro_usd == 0 {
         return Err(PredictionMarketError::PostedPriceNonPositive);
     }
@@ -326,7 +358,7 @@ pub fn house_odds_milli_with_sigma(
     let sigma = sigma_hourly * (tau / 3600.0).sqrt();
     let z = ((price_micro_usd as f64) / (threshold_micro_usd as f64)).ln() / sigma;
     let mut p_yes = norm_cdf(z);
-    p_yes = (p_yes + liability_skew_shift(yes_liability, no_liability)).clamp(0.01, 0.99);
+    p_yes = (p_yes + liability_skew_shift_with_params(yes_liability, no_liability, skew_max_bps, skew_scale_base)).clamp(0.01, 0.99);
     let p = if side == crate::state::SIDE_YES {
         p_yes
     } else {
@@ -601,6 +633,31 @@ mod tests {
         let no = house_odds_milli(66_000_000, 66_000_000, 1800, 0, 0, SIDE_NO, &source_id_for_market_id(5_000_000)).unwrap() as f64 / 1000.0;
         assert!(yes > 1.0 && yes < 3.0, "yes odds {yes}");
         assert!(no > 1.0 && no < 3.0, "no odds {no}");
+    }
+
+    #[test]
+    fn soft_skew_small_shift_and_capped() {
+        // Empty book: no shift, fair odds.
+        assert_eq!(liability_skew_shift(0, 0), 0.0);
+        // One slip, 100 USDC one-sided liability: about
+        // 2 probability points, not the old 27.
+        let s100 = liability_skew_shift(100_000_000, 0);
+        assert!(s100 > 0.015 && s100 < 0.025, "s100 {s100}");
+        // SVWKW9 scale, 322 USDC aggregate: under 4 points.
+        let s322 = liability_skew_shift(322_000_000, 0);
+        assert!(s322 > 0.03 && s322 < 0.04, "s322 {s322}");
+        // Full aggregate cap book, 1500 USDC: still capped
+        // near the 6 point max, house gets a nudge, copying
+        // stays usable. Solvency is book cap plus aggregate.
+        let s1500 = liability_skew_shift(1_500_000_000, 0);
+        assert!(s1500 > 0.045 && s1500 < 0.06, "s1500 {s1500}");
+        // Balanced book: no shift however large.
+        assert_eq!(liability_skew_shift(1_500_000_000, 1_500_000_000), 0.0);
+        // Odds never below 1.01 from skew at the money.
+        let yes = house_odds_milli(66_000_000, 66_000_000, 1800, 1_500_000_000, 0, SIDE_YES, &source_id_for_market_id(5_000_000)).unwrap();
+        assert!(yes >= 1010 && yes < 1900, "yes {yes}");
+        // Config params respected: zero max means no shift.
+        assert_eq!(liability_skew_shift_with_params(100_000_000, 0, 0, 200_000_000), 0.0);
     }
 
     #[test]

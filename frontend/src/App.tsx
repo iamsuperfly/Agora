@@ -1855,7 +1855,7 @@ export default function App() {
           }
           const agg = aggByAsset.get(asset) ?? { yes: 0, no: 0 };
           if (!postedPrice) { out[l.market_address] = { odds: null, finished: false, result: '', livePriceUsd: null }; return; }
-          const o = houseOdds({ livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset) });
+          const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc, livePriceUsd: postedPrice.priceUsd, thresholdUsd: Number(m.thresholdMicroUsd) / 1000000, timeLeftSecs: Number(m.closeTs) - now, yesLiabilityUsdc: Number(m.yesLiability) / 1000000, noLiabilityUsdc: Number(m.noLiability) / 1000000, aggYesLiabilityUsdc: agg.yes, aggNoLiabilityUsdc: agg.no, sigmaUsd: sigmaUsdForMarket(m.sigmaBps, asset) });
           out[l.market_address] = { odds: l.side === SIDE_YES ? o.yesOdds : o.noOdds, finished: false, result: '', livePriceUsd: postedPrice.priceUsd };
         } catch {
           out[l.market_address] = { odds: null, finished: l.close_ts <= now, result: l.close_ts <= now ? 'Finished' : '', livePriceUsd: null };
@@ -2179,7 +2179,7 @@ export default function App() {
         }
         const agg = aggByAsset.get(legAsset) ?? { yes: 0, no: 0 };
         legMarketsForAgg.push({ marketId: leg.marketId, creator: legMarket.creator, side: leg.side, asset: legAsset });
-        const o = houseOdds({
+        const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
           livePriceUsd: postedPrice.priceUsd,
           thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
           timeLeftSecs: timeLeftLeg,
@@ -2964,7 +2964,7 @@ export default function App() {
       )
     : { yes: 0, no: 0 };
   const house = livePrice && threshold !== null && timeLeft > 0
-    ? houseOdds({
+    ? houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
         livePriceUsd: livePrice.priceUsd,
         thresholdUsd: threshold,
         timeLeftSecs: timeLeft,
@@ -2997,7 +2997,7 @@ export default function App() {
       : 0;
   const houseCashOut =
     livePrice && threshold !== null && timeLeft > 0 && liveMarket !== null && position !== null
-      ? houseOdds({
+      ? houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
           livePriceUsd: livePrice.priceUsd,
           thresholdUsd: threshold,
           timeLeftSecs: timeLeft,
@@ -3403,7 +3403,7 @@ export default function App() {
             const prevIsStock = tierStocks.some((r) => r.symbol === prevAsset);
             const prevHouseCashOut =
               prevPrice !== null && prevTimeLeft > 0
-                ? houseOdds({
+                ? houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
                     livePriceUsd: prevPrice.priceUsd,
                     thresholdUsd: prevThreshold,
                     timeLeftSecs: prevTimeLeft,
@@ -3593,7 +3593,7 @@ export default function App() {
               const ownInAgg = (row.capped_payout_usdc ?? 0) * legsOnAssetSide;
               const aggYesLeg = legAssetAgg.yes + legs.reduce((sum, { leg: otherLeg, market: otherMarket }) => sum + ((otherLeg.asset ?? 'SOL') === legAsset && otherMarket ? Number(otherMarket.yesLiability) / 1000000 : 0), 0);
               const aggNoLeg = legAssetAgg.no + legs.reduce((sum, { leg: otherLeg, market: otherMarket }) => sum + ((otherLeg.asset ?? 'SOL') === legAsset && otherMarket ? Number(otherMarket.noLiability) / 1000000 : 0), 0);
-              const o = houseOdds({
+              const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
                 livePriceUsd: legPrice.priceUsd,
                 thresholdUsd: Number(legMarket.thresholdMicroUsd) / 1000000,
                 timeLeftSecs: timeLeftLeg,
@@ -3940,7 +3940,7 @@ export default function App() {
     // across all four durations would need 160 reads per poll,
     // so rows do not load it. The slip reprice at confirm reads
     // the aggregate, so the locked odds stay correct.
-    const o = houseOdds({
+    const o = houseOdds({ skewMaxBps: configLimits?.skewMaxBps, skewScaleUsdc: configLimits?.skewScaleUsdc,
       livePriceUsd: lp.priceUsd,
       thresholdUsd: Number(rm.thresholdMicroUsd) / 1000000,
       timeLeftSecs: timeLeftRow,
