@@ -17,7 +17,11 @@
 //
 // GET /api/tier2?action=markets: live markets (open, close in
 // the future) and recently closed ones (closed in the last 7
-// days) from Supabase user_markets, newest close first. Pool
+// days) from Supabase user_markets, newest close first. The
+// site shows a closed market for 24 hours after close, then
+// only to a wallet with an unclaimed claim on it, and creator
+// fee history reads the same 7 day window, so the data stays
+// complete here and the display rule lives in the site. Pool
 // totals and live price are read from chain and CoinGecko by
 // the site, this list is the index of which markets exist.
 //
@@ -49,6 +53,13 @@ const DEVNET_RPC = HELIUS_API_KEY
 const TIER2_PROGRAM_ID = 'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL';
 const MAX_LIVE_PER_CREATOR = 3;
 const RECENT_CLOSED_SECS = 7 * 24 * 3600;
+// Markets hidden from every listing, by address. The ANSEM
+// keeper test market from 11 Dec 2026 proved settlement, it
+// is not a user market and must not show. Records stay in
+// Supabase and on chain, only the listing excludes them.
+const HIDDEN_MARKET_ADDRESSES = new Set([
+  '7bYqEERuskuZghFRkEX4uo8wk6a3fwLUSvNtmC74Kuzo',
+]);
 
 function json(res: any, status: number, body: unknown): void {
   res.setHeader('content-type', 'application/json');
@@ -218,10 +229,14 @@ async function handleGet(res: any): Promise<void> {
         `&order=close_ts.desc&limit=50`,
     ),
   ]);
+  const visible = (rows: any) =>
+    (Array.isArray(rows) ? rows : [])
+      .filter((row: any) => !HIDDEN_MARKET_ADDRESSES.has(row.market_address))
+      .map(shapeMarket);
   json(res, 200, {
     ok: true,
-    live: (Array.isArray(live) ? live : []).map(shapeMarket),
-    recentlyClosed: (Array.isArray(recent) ? recent : []).map(shapeMarket),
+    live: visible(live),
+    recentlyClosed: visible(recent),
   });
 }
 

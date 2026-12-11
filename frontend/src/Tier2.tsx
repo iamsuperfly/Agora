@@ -186,9 +186,26 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const liveRows = listings.filter(
     (row) => statusOf(row) === 0 && closeTsOf(row) > nowSecs,
   );
-  const closedRows = listings.filter(
-    (row) => !(statusOf(row) === 0 && closeTsOf(row) > nowSecs),
-  );
+  // Closed markets show for 24 hours after close, then leave
+  // the list, unless the connected wallet still has an
+  // unclaimed claim on the market: then it stays for that
+  // wallet until they claim, so winnings are never stranded
+  // behind a hidden row. A market still waiting for
+  // settlement keeps showing to a bettor with an unclaimed
+  // position for the same reason. The API still returns 7
+  // days of closed markets, creator fee history reads that
+  // window, this filter is display only.
+  const CLOSED_SHOW_SECS = 24 * 3600;
+  const closedRows = listings.filter((row) => {
+    if (statusOf(row) === 0 && closeTsOf(row) > nowSecs) return false;
+    if (nowSecs - closeTsOf(row) <= CLOSED_SHOW_SECS) return true;
+    if (!publicKey) return false;
+    const chain = chainMarkets[row.address];
+    const position = positions[row.address];
+    if (!chain || !position || position.claimed) return false;
+    if (position.yesAmount === 0n && position.noAmount === 0n) return false;
+    return chain.status === 0 || tier2ClaimableUsdc(chain, position) > 0;
+  });
 
   async function runTx(label: string, build: () => Promise<Transaction>): Promise<string | null> {
     if (!publicKey) {
