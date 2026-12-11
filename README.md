@@ -276,7 +276,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Working end to end demo | Program deployed, 160 markets live on devnet, frontend builds |
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
 | CoinGecko data at work | Top 20 ranking, open and close prices, live prices, Long Tail token safety checks, all from CoinGecko API |
-| Long Tail | User-created memecoin markets live, safety checked with CoinGecko onchain data, creators earn 0.5 percent of the pool |
+| Long Tail | User-created Solana memecoin markets live, safety checked with CoinGecko onchain data, creators earn 0.5 percent of the pool |
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
