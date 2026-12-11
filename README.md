@@ -1,8 +1,8 @@
 # Agora, Solana Prediction Market
 
-### Bet Yes or No on the top 40 assets, or create your own market on any memecoin that passes the safety checks. One slip, one tap, the oracle settles it.
+### Bet Yes or No on the top 40 assets, or create your own market on any Solana memecoin that passes the safety checks. One slip, one tap, the oracle settles it.
 
-**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a memecoin by pasting its contract address. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a Solana memecoin by pasting its contract address. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -139,7 +139,7 @@ The price must be fresh. The program requires the price to be at most 300 second
 
 ## Long Tail, user-created markets
 
-Tier 1 is the head: top 20 crypto, top 20 stocks. Long Tail is everything after that. Anyone can create a 24 hour pool market on a memecoin, and the market page, betting and settlement work the same for every token.
+Tier 1 is the head: top 20 crypto, top 20 stocks. Long Tail is everything after that. Anyone can create a 24 hour pool market on a Solana memecoin, and the market page, betting and settlement work the same for every token.
 
 - **Create**, paste the contract address in the Long Tail tab. Agora checks the token, you sign once, the market goes live. The creator chooses nothing else: name, logo, live price, starting price and duration all come from Agora, so a creator cannot rig their own market.
 - **Safety checks**, all from CoinGecko onchain data plus the mint account on chain: listed on CoinGecko, DEX liquidity at least 50,000 USD, 24 hour volume at least 10,000 USD, GT score at least 60, mint and freeze authority revoked. One live market per token, and at most 3 live created markets per wallet. A token that fails gets plain reasons, with the numbers.
