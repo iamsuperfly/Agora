@@ -1,12 +1,12 @@
 # Agora, Solana Prediction Market
 
-### Bet Yes or No on the top 40 assets. One slip, one tap, the oracle settles it.
+### Bet Yes or No on the top 40 assets, or create your own market on any memecoin that passes the safety checks. One slip, one tap, the oracle settles it.
 
-**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+**A Yes or No USDC prediction market built on Solana.** Pick 30m, 1h, 4h or 1d, bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create a 24 hour pool market on a memecoin by pasting its contract address. No human resolver, no AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**Deployed program · CoinGecko prices · One slip · Cash out · Mobile-ready**
+**Two deployed programs · CoinGecko prices · One slip · Cash out · Long Tail user markets · Mobile-ready**
 
 Built for the **Long Tail Hackathon, Consumer Apps track**
 
@@ -26,6 +26,7 @@ Data by CoinGecko API.
 - How odds are priced
 - The slip
 - Cash out
+- Long Tail, user-created markets
 - How CoinGecko API is used
 - Tech stack
 - Quick start
@@ -45,7 +46,9 @@ Agora turns it into three steps:
 
 1. **Tap Yes or No**, devnet USDC only. The pick goes straight on your slip. Odds are fixed at bet time, payout is stake times odds, capped at 1000 USDC.
 2. **Place the slip**, one pick places as a single bet, two or more place as one multi bet. You can build the slip without a wallet, you only connect one to place.
-3. **Claim your winnings**, Agora pays winners stake times their locked odds. The keeper posts the CoinGecko close price on chain and the program settles on it, nobody resolves by hand.
+3. **Claim your winnings**, Agora pays winners stake times their locked odds. The keeper posts the CoinGecko close price on chain and the program settles on it, nobody resolves by hand. Every market row shows the age of the price behind it, so you always know how fresh it is.
+
+Or create your own market. Paste a memecoin contract address in the Long Tail tab, Agora checks the token against CoinGecko onchain data, you sign once, and a 24 hour Yes or No pool market goes live. Creators earn 0.5 percent of the pool and risk nothing beyond the creation fee.
 
 Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because Agora takes the other side of every bet instead of trading against an AMM.
 
@@ -58,7 +61,7 @@ Solana makes this practical: fees are tiny, settlement is fast, and a market wor
 | **Pick** | Choose 30m, 1h, 4h or 1d, then tap Yes or No on any of the 40 assets. The pick goes on your slip. One side per market only. | No, read only |
 | **Place** | Place the slip. One pick places as a single bet, two or more place as one multi bet. You only connect a wallet at this step. | Yes, `PlaceBet` or `PlaceMultiBet` |
 | **Cash out** | Cash out any open bet early for up to 0.95x your stake. The price must be fresh, and the slip reprices from the live price before it pays. | Yes, `CashOut` or `CashOutMulti` |
-| **Resolve** | Anyone can settle it. The keeper posts the CoinGecko price at close on chain, and the program only accepts a price stamped inside close to close plus 300 seconds, so no one can pick a favourable price. A close missed by the keeper can still settle late, up to 6 hours after close. No human picks the price. | Yes, `Resolve` |
+| **Resolve** | Anyone can settle it. The keeper posts the CoinGecko price at close on chain, and the program only accepts a price stamped inside close to close plus 300 seconds, so no one can pick a favourable price. A close missed by the keeper can still settle late, up to 6 hours after close. No human picks the price. Settlement batches post and resolve per asset; measured on a 30m roll on 11 Dec 2026, markets resolved a median of 11 seconds after close, down from 36 to 41 seconds before the batching fix. Measured, not guaranteed. | Yes, `Resolve` |
 | **Claim** | Agora pays winners stake times their locked odds, capped at 1000 USDC. Losers get nothing back. If nobody bet on the winning side, the pool keeps every stake. | Yes, `Claim` |
 | **Cancel** | If that price cannot be fetched, the market stays open until the grace deadline, then anyone can cancel after 7 days and every bettor gets a full refund by claiming. A bettor who does nothing keeps the refund waiting on their position, nothing is paid automatically, they claim it when they come back. | Yes, `CancelStale` |
 
@@ -85,6 +88,7 @@ If the close price cannot be fetched, the market stays open until the grace peri
 | **Config** | `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits live on chain, changeable without a redeploy |
 | **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, funded with 10,000 USDC on 10 Dec 2026 |
 | **Source** | `program/src/lib.rs` |
+| **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so Tier 1 stays untouched |
 | **Tests** | `cargo test`, 27 passed, 0 failed |
 
 ---
@@ -130,6 +134,20 @@ The price must be fresh. The program requires the price to be at most 300 second
 
 ---
 
+## Long Tail, user-created markets
+
+Tier 1 is the head: top 20 crypto, top 20 stocks. Long Tail is everything after that. Anyone can create a 24 hour pool market on a memecoin, and the market page, betting and settlement work the same for every token.
+
+- **Create**, paste the contract address in the Long Tail tab. Agora checks the token, you sign once, the market goes live. The creator chooses nothing else: name, logo, live price, starting price and duration all come from Agora, so a creator cannot rig their own market.
+- **Safety checks**, all from CoinGecko onchain data plus the mint account on chain: listed on CoinGecko, DEX liquidity at least 50,000 USD, 24 hour volume at least 10,000 USD, GT score at least 60, mint and freeze authority revoked. One live market per token, and at most 3 live created markets per wallet. A token that fails gets plain reasons, with the numbers.
+- **Question**, will the price go up or down in 24 hours? Yes means up, No means down. The starting price is the live CoinGecko price at creation.
+- **Pool**, the house seeds 57 USDC, half Yes, half No, so the pool is never empty. Bettors add 1 to 50 USDC per bet, repeat bets and both sides allowed, no multi, no cash out. Winners split the whole pool after a 2 percent fee: 1.5 percent to Agora, 0.5 percent to the creator, paid automatically to the creator wallet at resolve. There is nothing for a creator to claim.
+- **Creator rules**, the creator pays a 1 SOL creation fee and cannot bet on their own market, blocked on chain. The fee and seed amounts live in a config account in the program, enforced on chain and changeable without a redeploy, never hardcoded and never chosen by the caller.
+- **Settlement**, the keeper settles recorded markets only, on the CoinGecko price at close. A market created by calling the program directly, bypassing the safety checks, never settles. If the token rugs, liquidity collapses or the price feed dies before close, the market voids and everyone is refunded in full, creator included.
+- **My Long Tail**, the profile section for creators: total earned from fees as the headline number, live created count out of 3, and every created market with its pool, status and fee, projected while live, exact once resolved.
+
+---
+
 ## How CoinGecko API is used
 
 CoinGecko API data is a core part of the product, not a sticker.
@@ -138,7 +156,7 @@ CoinGecko API data is a core part of the product, not a sticker.
 - **Open price**, the CoinGecko price when the market opens.
 - **Close price**, the CoinGecko price at the close time. The keeper posts that price on chain, and the program settles on it.
 - **Live prices**, the keeper posts a fresh CoinGecko price for all 40 assets every 1 minute, so the odds you see are at most about a minute old. Live prices in the app come from CoinGecko through the server side API, never with the key in the browser.
-- **Tier 2**, planned, not built yet. Any user will be able to create a market on any CoinGecko verified Solana token. Winner takes all. Minimums are 50,000 USDC liquidity and 10,000 USDC 24 hour volume before a user market can be created, and the creator cannot bet on their own market. The check uses `checks=good_gt_score` plus mint authority, freeze authority and holder distribution.
+- **Long Tail checks**, live. Creating a user market runs the token through CoinGecko onchain data: listed on CoinGecko, DEX liquidity, 24 hour volume and GT score, plus mint and freeze authority read from the mint account on chain. The close price for a Long Tail market is the CoinGecko price at close, same as Tier 1.
 
 Data by CoinGecko API, on every screen that shows CoinGecko data.
 
@@ -146,12 +164,13 @@ Data by CoinGecko API, on every screen that shows CoinGecko data.
 
 ## Tech stack
 
-- **Smart contract**, Native Rust, no Anchor, deployed on Solana Devnet
+- **Smart contracts**, Native Rust, no Anchor, two programs on Solana Devnet: Tier 1 in `program/`, Long Tail in `program-tier2/`
 - **Frontend**, React 19 + Vite + TypeScript
 - **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
 - **Oracle**, CoinGecko API, keeper posted close price, snapshot settlement with a 6 hour late window
-- **Keeper**, Node, creates markets every 5 minutes, posts live prices every 1 minute, settles every 30 minutes in five shards
-- **Storage**, Supabase, Top 20 locks, profiles, bets, share codes
+- **Keeper**, Node, creates markets, posts live prices, settles closes, and settles recorded Long Tail markets. The Tier 2 API endpoints live in `api/tier2.ts`, routed by an `action` parameter
+- **Storage**, Supabase, Top 20 locks, profiles, bets, share codes, user-created markets
+- **Mobile**, bottom navigation with Home, Long Tail, Open Bets and Profile, slip count badge on the floating slip button, wallet button top right beside the logo
 - **Deploy**, Vercel
 
 ---
@@ -217,7 +236,7 @@ npm start
 
 It signs with `hidden_files/agora-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Market creation costs about 0.00197 SOL rent per market, which is never reclaimed, because the program has no close instruction. Posting a live price costs 5000 lamports per asset.
 
-The keeper runs as three passes: create-only every 5 minutes, prices-only every 1 minute, and settle-only every 30 minutes in five shards (house, crypto-a, crypto-b, stocks-a, stocks-b). The Vercel keeper at `/api/keeper` runs the same passes, called by cron-job.org, with `CRON_SECRET` in the Authorization header.
+The keeper runs as separate passes: create-only, prices-only, and settle-only in shards. A second keeper, `keeper/tier2-keeper.mjs`, settles recorded Long Tail markets at close, voids markets whose token rugged or whose price feed died, and claims the house seed share back. The Vercel keeper at `/api/keeper` runs the same Tier 1 passes, with `CRON_SECRET` in the Authorization header.
 
 ---
 
@@ -253,7 +272,8 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Real product people would use | Pick a time, bet, cash out, claim, markets keep recurring |
 | Working end to end demo | Program deployed, 160 markets live on devnet, frontend builds |
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
-| CoinGecko data at work | Top 20 ranking, open and close prices, live prices every minute, all from CoinGecko API |
+| CoinGecko data at work | Top 20 ranking, open and close prices, live prices, Long Tail token safety checks, all from CoinGecko API |
+| Long Tail | User-created memecoin markets live, safety checked with CoinGecko onchain data, creators earn 0.5 percent of the pool |
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
