@@ -9,15 +9,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Connection, PublicKey, Transaction } from '@solana/web3.js';
 import { confirmTransactionHttps, usdcToBaseUnits } from './lib/solana';
 import {
-  TIER2_CREATOR_FEE_SOL,
   TIER2_MAX_BET_USDC,
   TIER2_MIN_BET_USDC,
-  TIER2_SEED_USDC,
   TIER2_SIDE_NO,
   TIER2_SIDE_YES,
   decodeTier2Market,
   decodeTier2Position,
   fetchTier2Accounts,
+  fetchTier2Config,
   formatTokenPriceUsd,
   tier2CheckToken,
   tier2ClaimIx,
@@ -32,6 +31,7 @@ import {
   tier2PositionPda,
   tier2RecordMarket,
   type Tier2CheckResult,
+  type Tier2Config,
   type Tier2MarketListing,
   type Tier2MarketState,
   type Tier2PreparedCreate,
@@ -91,6 +91,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const [checking, setChecking] = useState(false);
   const [check, setCheck] = useState<Tier2CheckResult | null>(null);
   const [checkError, setCheckError] = useState('');
+  const [config, setConfig] = useState<Tier2Config | null>(null);
   const loadInFlight = useRef(false);
 
   useEffect(() => {
@@ -166,6 +167,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   }, [publicKey]);
 
   useEffect(() => {
+    void fetchTier2Config().then((c) => { if (c) setConfig(c); });
     void load();
     const timer = setInterval(() => void load(), 15_000);
     return () => clearInterval(timer);
@@ -465,7 +467,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         {isLive && panelOpen && (
           <div className="t2-bet-panel">
             {isCreator ? (
-              <p>You created this market, so you cannot bet on it. You earn 0.5 percent of the pool when it settles.</p>
+              <p>You created this market, so you cannot bet on it. You earn a share of the pool when it settles.</p>
             ) : (
               <>
                 <label htmlFor={`t2-stake-${row.address}`}>
@@ -528,15 +530,33 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       {busy && <p className="notice" role="status">Working: {busy}</p>}
       {notice && <div className="notice" role="status">{notice}</div>}
 
+      <section className="market-list" aria-label="Long Tail">
+        <h2>Long Tail</h2>
+        <p className="market-note">
+          Will the price go up or down in 24 hours? Yes is up, No is down. Bets are{' '}
+          {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
+        </p>
+        {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
+        {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
+        {!loading && !listError && liveRows.length === 0 && (
+          <p className="market-note">No live memecoin markets yet. Create the first one below.</p>
+        )}
+        {liveRows.map(renderRow)}
+      </section>
+
+      {closedRows.length > 0 && (
+        <section className="market-list" aria-label="Closed memecoin markets">
+          <h2>Closed memecoin markets</h2>
+          {closedRows.map(renderRow)}
+        </section>
+      )}
       <section className="card" id="t2-create">
         <h2>Create a market</h2>
         <p>
           Any asset CoinGecko knows becomes a market. Paste a Solana token contract
-          address, Agora checks it, you sign and pay{' '}
-          {TIER2_CREATOR_FEE_SOL} SOL, and a 24 hour market goes live. Agora seeds the pool
-          with {TIER2_SEED_USDC} USDC, half Yes and half No. You earn 0.5 percent of the
-          pool and cannot bet on your own market. One live market per token, up to 3 per
-          wallet.
+          address, Agora checks it, you sign{config ? ` and pay ${config.creatorFeeSol} SOL` : ''},
+          and the market goes live{config ? `, seeded with ${config.seedUsdc} USDC, half Yes and half No` : ''}.
+          You earn a share of the pool and cannot bet on your own market.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
         <input
@@ -573,7 +593,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               {check.token.freezeAuthorityRevoked ? 'wallets cannot be frozen' : 'wallets can still be frozen'}
             </p>
             {check.creatorLiveCount !== null && publicKey && (
-              <p>You have {check.creatorLiveCount} of 3 live created markets.</p>
+              <p>You have {check.creatorLiveCount} live created markets.</p>
             )}
           </div>
         )}
@@ -594,38 +614,17 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         {check?.ok && check.token && !check.liveMarket && (
           <div>
             <p>
-              Creating costs {TIER2_CREATOR_FEE_SOL} SOL. The starting price is the live price
-              when you sign, about {formatTokenPriceUsd(check.token.priceUsd)}. You earn 0.5
-              percent of the pool at settlement and cannot bet on this market.
+              {config ? `Creating costs ${config.creatorFeeSol} SOL. ` : ''}The starting price is
+              the live price when you sign, about {formatTokenPriceUsd(check.token.priceUsd)}.
+              You earn a share of the pool at settlement and cannot bet on this market.
             </p>
             <button type="button" className="btn green" disabled={!!busy} onClick={() => void onCreate()}>
-              {publicKey ? `Create market, pay ${TIER2_CREATOR_FEE_SOL} SOL` : 'Connect wallet to create'}
+              {publicKey ? (config ? `Create market, pay ${config.creatorFeeSol} SOL` : 'Create market') : 'Connect wallet to create'}
             </button>
           </div>
         )}
       </section>
 
-      <section className="market-list" aria-label="Long Tail">
-        <h2>Long Tail</h2>
-        <p className="market-note">
-          Will the price go up or down in 24 hours. Yes is up, No is down. Bets are{' '}
-          {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool after a
-          2 percent fee.
-        </p>
-        {loading && listings.length === 0 && <p className="market-note">Loading memecoin markets...</p>}
-        {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
-        {!loading && !listError && liveRows.length === 0 && (
-          <p className="market-note">No live memecoin markets yet. Create the first one above.</p>
-        )}
-        {liveRows.map(renderRow)}
-      </section>
-
-      {closedRows.length > 0 && (
-        <section className="market-list" aria-label="Closed memecoin markets">
-          <h2>Closed memecoin markets</h2>
-          {closedRows.map(renderRow)}
-        </section>
-      )}
     </div>
   );
 }

@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PublicKey } from '@solana/web3.js';
 import {
+  TIER2_CREATOR_FEE_BPS,
   TIER2_MAX_LIVE_CREATED,
   TIER2_SIDE_YES,
   decodeTier2Market,
@@ -216,7 +217,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         <div className="creator-total-lbl">Total earned from creator fees</div>
         <p>
           {liveRows.length} of {TIER2_MAX_LIVE_CREATED} live created markets. Creator fees
-          are 0.5 percent of the pool, paid to your wallet automatically when a market
+          are {TIER2_CREATOR_FEE_BPS / 100} percent of the pool, paid to your wallet automatically when a market
           resolves. There is nothing to claim.
         </p>
       </div>

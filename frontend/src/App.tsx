@@ -4073,7 +4073,7 @@ export default function App() {
                   );
                 })()}
               </div>
-              <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</div>
+              <div className={`market-change ${change === null ? '' : change >= 0 ? 'pct-up' : 'pct-down'}`}>{change === null ? '' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}% 24h`}</div>
               {odds ? (
                 <>
                   <button type="button" disabled={!!busy || rowStaleYes} title={rowStaleYes ? `Too many bets already on Yes for ${row.symbol}` : undefined} className={`odds-btn yes${rowInSlipYes ? ' selected' : ''}${rowStaleYes ? ' stale' : ''}`} onClick={(e) => { e.stopPropagation(); addRowToSlip(row.symbol, SIDE_YES); }}>{rowStaleYes ? 'Yes full' : `Yes ${formatOdds(odds.yes)}`}</button>
@@ -4166,7 +4166,6 @@ export default function App() {
             <button className="btn" type="button" onClick={() => setConfirmedSingle(null)}>Dismiss</button>
           </div>
         )}
-        <p>Limits: max {MULTI_MAX_LEGS} picks, stake {MULTI_MIN_STAKE_USDC} to {slipMaxStakeForCount.toFixed(2)} USDC, max win {MULTI_MAX_PAYOUT_USDC} USDC, no more than {AGGREGATE_MAX_LIABILITY_USDC} USDC on one asset on one side.</p>
         {prunedSlipCount > 0 && (
           <p>A pick closed while you were building this slip, so it was removed.</p>
         )}

@@ -494,16 +494,25 @@ async function buildLockFromCoinGecko(): Promise<{ crypto: { symbol: string; id:
   return { crypto, stocks };
 }
 
-// Threshold from the live price: 2 decimals for SOL and ETH,
-// whole dollars for BTC.
+// Threshold decimals follow price size, never an asset list.
+// Rounding every asset to two decimals put DOGE at $0.0469
+// against a $0.05 threshold, 6 percent away, odds at the cap.
+function thresholdDecimals(priceUsd: number): number {
+  const size = Math.abs(priceUsd);
+  if (size >= 10000) return 0;
+  if (size >= 100) return 2;
+  if (size >= 10) return 3;
+  if (size >= 0.5) return 4;
+  if (size >= 0.1) return 5;
+  return 6;
+}
 function thresholdForAsset(asset: string, priceUsd: number): number {
-  if (asset === 'BTC') return Math.max(1, Math.round(priceUsd));
-  return Math.max(0.01, Math.round(priceUsd * 100) / 100);
+  const factor = 10 ** thresholdDecimals(priceUsd);
+  return Math.max(1 / factor, Math.round(priceUsd * factor) / factor);
 }
 
-// Threshold as text in a market question: whole dollars for BTC.
 function thresholdTextForAsset(asset: string, thresholdUsd: number): string {
-  return asset === 'BTC' ? thresholdUsd.toFixed(0) : thresholdUsd.toFixed(2);
+  return thresholdUsd.toFixed(thresholdDecimals(thresholdUsd));
 }
 
 function json(res: any, status: number, body: unknown): void {

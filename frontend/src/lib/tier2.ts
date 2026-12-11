@@ -39,10 +39,9 @@ export const TIER2_SIDE_YES = 1;
 export const TIER2_SIDE_NO = 2;
 export const TIER2_MIN_BET_USDC = 1;
 export const TIER2_MAX_BET_USDC = 50;
-// Display values. The program reads the real fee and seed from
-// its config account on chain, so these only label the page.
-export const TIER2_CREATOR_FEE_SOL = 1;
-export const TIER2_SEED_USDC = 57;
+// Fee and seed are read from the config account on chain by
+// fetchTier2Config below, never labelled from constants here,
+// so the page cannot show stale numbers when config changes.
 export const TIER2_FEE_BPS = 200;
 export const TIER2_CREATOR_FEE_BPS = 50;
 export const TIER2_MAX_LIVE_CREATED = 3;
@@ -314,6 +313,28 @@ export async function fetchTier2Accounts(
     }
   }
   return null;
+}
+
+export interface Tier2Config {
+  creatorFeeSol: number;
+  seedUsdc: number;
+  durationSecs: number;
+}
+
+// Config account layout, program-tier2 state.rs: fee lamports
+// at 40, seed base at 48, duration secs at 56, all u64 or i64
+// little endian.
+export async function fetchTier2Config(): Promise<Tier2Config | null> {
+  const [config] = tier2ConfigPda();
+  const infos = await fetchTier2Accounts([config]);
+  const info = infos?.[0];
+  if (!info || info.data.length < 64) return null;
+  const view = new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength);
+  return {
+    creatorFeeSol: Number(view.getBigUint64(40, true)) / 1_000_000_000,
+    seedUsdc: Number(view.getBigUint64(48, true)) / 1_000_000,
+    durationSecs: Number(view.getBigInt64(56, true)),
+  };
 }
 
 // Pool maths, same as the program: fees floor at resolve, the
