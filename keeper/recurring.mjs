@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import {
   Connection,
   Keypair,
@@ -97,26 +98,36 @@ import { ed25519 } from '@noble/curves/ed25519';
 //   live price can never overwrite a close price the settle
 //   keeper is about to resolve against.
 //
-// Helius RPC: the keeper uses HELIUS_API_KEY from the
-// environment or hidden_files/helius-rpc-url.txt when set, and
-// falls back to the public devnet RPC without it. The key lives
-// in Vercel env only, and the Vercel API does not return
-// sensitive env values (verified 8 Dec 2026: the env read
-// returns no value), so there is no safe route to fetch it into
-// this local keeper without typing it, which is forbidden. The
-// Helius sub-part is blocked on that, and the keeper runs on
-// the public RPC with retry and backoff until a safe route
-// exists. Do not paste a key into any file to work around it.
+// Helius RPC, 11 Dec 2026: the keeper uses the new Helius key (second
+// free account, created 10 Dec, connected 11 Dec as custom.helius)
+// through the Secure Vault surrogate. At startup it asks authd for a
+// fresh surrogate via keeper/get-helius-surrogate.py and uses that as
+// the api-key; Sentinel swaps the surrogate for the real key on the
+// outbound request, so the real key never sits in a file, an env var
+// or a log. If the surrogate fetch fails, it falls back to
+// HELIUS_API_KEY from the environment or
+// hidden_files/helius-rpc-url.txt (the old Gerda-2 key), and without
+// either it falls back to the public devnet RPC. The Vercel keeper
+// cannot use the surrogate (no authd on Vercel), so api/keeper.ts
+// still reads HELIUS_API_KEY from Vercel env vars, and the two
+// keepers now use different keys by design. Never paste a key into
+// any file to work around this; the surrogate is the route.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HELIUS_API_KEY = process.env.HELIUS_API_KEY || (() => {
+function heliusSurrogate() {
+  try {
+    const out = execFileSync('python3', [path.join(__dirname, 'get-helius-surrogate.py')], { encoding: 'utf8', timeout: 10000 }).trim();
+    return out.startsWith('hsurr:') ? out : '';
+  } catch { return ''; }
+}
+const HELIUS_API_KEY = heliusSurrogate() || process.env.HELIUS_API_KEY || (() => {
   try {
     const p = path.join(__dirname, '..', 'hidden_files', 'helius-rpc-url.txt');
     return fs.readFileSync(p, 'utf8').trim();
   } catch { return ''; }
 })();
 const RPC_URL = HELIUS_API_KEY
-  ? `https://devnet.helius-rpc.com/?api-key=${HELIUS_API_KEY}`
+  ? `https://devnet.helius-rpc.com/?api-key=${encodeURIComponent(HELIUS_API_KEY)}`
   : 'https://api.devnet.solana.com';
 const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
 const PROGRAM_ID = new PublicKey('8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2');
@@ -1011,13 +1022,56 @@ function formatTxErr(err) {
   }
 }
 
+// A send that fails simulation with 'Blockhash not found' is
+// retried with a fresh blockhash. web3.js caches the blockhash
+// for 30 seconds, so one bad blockhash from the RPC fails every
+// send in that window, which is what killed whole rolls. A
+// failed simulation never submits, so the retry cannot double
+// send. Each retry fetches a fresh blockhash, re-signs the same
+// transaction and sends it raw.
+function isBlockhashNotFound(e) {
+  const msg = String(e && e.message ? e.message : e).toLowerCase();
+  return msg.includes('blockhash not found');
+}
+
+async function sendWithFreshBlockhash(connection, tx, signers, label) {
+  const latest = await withRpcRetry(
+    () => connection.getLatestBlockhash('confirmed'),
+    `${label} fresh blockhash`,
+  );
+  tx.recentBlockhash = latest.blockhash;
+  tx.lastValidBlockHeight = latest.lastValidBlockHeight;
+  tx.sign(...signers);
+  const wire = tx.serialize();
+  return withRpcRetry(
+    () => connection.sendRawTransaction(wire),
+    `${label} send retry`,
+  );
+}
+
 async function sendAndConfirmHttps(connection, tx, signers, label) {
   // A send that hits a 429 is retried: Solana dedups a
   // re-sent identical transaction, so a retry is safe.
-  const sig = await withRpcRetry(
-    () => connection.sendTransaction(tx, signers),
-    `${label} send`,
-  );
+  let sig;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      await sleep(attempt === 1 ? 1000 : 2000);
+      log({ action: 'blockhash retry', label, attempt: attempt + 1, error: String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 200) });
+    }
+    try {
+      sig = attempt === 0
+        ? await withRpcRetry(
+          () => connection.sendTransaction(tx, signers),
+          `${label} send`,
+        )
+        : await sendWithFreshBlockhash(connection, tx, signers, label);
+      break;
+    } catch (e) {
+      if (!isBlockhashNotFound(e) || attempt === 2) throw e;
+      lastErr = e;
+    }
+  }
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
     let status = null;

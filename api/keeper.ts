@@ -1123,6 +1123,38 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
   };
 
+  // A send that fails simulation with 'Blockhash not found' is
+  // retried with a fresh blockhash. web3.js caches the blockhash
+  // for 30 seconds, so one bad blockhash from the RPC fails every
+  // send in that window, which is what killed whole rolls. A
+  // failed simulation never submits, so the retry cannot double
+  // send. Each retry fetches a fresh blockhash, re-signs the same
+  // transaction and sends it raw.
+  function isBlockhashNotFound(e: any): boolean {
+    const msg = String(e && e.message ? e.message : e).toLowerCase();
+    return msg.includes('blockhash not found');
+  }
+
+  async function sendWithFreshBlockhash(
+    connection: Connection,
+    tx: Transaction,
+    signers: any[],
+    label: string,
+  ): Promise<string> {
+    const latest = await withRpcRetry(
+      () => connection.getLatestBlockhash('confirmed'),
+      `${label} fresh blockhash`,
+    );
+    tx.recentBlockhash = latest.blockhash;
+    tx.lastValidBlockHeight = latest.lastValidBlockHeight;
+    tx.sign(...signers);
+    const wire = tx.serialize();
+    return withRpcRetry(
+      () => connection.sendRawTransaction(wire),
+      `${label} send retry`,
+    );
+  }
+
   async function sendAndConfirmHttps(
     connection: Connection,
     tx: Transaction,
@@ -1131,10 +1163,26 @@ export default async function handler(req: any, res: any): Promise<void> {
   ): Promise<string> {
     // A send that hits a 429 is retried: Solana dedups a
     // re-sent identical transaction, so a retry is safe.
-    const sig = await withRpcRetry(
-      () => connection.sendTransaction(tx, signers),
-      `${label} send`,
-    );
+    let sig: string;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await sleep(attempt === 1 ? 1000 : 2000);
+        log({ action: 'blockhash retry', label, attempt: attempt + 1, error: String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 200) });
+      }
+      try {
+        sig = attempt === 0
+          ? await withRpcRetry(
+            () => connection.sendTransaction(tx, signers),
+            `${label} send`,
+          )
+          : await sendWithFreshBlockhash(connection, tx, signers, label);
+        break;
+      } catch (e: any) {
+        if (!isBlockhashNotFound(e) || attempt === 2) throw e;
+        lastErr = e;
+      }
+    }
     const deadline = Math.min(Date.now() + 20_000, startedAt + PASS_BUDGET_MS);
     while (Date.now() < deadline) {
       let status: any = null;
