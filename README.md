@@ -40,18 +40,21 @@ Data by CoinGecko API.
 
 ## The 60-second pitch
 
-Creating a prediction market today means finding liquidity, setting odds, and trusting someone to resolve it by hand. For a short market, like will SOL go up in the next 30 minutes, that work costs more than the market is worth, so those markets never exist.
+Prediction markets today list what the platform chooses. Short crypto markets exist, but only on assets a big platform picks, and they trade like order books. If your token is not listed, your market does not exist. Creating one yourself means finding liquidity, setting odds, and trusting someone to resolve it by hand.
 
-Agora turns it into three steps:
+Agora is built differently. It is a betting slip for prices.
 
-1. **Tap Yes or No**, devnet USDC only. The pick goes straight on your slip. Odds are fixed at bet time, payout is stake times odds, capped at 1000 USDC.
-2. **Place the slip**, one pick places as a single bet, two or more place as one multi bet. You can build the slip without a wallet, you only connect one to place.
-3. **Claim your winnings**, Agora pays winners stake times their locked odds. The keeper posts the CoinGecko close price on chain and the program settles on it, nobody resolves by hand. Every market row shows the age of the price behind it, so you always know how fresh it is.
+Every day, the top 20 crypto and top 20 stocks come straight from CoinGecko. No hardcoded list. If a coin drops out, its market drops with it. Markets open automatically, 30 minutes to 1 day: will it close above the price it started at, Yes or No.
 
-Or create your own market. Paste a memecoin contract address in the Long Tail tab, Agora checks the token against CoinGecko onchain data, you sign once, and a 24 hour Yes or No pool market goes live. Creators earn 0.5 percent of the pool and risk nothing beyond the creation fee.
+1. **Tap Yes or No.** The pick goes on your slip, odds fixed when you bet, payout is stake times odds, capped at 1000 USDC.
+2. **Place the slip.** One pick is a single, two or more is a multi. Build the slip without a wallet, connect one only to place. Cash out early if you change your mind.
+3. **Claim.** Settlement reads the CoinGecko close price on chain, nobody resolves by hand. Every market row shows the age of the price behind it, so you always know how fresh it is.
 
-Solana makes this practical: fees are tiny, settlement is fast, and a market works with just two people, because Agora takes the other side of every bet instead of trading against an AMM.
+No liquidity hunt: Agora takes the other side of every bet, so a market works with one bettor, no AMM, no waiting for a counterparty.
 
+And Long Tail covers the rest. Paste a Solana memecoin contract address, Agora checks it against CoinGecko onchain data, you sign once, and a 24 hour Yes or No pool market goes live. Creators earn 0.5 percent of the pool and risk nothing beyond the creation fee.
+
+Top 20 for the head. Long Tail for everything else. Solana makes it practical: fees are tiny and settlement is fast.
 ---
 
 ## How it works
