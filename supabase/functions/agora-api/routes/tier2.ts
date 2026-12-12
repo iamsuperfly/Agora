@@ -1794,14 +1794,24 @@ async function recordSellQuote(args: {
     status: 'quoted',
     updated_at: new Date().toISOString(),
   };
-  // Upsert on the exact quote key: a retried prepare for the
-  // same co-signed quote refreshes one row, never duplicates.
-  await sb(
-    'long_tail_sells?on_conflict=wallet_address,market_address,side,stake_usdc,quote_ts,live_price_micro_usd',
-    'POST',
-    row,
-    'resolution=merge-duplicates,return=minimal',
+  // One row per exact co-signed quote: a retried prepare for
+  // the same quote refreshes it, never duplicates. Select then
+  // insert or update, because the quote key is a partial unique
+  // index and PostgREST on_conflict cannot name its predicate.
+  const existing = await sb(
+    `long_tail_sells?wallet_address=eq.${encodeURIComponent(args.wallet)}` +
+      `&market_address=eq.${encodeURIComponent(args.marketAddress)}` +
+      `&side=eq.${args.side}&stake_usdc=eq.${args.stakeBase / 1_000_000}` +
+      `&quote_ts=eq.${args.quoteTs}&live_price_micro_usd=eq.${args.livePriceMicroUsd}` +
+      `&select=id,status&limit=1`,
   );
+  const hit = Array.isArray(existing) ? existing[0] : null;
+  if (hit && hit.status === 'confirmed') return;
+  if (hit) {
+    await sb(`long_tail_sells?id=eq.${hit.id}`, 'PATCH', row, 'return=minimal');
+    return;
+  }
+  await sb('long_tail_sells', 'POST', row, 'return=minimal');
 }
 
 interface ChainSell {
