@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AGORA_LOGO_URL } from './lib/logo';
+import { useWallet } from '@solana/wallet-adapter-react';
+import { useWalletModal } from '@solana/wallet-adapter-react-ui';
 
 // Agora docs, 12 Dec 2026. One clean page at /docs, Gloam style:
 // a sticky sidebar on desktop, a scrolling section bar on mobile,
@@ -83,6 +85,76 @@ function TryIt() {
         ))}
       </div>
       {output && <pre className="docs-try-output">{output}</pre>}
+    </div>
+  );
+}
+
+function GetApiKey() {
+  const { publicKey, signMessage, connected } = useWallet();
+  const { setVisible } = useWalletModal();
+  const [apiKey, setApiKey] = useState('');
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  async function issue() {
+    if (!connected || !publicKey) {
+      setStatus('Connect your wallet first, then tap Get my API key again.');
+      setVisible(true);
+      return;
+    }
+    if (!signMessage) {
+      setStatus('This wallet cannot sign messages here. Try Phantom or Solflare.');
+      return;
+    }
+    setBusy(true);
+    setCopied(false);
+    setStatus('Sign the message in your wallet. It moves no money and costs no fee.');
+    try {
+      const wallet = publicKey.toBase58();
+      const message = `Agora API key\nWallet: ${wallet}\nTime: ${Math.floor(Date.now() / 1000)}`;
+      const signed = await signMessage(new TextEncoder().encode(message));
+      const signature = btoa(String.fromCharCode(...signed));
+      const res = await fetch('/api/v1/keys', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ wallet, message, signature }),
+      });
+      const body = await res.json();
+      if (!res.ok || !body.apiKey) throw new Error(body.error || 'Key issuance failed');
+      setApiKey(body.apiKey);
+      setStatus('Your personal read only API key is ready. Copy it into your own code as AGORA_API_KEY.');
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : 'Key issuance failed. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyKey() {
+    await navigator.clipboard.writeText(apiKey);
+    setCopied(true);
+  }
+
+  return (
+    <div className="docs-key-box">
+      <ol>
+        <li>Tap <b>Get my API key</b>. If no wallet is connected, the wallet picker opens.</li>
+        <li>Connect Phantom or Solflare, then tap the button again.</li>
+        <li>Sign the plain message in your wallet. No transaction, no fee, no money moves.</li>
+        <li>Copy the key shown here and send it as the <code>X-Agora-Key</code> header.</li>
+      </ol>
+      <button type="button" className="docs-key-button" onClick={issue} disabled={busy}>
+        {busy ? 'Waiting for signature' : connected ? 'Get my API key' : 'Connect wallet and get my API key'}
+      </button>
+      {publicKey && <p className="docs-key-wallet">Connected wallet: <code>{publicKey.toBase58()}</code></p>}
+      {status && <p role="status">{status}</p>}
+      {apiKey && (
+        <div className="docs-key-result">
+          <code>{apiKey}</code>
+          <button type="button" onClick={copyKey}>{copied ? 'Copied' : 'Copy key'}</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -265,7 +337,7 @@ export default function Docs() {
           </section>
 
           <section id="api" className="docs-section">
-            <h2>Agora for developers: the Market API</h2>
+            <h2>Agora Market API</h2>
             <p>
               Agora is market infrastructure, so the markets are readable by other builders, not only by
               this site. The Agora Market API is a free, read only REST API over the same markets, pools
@@ -293,11 +365,11 @@ export default function Docs() {
             <pre>{`Agora API key
 Wallet: <your wallet address>
 Time: <unix seconds>`}</pre>
+            <GetApiKey />
             <p>
-              The reply carries your personal <code>apiKey</code>. Keep it in your own code as the{' '}
-              <code>AGORA_API_KEY</code> environment variable, never in a public page or repo. An early
-              public test key was used while the API was being tested, it is now retired and stale, and
-              it no longer works.
+              Keep your key in your own code as the <code>AGORA_API_KEY</code> environment variable,
+              never in a public page or repo. An early public test key was used while the API was
+              being tested, it is now retired and stale, and it no longer works.
             </p>
             <h3>Try it in your browser</h3>
             <p>

@@ -19,7 +19,13 @@ const isDocs = /^\/docs\/?$/.test(window.location.pathname);
 ReactDOM.createRoot(document.getElementById('root')!).render(
   isDocs ? (
     <React.StrictMode>
-      <Docs />
+      <ConnectionProvider endpoint={RPC_URL}>
+        <WalletProvider wallets={wallets} autoConnect>
+          <WalletModalProvider>
+            <Docs />
+          </WalletModalProvider>
+        </WalletProvider>
+      </ConnectionProvider>
     </React.StrictMode>
   ) : (
   <React.StrictMode>
