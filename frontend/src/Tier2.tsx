@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Connection, PublicKey, Transaction } from '@solana/web3.js';
 import { confirmTransactionHttps, usdcToBaseUnits } from './lib/solana';
+import { sendWalletTransaction } from './lib/walletTx';
 import {
   TIER2_MAX_BET_USDC,
   TIER2_MIN_BET_USDC,
@@ -306,7 +307,9 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     setNotice('');
     try {
       const tx = await build();
-      const sig = await sendTransaction(tx, connection);
+      const sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
+        setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
+      );
       await confirmTransactionHttps(connection, sig);
       setNotice(`${label} confirmed.`);
       return sig;
@@ -396,7 +399,9 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             : 'Create series',
         );
         const tx = Transaction.from(Buffer.from(ready.transactions[i], 'base64'));
-        const sig = await sendTransaction(tx, connection);
+        const sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
+          setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
+        );
         await confirmTransactionHttps(connection, sig);
         signatures.push(sig);
       }

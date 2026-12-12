@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Connection, PublicKey, Transaction } from '@solana/web3.js';
 import { confirmTransactionHttps } from './lib/solana';
+import { sendWalletTransaction } from './lib/walletTx';
 import {
   TIER2_SIDE_NO,
   TIER2_SIDE_YES,
@@ -184,7 +185,9 @@ export default function LongTailPositions({
       const ataIx = await tier2EnsureUsdcAtaIx(connection, publicKey, publicKey);
       if (ataIx) tx.add(ataIx);
       tx.add(await tier2ClaimIx(publicKey, row.market.address));
-      const sig = await sendTransaction(tx, connection);
+      const sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
+        setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
+      );
       await confirmTransactionHttps(connection, sig);
       setNotice('Claim confirmed.');
       void load();
@@ -257,7 +260,9 @@ export default function LongTailPositions({
       const tx = Transaction.from(
         Buffer.from(sellQuote.prepared.transaction, 'base64'),
       );
-      const sig = await sendTransaction(tx, connection);
+      const sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
+        setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
+      );
       await confirmTransactionHttps(connection, sig);
       setNotice(
         `Sold ${sellQuote.prepared.quote.sharesSold.toFixed(2)} ${side === TIER2_SIDE_YES ? 'Yes' : 'No'} shares for about ${formatUsdc(sellQuote.prepared.quote.payoutUsdc)} USDC.`,

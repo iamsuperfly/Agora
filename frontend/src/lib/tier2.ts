@@ -38,6 +38,7 @@
 // program-tier2/src/state.rs, offsets documented there and
 // repeated at each decoder below.
 import { apiFetch } from './api';
+import { plainWalletError } from './walletTx';
 import {
   Connection,
   PublicKey,
@@ -985,6 +986,8 @@ export async function tier2FetchLivePrices(
 // market closed for betting, 4 bet too small, 5 bet too large,
 // 6 creator cannot bet, 7 already claimed, 8 nothing to claim.
 export function tier2PlainTxError(err: unknown): string {
+  const walletPlain = plainWalletError(err);
+  if (walletPlain) return walletPlain;
   const text = err instanceof Error ? `${err.message} ${err.name}` : String(err);
   if (/Custom: 6|0x6\b|CreatorCannotBet/i.test(text)) {
     return 'You created this market, so you cannot bet on it.';

@@ -5,6 +5,7 @@ import ReactDOM from 'react-dom/client';
 import { ConnectionProvider, WalletProvider } from '@solana/wallet-adapter-react';
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui';
 import { PhantomWalletAdapter } from '@solana/wallet-adapter-phantom';
+import { WalletAdapterNetwork } from '@solana/wallet-adapter-base';
 import { SolflareWalletAdapter } from '@solana/wallet-adapter-solflare';
 import { RPC_URL } from './lib/solana';
 import App from './App';
@@ -12,7 +13,15 @@ import Docs from './Docs';
 import './index.css';
 import '@solana/wallet-adapter-react-ui/styles.css';
 
-const wallets = [new PhantomWalletAdapter(), new SolflareWalletAdapter()];
+// Agora is devnet only. The Solflare adapter must be told, its
+// SDK defaults to mainnet-beta and then sends signing requests
+// tagged mainnet for devnet transactions, so Solflare never
+// showed an approval prompt for place bet and friends,
+// 12 Dec 2026.
+const wallets = [
+  new PhantomWalletAdapter(),
+  new SolflareWalletAdapter({ network: WalletAdapterNetwork.Devnet }),
+];
 
 const isDocs = /^\/docs\/?$/.test(window.location.pathname);
 

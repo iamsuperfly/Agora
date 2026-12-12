@@ -1,4 +1,5 @@
 import { apiUrl } from './lib/api';
+import { plainWalletError, sendWalletTransaction } from './lib/walletTx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
@@ -3047,6 +3048,8 @@ export default function App() {
     if (err instanceof Error && /was not placed|could not be refreshed|Odds moved a lot/.test(err.message)) {
       return err.message;
     }
+    const walletPlain = plainWalletError(err);
+    if (walletPlain) return walletPlain;
     if (/0x15|Custom: 21|HouseLiabilityExceeded/i.test(text)) {
       return 'That win is too large for this market. Try a smaller stake, a different pick, or a longer market.';
     }
@@ -3091,7 +3094,9 @@ export default function App() {
     let sig = '';
     try {
       const tx = await build();
-      sig = await sendTransaction(tx, connection);
+      sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
+        setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
+      );
       await confirmTransactionHttps(connection, sig);
     } catch (err) {
       const plain = plainTxError(err);
