@@ -10,7 +10,7 @@
 
 Built for the **Long Tail Hackathon, Consumer Apps track**
 
-### [Live app](https://agora-alpha-nine.vercel.app) · [Program on Solana Explorer](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Agora)
+### [Live app](https://agora-alpha-nine.vercel.app) · [Docs](https://agora-alpha-nine.vercel.app/docs) · [API docs](https://agora-alpha-nine.vercel.app/docs#api) · [Program on Solana Explorer](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Agora)
 
 Data by CoinGecko API.
 

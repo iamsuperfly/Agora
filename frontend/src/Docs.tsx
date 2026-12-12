@@ -1,0 +1,375 @@
+import { useEffect } from 'react';
+import { AGORA_LOGO_URL } from './lib/logo';
+
+// Agora docs, 12 Dec 2026. One clean page at /docs, Gloam style:
+// a sticky sidebar on desktop, a scrolling section bar on mobile,
+// plain language, facts taken from the live product and README.
+// Amounts held in program config (Long Tail seed, creation fee)
+// are never written here as fixed numbers: the docs say where the
+// live value is read from, and the create flow shows the exact
+// amount at the check step.
+
+const SECTIONS = [
+  ['overview', 'Overview'],
+  ['quickstart', 'Quickstart'],
+  ['markets', 'Markets'],
+  ['long-tail', 'Long Tail'],
+  ['settlement', 'Settlement'],
+  ['api', 'API'],
+  ['programs', 'Programs'],
+  ['faq', 'FAQ'],
+] as const;
+
+const ENDPOINTS: Array<[string, string]> = [
+  ['GET /api/v1', 'Endpoint index. No key needed.'],
+  ['POST /api/v1/keys', 'Free API key for a signed wallet.'],
+  ['GET /api/v1/prices', 'Live prices, top 20 crypto and top 20 stocks from the daily lock.'],
+  ['GET /api/v1/markets', 'Tier 1 markets with live odds. Filters: asset_class=stocks|crypto, asset=NVDA, duration=30m|1h|4h|1d.'],
+  ['GET /api/v1/markets/{id}', 'One Tier 1 market, current, settled or older.'],
+  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and share cent prices. Filter: status=open|closed.'],
+  ['GET /api/v1/long-tail/{id}', 'One series by series id, or by any leg market id.'],
+  ['GET /api/v1/settled', 'Settled Tier 1 results, markets with bets first, stakes and bet counts.'],
+  ['GET /api/v1/booking/{code}', 'A booking code slip: locked odds, live odds, finished legs marked with their result.'],
+  ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks series creation runs.'],
+];
+
+export default function Docs() {
+  useEffect(() => {
+    document.title = 'Agora docs';
+    const id = window.location.hash.replace('#', '');
+    if (id) {
+      const el = document.getElementById(id);
+      if (el) window.setTimeout(() => el.scrollIntoView({ block: 'start' }), 50);
+    }
+  }, []);
+
+  return (
+    <div className="page docs-page">
+      <header className="topbar">
+        <a className="brand" href="/">
+          <img src={AGORA_LOGO_URL} alt="Agora logo" width="32" height="32" />
+          <span><strong>AGORA</strong><small>Solana prediction market</small></span>
+        </a>
+        <a className="profile-top-btn" href="/">Open the app</a>
+      </header>
+
+      <div className="docs-layout">
+        <nav className="docs-nav" aria-label="Docs sections">
+          <p className="docs-nav-title">Docs</p>
+          {SECTIONS.map(([id, label]) => (
+            <a key={id} href={`#${id}`}>{label}</a>
+          ))}
+          <a className="docs-nav-api" href="#api">Get an API key</a>
+        </nav>
+
+        <main className="docs-main">
+          <section id="overview" className="docs-section">
+            <h1>Agora docs</h1>
+            <p className="docs-lede">
+              Agora is a Yes or No USDC prediction market on Solana, led by stocks. Twenty tokenized
+              equities run 30 minute markets that settle every half hour, next to the top 20 crypto.
+              Any asset CoinGecko knows becomes a market: that is the long tail this product is built for.
+            </p>
+            <p>
+              The twenty stocks and twenty crypto come straight from CoinGecko every day, ranked by
+              market cap, with no hardcoded list. If an asset drops out of the top 20, its market drops
+              with it, and the asset that replaces it gets a market. Markets open automatically at four
+              durations, 30m, 1h, 4h and 1d: will the price close above the price it started at, Yes or No.
+            </p>
+            <p>
+              Agora takes the other side of every Tier 1 bet, so a market works with one bettor. No AMM,
+              no order book, no waiting for a counterparty. Long Tail is the other half: anyone can open
+              a pool market series on a Solana memecoin by pasting its contract address, after safety
+              checks run on CoinGecko onchain data.
+            </p>
+            <p>Data by CoinGecko API. Markets, pools and payouts live on Solana devnet.</p>
+          </section>
+
+          <section id="quickstart" className="docs-section">
+            <h2>Quickstart</h2>
+            <ol>
+              <li><b>Open the app.</b> Stocks load first, then Crypto, then Long Tail. Pick a duration: 30m, 1h, 4h or 1d.</li>
+              <li><b>Tap Yes or No.</b> The pick goes on your slip. One pick is a single, two or more is a multi with combined odds. You can build the slip with no wallet connected.</li>
+              <li><b>Place the slip.</b> Connect a wallet only at this step. Odds update live while you build and lock on chain when the bet is placed. Payout is stake times locked odds, capped at 1000 USDC.</li>
+              <li><b>Share it.</b> Book Bet makes a booking code for the slip. Anyone who loads the code gets the same picks at the live odds, with finished legs marked.</li>
+              <li><b>Cash out or claim.</b> Cash out any open bet early, or wait for close. Winners claim stake times locked odds after settlement.</li>
+            </ol>
+            <p>
+              You need devnet SOL for fees and devnet USDC to bet. Both are free from the Solana and
+              Circle faucets.
+            </p>
+          </section>
+
+          <section id="markets" className="docs-section">
+            <h2>Markets</h2>
+            <p>
+              Every Tier 1 market asks one question: will this asset close above the live price it
+              started at? Price strictly above the opening price means Yes wins, otherwise No wins.
+              The list locks once a day per Lagos day: that 24 hour period is only the list lock, not
+              a market duration.
+            </p>
+            <h3>Odds</h3>
+            <p>
+              Odds price from the live CoinGecko price, the opening price and the time left, with a
+              volatility floor per asset class held in the program config. Live odds update on the slip
+              until the bet is placed, then they lock. Confirm refuses only a massive odds shift and
+              shows the new odds instead of placing at odds you never saw. A pile of bets on one side
+              shortens that side a little, so a copied slip stays usable.
+            </p>
+            <h3>Limits and caps</h3>
+            <ul>
+              <li>Single max stake 20 USDC, multi max stake 50 USDC, payout cap 1000 USDC per slip.</li>
+              <li>A slip holds at most 7 picks in the app, because 8 or more legs cannot fit in one Solana transaction.</li>
+              <li>Aggregate cap 1500 USDC per asset per side, summed across all four open durations. A side stops being pickable at 95 percent full.</li>
+              <li>Global book cap: total promised payout across every open bet is capped at 70 percent of the house pool balance, read live from the pool account, with the percent held in config. A bet that would pass the cap is refused, so total promises can never outgrow the pool.</li>
+            </ul>
+            <p>All limits live in the config account on chain and can change without a redeploy.</p>
+            <h3>Cash out</h3>
+            <p>
+              Cash out any open bet early, single or multi, for up to 0.95x your stake. The payout
+              follows the live price: you get the full 0.95x when the price has not moved against you,
+              and less when it has. The price must be fresh, and every market row shows the age of the
+              price behind it, green when fresh, red when stale.
+            </p>
+          </section>
+
+          <section id="long-tail" className="docs-section">
+            <h2>Long Tail</h2>
+            <p>
+              Long Tail is market infrastructure for the assets after the head. Paste a Solana memecoin
+              contract address, Agora checks it, you sign once, and a Yes or No pool market series goes
+              live: one leg per duration held in the program config, shown under the 30m, 1h, 4h and 1d
+              tabs. The creator picks the token only, never the duration, and chooses nothing else.
+              Name, logo, live price, starting price and leg durations all come from Agora and the
+              config, so a creator cannot rig their own series.
+            </p>
+            <h3>Safety checks</h3>
+            <ul>
+              <li>Listed on CoinGecko.</li>
+              <li>DEX liquidity at least 50,000 USD and 24 hour volume at least 10,000 USD.</li>
+              <li>GT score at least 60.</li>
+              <li>Mint and freeze authority revoked, read from the mint account on chain.</li>
+              <li>One live series per token, and at most 3 live series per wallet.</li>
+            </ul>
+            <p>
+              A token that fails gets plain reasons with the numbers. Creation also needs the Agora
+              recorder signature after the checks pass, so a series cannot be created by calling the
+              program directly and skipping the checks.
+            </p>
+            <h3>Shares and pools</h3>
+            <p>
+              Yes and No are shown as shares with cent prices, not fixed odds. The cent price of each
+              side is its pool over the whole leg pool, and it moves as money enters. What a winning
+              share pays depends on the final pool split, so the payout moves until the leg closes and
+              is never a fixed amount. Screens show shares, the cent price, and the payout if it closed
+              now, labelled as moving until close.
+            </p>
+            <p>
+              The house seeds every leg equally, half Yes, half No, so no leg pool is ever empty. The
+              seed per leg is read live from the program config, enforced on chain and changeable
+              without a redeploy. Total outstanding house seed across every open leg is capped at a
+              percent of total seed capital held in config, and a creation that would pass the cap is
+              refused on chain.
+            </p>
+            <p>
+              Bets are 1 to 50 USDC, repeat bets and both sides allowed, no multi, no cash out. Winners
+              split the leg pool after a 2 percent pool fee: 1.5 percent to Agora, 0.5 percent to the
+              creator, paid automatically to the creator wallet as each leg resolves. There is nothing
+              for a creator to claim, and the creator cannot bet on any leg of their own series, blocked
+              on chain.
+            </p>
+            <p>
+              The creation fee is charged once per series, not once per leg. Its amount is read live
+              from the program config, and the exact amount is shown at the check step before you sign.
+              Creators risk nothing beyond that fee. My Long Tail in your profile shows total creator
+              fees earned across every leg and series.
+            </p>
+          </section>
+
+          <section id="settlement" className="docs-section">
+            <h2>Settlement</h2>
+            <p>
+              Settlement is automated, with no human discretion over the result. An automated keeper
+              posts the CoinGecko price at close on chain and signs the post. The program only accepts
+              a price stamped inside close to close plus 300 seconds, so the keeper cannot pick a
+              favourable price outside that window. The timestamp checked is on the price itself, not on
+              when it is posted, so a close the keeper missed can still settle late, up to 6 hours after
+              close, and still uses the close price.
+            </p>
+            <p>
+              Long Tail legs settle the same way, each leg at its own close on the CoinGecko price at
+              that close, so a series resolves leg by leg. If a leg is still unresolved after its close
+              plus the grace window in config, anyone can void that leg and every stake in it is
+              refunded in full. If the token rugs, liquidity collapses or the price feed dies, the
+              affected leg voids with full refunds while the other legs keep running.
+            </p>
+            <p>
+              If a Tier 1 close price cannot be fetched, the market stays open until the grace period
+              ends, then anyone can cancel and every bettor claims a full refund.
+            </p>
+          </section>
+
+          <section id="api" className="docs-section">
+            <h2>Agora for developers: the Market API</h2>
+            <p>
+              Agora is market infrastructure, so the markets are readable by other builders, not only by
+              this site. The Agora Market API is a free, read only REST API over the same markets, pools
+              and prices the site shows. Nothing in it moves money: betting and series creation still
+              happen with a wallet signature, and Long Tail creation still needs the Agora recorder
+              signature after the safety checks pass.
+            </p>
+            <p>Base URL: <code>https://agora-alpha-nine.vercel.app/api/v1</code></p>
+            <div className="docs-table-wrap">
+              <table className="docs-table">
+                <thead><tr><th>Endpoint</th><th>What it returns</th></tr></thead>
+                <tbody>
+                  {ENDPOINTS.map(([path, what]) => (
+                    <tr key={path}><td><code>{path}</code></td><td>{what}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <h3>Get an API key</h3>
+            <p>
+              Every endpoint except the index and key issuance needs an <code>X-Agora-Key</code> header.
+              Keys are free and read only. Sign this message with your wallet and post it to{' '}
+              <code>POST /api/v1/keys</code>:
+            </p>
+            <pre>{`Agora API key
+Wallet: <your wallet address>
+Time: <unix seconds>`}</pre>
+            <p>
+              The reply carries your <code>apiKey</code>. A public dev key is in the GitHub README for
+              trying the API straight away, rate limited like any other key.
+            </p>
+            <h3>Rate limits</h3>
+            <p>
+              120 requests a minute per key, and 10 a minute on <code>POST /api/v1/long-tail/check</code>{' '}
+              because each check spends CoinGecko quota. Responses carry <code>X-RateLimit-Limit</code>,{' '}
+              <code>X-RateLimit-Remaining</code> and <code>X-RateLimit-Reset</code> headers. Live prices
+              are cached 60 seconds and market lists 15 seconds server side, so callers share upstream
+              calls instead of burning quota. Errors are plain JSON:{' '}
+              <code>{'{ "ok": false, "code": "missing_or_bad_key", "error": "..." }'}</code>.
+            </p>
+            <h3>Examples</h3>
+            <p>curl, stock markets settling every half hour:</p>
+            <pre>{`curl -H 'X-Agora-Key: <your key>' \\
+  'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'`}</pre>
+            <p>JavaScript, Long Tail series and pools:</p>
+            <pre>{`const res = await fetch('https://agora-alpha-nine.vercel.app/api/v1/long-tail?status=open', {
+  headers: { 'X-Agora-Key': process.env.AGORA_API_KEY },
+});
+const { series } = await res.json();
+for (const s of series) {
+  for (const leg of s.legs) {
+    console.log(s.symbol, leg.duration, leg.yesShareCents + 'c', leg.yesPoolUsdc, leg.noPoolUsdc);
+  }
+}`}</pre>
+            <p>Python, check a token before creating a series:</p>
+            <pre>{`import os, requests
+
+res = requests.post(
+    'https://agora-alpha-nine.vercel.app/api/v1/long-tail/check',
+    headers={'X-Agora-Key': os.environ['AGORA_API_KEY']},
+    json={'mint': '<token contract address>'},
+)
+print(res.json())`}</pre>
+            <p>
+              Odds in <code>/markets</code> and <code>/booking</code> price from the posted on-chain price
+              and the aggregate book, the same inputs the site slip reprices from, so API odds and site
+              odds agree.
+            </p>
+          </section>
+
+          <section id="programs" className="docs-section">
+            <h2>Programs</h2>
+            <p>Two native Rust programs on Solana devnet, no Anchor. Limits live in config accounts on chain.</p>
+            <div className="docs-table-wrap">
+              <table className="docs-table">
+                <tbody>
+                  <tr><td>Tier 1 program</td><td><code>8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2</code></td></tr>
+                  <tr><td>Tier 1 config</td><td><code>D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww</code></td></tr>
+                  <tr><td>House pool</td><td><code>84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w</code></td></tr>
+                  <tr><td>Long Tail program</td><td><code>AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL</code></td></tr>
+                  <tr><td>Long Tail config</td><td><code>5bheUBM1x9LF44ycQA29pfTV61haBmLUCUDrw4q6D8XU</code></td></tr>
+                  <tr><td>Seed vault</td><td><code>7xD3ogaWDxZy15tvyWQXCRGiVA9kdGcmmJ55XpYNC9Zc</code></td></tr>
+                  <tr><td>Devnet USDC mint</td><td><code>4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3>Caps</h3>
+            <ul>
+              <li>Tier 1: payout cap 1000 USDC per slip, single 20 USDC, multi 50 USDC, aggregate 1500 USDC per asset per side, global book cap 70 percent of the live house pool balance.</li>
+              <li>Long Tail: bets 1 to 50 USDC, outstanding house seed capped at a percent of seed capital in config, 2 percent pool fee split 1.5 percent Agora and 0.5 percent creator.</li>
+              <li>Seed per leg and creation fee are read live from the Long Tail config, never hardcoded.</li>
+            </ul>
+            <h3>Tests</h3>
+            <p>
+              Tier 1 program: <code>cargo test</code> in <code>program/</code>, 31 passed, 0 failed.
+              Long Tail program: <code>cargo test</code> in <code>program-tier2/</code>, 22 passed, 0 failed.
+              Source is public at{' '}
+              <a href="https://github.com/iamsuperfly/Agora" target="_blank" rel="noopener">github.com/iamsuperfly/Agora</a>.
+            </p>
+          </section>
+
+          <section id="faq" className="docs-section">
+            <h2>FAQ</h2>
+            <h3>Why do the odds move before I bet?</h3>
+            <p>
+              Odds follow the live price and the time left, so they update while you build your slip.
+              They lock on chain only when the bet is placed. Near close they move faster, because there
+              is less time for the price to come back.
+            </p>
+            <h3>Why is my Long Tail payout not a fixed amount?</h3>
+            <p>
+              Long Tail legs are pools, not fixed odds. Your share of the winning side decides your cut
+              of the whole pool, and the pool keeps changing until the leg closes. The payout shown is
+              what you would get if it closed now.
+            </p>
+            <h3>What happens to finished legs in a booking code?</h3>
+            <p>
+              Finished legs are marked won or lost and drop out of the live total. The code shows the
+              locked total odds from when it was booked and the live total for the legs still open,
+              labelled separately. Copying a code fills your slip at the live odds.
+            </p>
+            <h3>What does the price age mean?</h3>
+            <p>
+              Every row shows how old the price behind it is. Green means fresh, red means stale.
+              Betting blocks when the price is too old, and cash out pauses until a fresh price posts,
+              with the age named in plain words.
+            </p>
+            <h3>Are the stock markets real stocks?</h3>
+            <p>
+              They are tokenized equities ranked on CoinGecko's RWA endpoint. Prices come from CoinGecko
+              tokenized equity data and settlement uses that token price, not a stock exchange feed.
+            </p>
+            <h3>Who resolves a market?</h3>
+            <p>
+              Nobody by hand. The automated keeper posts and signs the CoinGecko close price, and the
+              program accepts only a price stamped inside the close window. There is no human discretion
+              over the result.
+            </p>
+          </section>
+        </main>
+      </div>
+
+      <footer>
+        <div className="footer-inner">
+          <div className="footer-top">
+            <div className="footer-signature">
+              <img src={AGORA_LOGO_URL} alt="Agora logo" width="28" height="28" />
+              <a className="footer-brand" href="/">AGORA</a>
+              <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
+            </div>
+            <nav className="footer-dev" aria-label="Developers">
+              <a href="/docs">Agora for developers</a>
+              <a href="/docs#api">Get an API key</a>
+            </nav>
+          </div>
+        </div>
+        <div className="footer-giant" aria-hidden="true">AGORA</div>
+        <p className="footer-powered"><span>Data by CoinGecko API.</span> <span>Powered by <a href="https://www.helius.dev" target="_blank" rel="noopener">Helius</a> · <a href="https://www.coingecko.com" target="_blank" rel="noopener">CoinGecko</a> · <a href="https://solana.com" target="_blank" rel="noopener">Solana</a></span></p>
+      </footer>
+    </div>
+  );
+}
