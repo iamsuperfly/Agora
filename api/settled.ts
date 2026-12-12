@@ -251,6 +251,17 @@ async function sb(path: string): Promise<any> {
 }
 
 export default async function handler(req: any, res: any): Promise<void> {
+  // Agora Market API v1 rides in this function, see the v1
+  // section at the bottom of this file. vercel.json rewrites
+  // /api/v1/:path* here with ?v1=:path*, the site settled
+  // list below keeps its POST contract unchanged.
+  const rawUrl = typeof req.url === 'string' ? req.url : '';
+  const qIndex = rawUrl.indexOf('?');
+  const params = new URLSearchParams(qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '');
+  if (params.has('v1')) {
+    await handleV1(req, res, params.get('v1') || '', params);
+    return;
+  }
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     json(res, 405, { error: 'POST only' });
@@ -502,4 +513,1074 @@ export default async function handler(req: any, res: any): Promise<void> {
     b.closeTs - a.closeTs ||
     b.marketId - a.marketId);
   json(res, 200, { markets: markets.slice(0, 10) });
+}
+
+// ------------------------------------------------------------------
+// Agora Market API v1, 12 Dec 2026.
+//
+// Public read API for builders, documented in README.md under
+// "Agora Market API". It lives inside this function because the
+// Hobby plan allows 12 serverless functions and api/ already has
+// 12: vercel.json rewrites /api/v1/:path* to
+// /api/settled?v1=:path*, so no new function is created and the
+// site settled list above is untouched.
+//
+//   GET  /api/v1                 endpoint index, no key needed
+//   POST /api/v1/keys            free key for a signed wallet
+//   GET  /api/v1/prices          top 20 crypto + top 20 stocks
+//   GET  /api/v1/markets         Tier 1 markets, live odds
+//   GET  /api/v1/markets/{id}    one Tier 1 market
+//   GET  /api/v1/long-tail       Long Tail series legs, pools
+//   GET  /api/v1/long-tail/{id}  one series, or one leg by id
+//   GET  /api/v1/settled         settled Tier 1 results
+//   GET  /api/v1/booking/{code}  booking code slip, live odds
+//   POST /api/v1/long-tail/check token safety checks
+//
+// Every route except the index and key issuance needs the
+// X-Agora-Key header. A key is free: sign the message
+// "Agora API key\nWallet: <wallet>\nTime: <unix seconds>" with
+// the wallet and POST it to /api/v1/keys. The key is
+// agora_<wallet>.<hmac>, the hmac keyed with a server secret
+// that never leaves this function, so verification needs no
+// database row and a key can never be forged for another
+// wallet. Keys are read only: nothing here moves money, the
+// check endpoint only reports whether a token could open a
+// series, creation still happens on the site with the recorder
+// signature after the same checks.
+//
+// Rate limit is per key, in memory per instance: 120 requests
+// a minute, 10 a minute on the check endpoint because each
+// check spends CoinGecko quota. Responses carry
+// X-RateLimit-Limit, X-RateLimit-Remaining and
+// X-RateLimit-Reset. CoinGecko quota guard: live prices are
+// cached 60 seconds here and market lists 15 seconds, so a
+// burst of API calls is one upstream call, never one per
+// caller. Errors are plain JSON, { ok: false, error, code },
+// never a stack trace and never a key.
+const V1_SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
+const V1_TIER2_PROGRAM = 'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL';
+const V1_CG_KEY = process.env.COINGECKO_API_KEY;
+const V1_CG_BASE = V1_CG_KEY
+  ? 'https://pro-api.coingecko.com/api/v3'
+  : 'https://api.coingecko.com/api/v3';
+const V1_RPC = process.env.HELIUS_API_KEY
+  ? `https://devnet.helius-rpc.com/?api-key=${process.env.HELIUS_API_KEY}`
+  : 'https://api.devnet.solana.com';
+const V1_DURATIONS = [
+  { label: '30m', seconds: 1800 },
+  { label: '1h', seconds: 3600 },
+  { label: '4h', seconds: 14400 },
+  { label: '1d', seconds: 86400 },
+];
+
+function v1Error(res: any, status: number, code: string, error: string): void {
+  json(res, status, { ok: false, code, error });
+}
+
+// --- keys ---------------------------------------------------------
+const V1_B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function v1Base58Decode(s: string): Uint8Array {
+  let n = 0n;
+  for (const ch of s) {
+    const v = V1_B58.indexOf(ch);
+    if (v < 0) throw new Error('bad base58');
+    n = n * 58n + BigInt(v);
+  }
+  let leading = 0;
+  for (const ch of s) {
+    if (ch !== '1') break;
+    leading += 1;
+  }
+  const body: number[] = [];
+  while (n > 0n) {
+    body.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  const out = new Uint8Array(leading + body.length);
+  out.set(body, leading);
+  return out;
+}
+
+function v1IsWallet(s: unknown): s is string {
+  if (typeof s !== 'string') return false;
+  try {
+    return v1Base58Decode(s.trim()).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+async function v1KeyForWallet(wallet: string): Promise<string> {
+  const secret = SERVICE_KEY || '';
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'HMAC', key, new TextEncoder().encode(`agora-api-key:${wallet}`),
+  );
+  const mac = Buffer.from(sig).toString('base64url').slice(0, 32);
+  return `agora_${wallet}.${mac}`;
+}
+
+async function v1VerifyKey(header: unknown): Promise<string | null> {
+  if (typeof header !== 'string') return null;
+  const m = /^agora_([1-9A-HJ-NP-Za-km-z]{32,44})\.([A-Za-z0-9_-]{16,64})$/.exec(header.trim());
+  if (!m || !v1IsWallet(m[1])) return null;
+  const expected = await v1KeyForWallet(m[1]);
+  if (expected.length !== header.trim().length) return null;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= expected.charCodeAt(i) ^ header.trim().charCodeAt(i);
+  }
+  return diff === 0 ? m[1] : null;
+}
+
+// --- rate limit and response cache --------------------------------
+const v1Rate = new Map<string, { windowStart: number; count: number }>();
+function v1RateLimit(res: any, bucket: string, limit: number): boolean {
+  const now = Date.now();
+  const entry = v1Rate.get(bucket);
+  if (!entry || now - entry.windowStart >= 60_000) {
+    v1Rate.set(bucket, { windowStart: now, count: 1 });
+    res.setHeader('X-RateLimit-Limit', String(limit));
+    res.setHeader('X-RateLimit-Remaining', String(limit - 1));
+    res.setHeader('X-RateLimit-Reset', String(Math.floor((now + 60_000) / 1000)));
+    return true;
+  }
+  entry.count += 1;
+  res.setHeader('X-RateLimit-Limit', String(limit));
+  res.setHeader('X-RateLimit-Remaining', String(Math.max(0, limit - entry.count)));
+  res.setHeader('X-RateLimit-Reset', String(Math.floor((entry.windowStart + 60_000) / 1000)));
+  if (entry.count > limit) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((entry.windowStart + 60_000 - now) / 1000))));
+    v1Error(res, 429, 'rate_limited', 'Too many requests. Wait a moment and try again.');
+    return false;
+  }
+  return true;
+}
+
+const v1Cache = new Map<string, { at: number; status: number; body: string }>();
+function v1Cached(res: any, cacheKey: string, ttlMs: number): boolean {
+  const hit = v1Cache.get(cacheKey);
+  if (!hit || Date.now() - hit.at >= ttlMs) return false;
+  res.setHeader('X-Agora-Cache', 'HIT');
+  res.setHeader('content-type', 'application/json');
+  res.status(hit.status).send(hit.body);
+  return true;
+}
+function v1SendCached(res: any, cacheKey: string, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  if (status === 200) v1Cache.set(cacheKey, { at: Date.now(), status, body: text });
+  res.setHeader('X-Agora-Cache', 'MISS');
+  res.setHeader('content-type', 'application/json');
+  res.status(status).send(text);
+}
+
+// --- chain reads ----------------------------------------------------
+async function v1Accounts(addresses: string[]): Promise<(Buffer | null)[]> {
+  const out: (Buffer | null)[] = [];
+  for (let start = 0; start < addresses.length; start += 100) {
+    const batch = addresses.slice(start, start + 100);
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 15_000);
+    try {
+      const upstream = await fetch(V1_RPC, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts',
+          params: [batch, { encoding: 'base64' }],
+        }),
+        signal: ctrl.signal,
+      });
+      const body: any = await upstream.json();
+      if (!upstream.ok || !Array.isArray(body?.result?.value)) {
+        throw new Error('Chain read failed');
+      }
+      for (const entry of body.result.value) {
+        out.push(entry?.data?.[0] ? Buffer.from(entry.data[0], 'base64') : null);
+      }
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  return out;
+}
+
+function v1PostedPricePda(asset: string): string {
+  const source = new Uint8Array(32);
+  source.set(new TextEncoder().encode(asset).slice(0, 32));
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('price'), source], PROGRAM_ID,
+  )[0].toBase58();
+}
+
+function v1ConfigPda(): string {
+  return PublicKey.findProgramAddressSync([Buffer.from('config')], PROGRAM_ID)[0].toBase58();
+}
+
+interface V1Config {
+  skewMaxBps: number;
+  skewScaleUsdc: number;
+  sigmaFloorsBps: { btc: number; eth: number; sol: number; crypto: number; stock: number };
+  maxSingleStakeUsdc: number | null;
+  maxMultiStakeUsdc: number | null;
+  maxPayoutUsdc: number | null;
+}
+
+function v1DecodeConfig(data: Buffer | null): V1Config {
+  const fallback: V1Config = {
+    skewMaxBps: 600, skewScaleUsdc: 200,
+    sigmaFloorsBps: { btc: 120, eth: 150, sol: 450, crypto: 225, stock: 90 },
+    maxSingleStakeUsdc: null, maxMultiStakeUsdc: null, maxPayoutUsdc: null,
+  };
+  if (!data || data.length < 121) return fallback;
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const u16 = (off: number, fb: number) =>
+    (data.length >= off + 2 ? d.getUint16(off, true) : 0) || fb;
+  return {
+    skewMaxBps: u16(114, 600),
+    skewScaleUsdc: (data.length >= 120 ? d.getUint32(116, true) : 0) || 200,
+    sigmaFloorsBps: {
+      btc: u16(120, 120), eth: u16(122, 150), sol: u16(124, 450),
+      crypto: u16(126, 225), stock: u16(128, 90),
+    },
+    maxPayoutUsdc: Number(d.getBigUint64(72, true)) / 1e6,
+    maxSingleStakeUsdc: Number(d.getBigUint64(80, true)) / 1e6,
+    maxMultiStakeUsdc: Number(d.getBigUint64(89, true)) / 1e6,
+  };
+}
+
+// House odds, same formula as frontend/src/lib/houseOdds.ts and
+// the program: lognormal probability from the posted price,
+// soft liability skew from the aggregate book, 1.05 overround,
+// odds clamped 1.01 to 50. Sigma is the stored market sigma or
+// the asset class value, raised to the config floor.
+function v1NormCdf(z: number): number {
+  const sign = z < 0 ? -1 : 1;
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+    - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x));
+  return 0.5 * (1 + sign * erf);
+}
+
+function v1Sigma(sigmaBps: number, asset: string, isStock: boolean, config: V1Config): number {
+  const base = sigmaBps >= 50 && sigmaBps <= 200
+    ? sigmaBps / 10000
+    : asset === 'BTC' ? 0.008
+    : asset === 'ETH' ? 0.010
+    : asset === 'SOL' ? 0.030
+    : isStock ? 0.006 : 0.015;
+  const floor = asset === 'BTC' ? config.sigmaFloorsBps.btc
+    : asset === 'ETH' ? config.sigmaFloorsBps.eth
+    : asset === 'SOL' ? config.sigmaFloorsBps.sol
+    : isStock ? config.sigmaFloorsBps.stock : config.sigmaFloorsBps.crypto;
+  return Math.max(base, floor / 10000);
+}
+
+function v1HouseOdds(input: {
+  priceUsd: number; thresholdUsd: number; timeLeftSecs: number;
+  aggYesUsdc: number; aggNoUsdc: number; sigma: number; config: V1Config;
+}): { yesOdds: number; noOdds: number; yesProbability: number } {
+  const tau = Math.max(input.timeLeftSecs, 30);
+  const sigma = input.sigma * Math.sqrt(tau / 3600);
+  const z = Math.log(input.priceUsd / input.thresholdUsd) / sigma;
+  let yesProb = v1NormCdf(z);
+  const total = input.aggYesUsdc + input.aggNoUsdc;
+  if (total > 0 && input.config.skewMaxBps > 0) {
+    const netShare = (input.aggYesUsdc - input.aggNoUsdc) / total;
+    const scale = total / (total + input.config.skewScaleUsdc);
+    yesProb += (input.config.skewMaxBps / 10000) * netShare * scale;
+  }
+  yesProb = Math.min(0.99, Math.max(0.01, yesProb));
+  const clampOdds = (p: number) => Math.min(50, Math.max(1.01, 1 / p / 1.05));
+  return {
+    yesOdds: Math.round(clampOdds(yesProb) * 1000) / 1000,
+    noOdds: Math.round(clampOdds(1 - yesProb) * 1000) / 1000,
+    yesProbability: Math.round(yesProb * 10000) / 10000,
+  };
+}
+
+// --- Top 20 lock and live prices ------------------------------------
+interface V1Member { id: string; symbol: string; name: string; assetClass: string; index: number }
+
+async function v1Members(): Promise<V1Member[]> {
+  const date = lagosDate(0);
+  const rows = await sb(
+    `top20_locks?lock_date=eq.${date}&asset_class=in.(crypto,stocks)&select=asset_class,members`,
+  );
+  if (!Array.isArray(rows)) return [];
+  const out: V1Member[] = [];
+  for (const assetClass of ['crypto', 'stocks']) {
+    const row = rows.find((r: any) => r.asset_class === assetClass);
+    const members = Array.isArray(row?.members) ? row.members : [];
+    members.forEach((m: any, i: number) => {
+      if (typeof m?.symbol !== 'string' || typeof m?.id !== 'string') return;
+      out.push({
+        id: m.id,
+        symbol: m.symbol.toUpperCase(),
+        name: typeof m.name === 'string' ? m.name : m.symbol,
+        assetClass,
+        index: (assetClass === 'stocks' ? 20 : 0) + i,
+      });
+    });
+  }
+  return out;
+}
+
+async function v1CoinGecko(path: string): Promise<any | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 10_000);
+  try {
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (V1_CG_KEY) headers['x-cg-pro-api-key'] = V1_CG_KEY;
+    const res = await fetch(`${V1_CG_BASE}${path}`, { headers, signal: ctrl.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// Live prices for the 40 locked assets, cached 60 seconds so
+// API callers share one CoinGecko call per minute at most.
+const v1PriceCache: { at: number; data: any | null } = { at: 0, data: null };
+async function v1LivePrices(members: V1Member[]): Promise<Record<string, {
+  priceUsd: number | null; change24hPercent: number | null; updatedAt: number | null;
+}>> {
+  const cacheKey = members.map((m) => m.id).join(',');
+  if (v1PriceCache.data && v1PriceCache.data.key === cacheKey
+    && Date.now() - v1PriceCache.at < 60_000) {
+    return v1PriceCache.data.prices;
+  }
+  const out: Record<string, { priceUsd: number | null; change24hPercent: number | null; updatedAt: number | null }> = {};
+  for (const m of members) out[m.symbol] = { priceUsd: null, change24hPercent: null, updatedAt: null };
+  const crypto = members.filter((m) => m.assetClass === 'crypto');
+  const stocks = members.filter((m) => m.assetClass === 'stocks');
+  const [cryptoData, stockData] = await Promise.all([
+    crypto.length
+      ? v1CoinGecko(`/simple/price?ids=${encodeURIComponent(crypto.map((m) => m.id).join(','))}&vs_currencies=usd&include_24hr_change=true&include_last_updated_at=true`)
+      : Promise.resolve(null),
+    stocks.length
+      ? v1CoinGecko('/rwas/markets?asset_type=stock&per_page=100')
+      : Promise.resolve(null),
+  ]);
+  for (const m of crypto) {
+    const entry = cryptoData?.[m.id];
+    if (typeof entry?.usd === 'number' && entry.usd > 0) {
+      out[m.symbol] = {
+        priceUsd: entry.usd,
+        change24hPercent: typeof entry.usd_24h_change === 'number' ? entry.usd_24h_change : null,
+        updatedAt: typeof entry.last_updated_at === 'number' ? entry.last_updated_at : null,
+      };
+    }
+  }
+  if (Array.isArray(stockData)) {
+    const bySymbol = new Map<string, any>();
+    for (const item of stockData) {
+      const symbol = typeof item?.symbol === 'string' ? item.symbol.toUpperCase() : '';
+      if (symbol && !bySymbol.has(symbol)) bySymbol.set(symbol, item);
+    }
+    for (const m of stocks) {
+      const item = bySymbol.get(m.symbol);
+      const tmd = item?.tokenized_market_data ?? {};
+      const price = typeof tmd.current_price === 'number' ? tmd.current_price
+        : typeof item?.current_price === 'number' ? item.current_price : null;
+      if (price && price > 0) {
+        out[m.symbol] = {
+          priceUsd: price,
+          change24hPercent: typeof tmd.price_change_percentage_24h === 'number'
+            ? tmd.price_change_percentage_24h : null,
+          updatedAt: null,
+        };
+      }
+    }
+  }
+  v1PriceCache.at = Date.now();
+  v1PriceCache.data = { key: cacheKey, prices: out };
+  return out;
+}
+
+// --- Tier 1 markets ---------------------------------------------------
+interface V1SeriesDef {
+  asset: string; assetClass: string; label: string; seconds: number; baseId: number;
+}
+
+function v1SeriesDefs(members: V1Member[]): V1SeriesDef[] {
+  const defs: V1SeriesDef[] = [];
+  for (const s of SERIES) {
+    defs.push({ asset: s.asset, assetClass: 'crypto', label: s.label, seconds: s.seconds, baseId: s.baseId });
+  }
+  for (const m of members) {
+    if (OLD_ASSETS.has(m.symbol)) continue;
+    for (const d of TIER_SHORT_DURATIONS) {
+      defs.push({
+        asset: m.symbol, assetClass: m.assetClass, label: d.label, seconds: d.seconds,
+        baseId: TIER_SHORT_BASE + m.index * 3_000_000 + d.slot * 1_000_000,
+      });
+    }
+    defs.push({
+      asset: m.symbol, assetClass: m.assetClass, label: '1d', seconds: TIER_SECONDS,
+      baseId: TIER_BASE + m.index * 1_000_000,
+    });
+  }
+  return defs;
+}
+
+function v1DecodeMarket(data: Buffer | null): any | null {
+  if (!data || data.length < 306) return null;
+  const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const u64 = (off: number) => Number(d.getBigUint64(off, true));
+  return {
+    question: Buffer.from(data.subarray(40, 200)).toString('utf8').replace(/\0.*$/, '').trim(),
+    thresholdUsd: u64(200) / 1e6,
+    sourceId: Buffer.from(data.subarray(208, 240)).toString('utf8').replace(/\0+$/, '').trim(),
+    closeTs: Number(d.getBigInt64(240, true)),
+    totalYesUsdc: u64(264) / 1e6,
+    totalNoUsdc: u64(272) / 1e6,
+    status: data[288],
+    winningSide: data[289],
+    resolvedPriceUsd: Number(d.getBigInt64(290, true)) / 1e6,
+    yesLiabilityUsdc: data.length >= 325 ? u64(317) / 1e6 : 0,
+    noLiabilityUsdc: data.length >= 333 ? u64(325) / 1e6 : 0,
+    sigmaBps: data.length >= 337 ? d.getUint32(333, true) : 0,
+  };
+}
+
+function v1StatusName(status: number): string {
+  return status === 1 ? 'resolved' : status === 2 ? 'void' : 'open';
+}
+
+// One market shaped for the API. Odds price from the posted
+// on-chain price and the aggregate book, the same inputs the
+// site slip reprices from, so API odds and site odds agree.
+function v1ShapeMarket(args: {
+  id: number; address: string; def: V1SeriesDef; chain: any | null;
+  posted: { priceUsd: number; ageSecs: number } | null;
+  aggYesUsdc: number; aggNoUsdc: number; config: V1Config; now: number;
+}): any {
+  const { def, chain, posted, now } = args;
+  const base: any = {
+    id: args.id,
+    address: args.address,
+    asset: def.asset,
+    assetClass: def.assetClass,
+    duration: def.label,
+    durationSecs: def.seconds,
+    question: chain?.question || null,
+    thresholdUsd: chain ? chain.thresholdUsd : null,
+    closeTs: chain ? chain.closeTs : null,
+    status: chain ? v1StatusName(chain.status) : 'not_created',
+    winningSide: chain && chain.status === 1 ? (chain.winningSide === 1 ? 'yes' : 'no') : null,
+    resolvedPriceUsd: chain && chain.status === 1 ? chain.resolvedPriceUsd : null,
+    priceUsd: posted ? posted.priceUsd : null,
+    priceAgeSecs: posted ? posted.ageSecs : null,
+    totalYesUsdc: chain ? chain.totalYesUsdc : null,
+    totalNoUsdc: chain ? chain.totalNoUsdc : null,
+    yesOdds: null,
+    noOdds: null,
+    yesProbability: null,
+  };
+  if (!chain) return base;
+  // Identity guard: a slot created under yesterday's lock can
+  // carry another asset. The site shows that row as opening
+  // next round with no odds, the API says the same, so nobody
+  // prices a bet on the wrong asset's market.
+  const onChainAsset = chain.sourceId ? assetForSourceId(chain.sourceId) : def.asset;
+  if (onChainAsset !== def.asset) {
+    base.status = 'next_round';
+    base.onChainAsset = onChainAsset;
+    base.question = null;
+    return base;
+  }
+  if (chain.status === 0 && chain.closeTs > now && posted && posted.priceUsd > 0
+    && chain.thresholdUsd > 0) {
+    const odds = v1HouseOdds({
+      priceUsd: posted.priceUsd,
+      thresholdUsd: chain.thresholdUsd,
+      timeLeftSecs: chain.closeTs - now,
+      aggYesUsdc: args.aggYesUsdc,
+      aggNoUsdc: args.aggNoUsdc,
+      sigma: v1Sigma(chain.sigmaBps, def.asset, def.assetClass === 'stocks', args.config),
+      config: args.config,
+    });
+    base.yesOdds = odds.yesOdds;
+    base.noOdds = odds.noOdds;
+    base.yesProbability = odds.yesProbability;
+  }
+  return base;
+}
+
+async function v1LoadTier1(): Promise<{
+  members: V1Member[]; defs: V1SeriesDef[]; markets: any[]; config: V1Config; now: number;
+}> {
+  const now = Math.floor(Date.now() / 1000);
+  const members = await v1Members();
+  const defs = v1SeriesDefs(members);
+  const wanted = defs.map((def) => {
+    const id = def.baseId + Math.floor(now / def.seconds);
+    return { def, id, address: marketPda(CREATORS[0], id).toBase58() };
+  });
+  const assets = [...new Set(defs.map((d) => d.asset))];
+  const [accounts, postedAccounts, configAccounts] = await Promise.all([
+    v1Accounts(wanted.map((w) => w.address)),
+    v1Accounts(assets.map((a) => v1PostedPricePda(a))),
+    v1Accounts([v1ConfigPda()]),
+  ]);
+  const config = v1DecodeConfig(configAccounts[0]);
+  const postedByAsset = new Map<string, { priceUsd: number; ageSecs: number } | null>();
+  assets.forEach((asset, i) => {
+    const data = postedAccounts[i];
+    if (!data || data.length < 64) {
+      postedByAsset.set(asset, null);
+      return;
+    }
+    const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    postedByAsset.set(asset, {
+      priceUsd: Number(d.getBigInt64(40, true)) / 1e6,
+      ageSecs: now - Number(d.getBigInt64(48, true)),
+    });
+  });
+  const chains = accounts.map((a) => v1DecodeMarket(a));
+  // Aggregate book per asset across its open durations, the
+  // skew input, same rule as the site and the program.
+  const agg = new Map<string, { yes: number; no: number }>();
+  wanted.forEach((w, i) => {
+    const chain = chains[i];
+    if (!chain || chain.status !== 0 || chain.closeTs <= now) return;
+    const entry = agg.get(w.def.asset) ?? { yes: 0, no: 0 };
+    entry.yes += chain.yesLiabilityUsdc;
+    entry.no += chain.noLiabilityUsdc;
+    agg.set(w.def.asset, entry);
+  });
+  const markets = wanted.map((w, i) => v1ShapeMarket({
+    id: w.id, address: w.address, def: w.def, chain: chains[i],
+    posted: postedByAsset.get(w.def.asset) ?? null,
+    aggYesUsdc: agg.get(w.def.asset)?.yes ?? 0,
+    aggNoUsdc: agg.get(w.def.asset)?.no ?? 0,
+    config, now,
+  }));
+  return { members, defs, markets, config, now };
+}
+
+// --- Long Tail --------------------------------------------------------
+const V1_T2_SELECT =
+  'market_id,market_address,token_mint,coingecko_id,token_name,token_symbol,token_image,' +
+  'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at,' +
+  'series_id,duration_secs';
+const V1_T2_HIDDEN = new Set(['7bYqEERuskuZghFRkEX4uo8wk6a3fwLUSvNtmC74Kuzo']);
+
+function v1DecodeTier2(data: Buffer | null): any | null {
+  if (!data || data.length < 220) return null;
+  if (data.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
+  const u64 = (off: number) => Number(data.readBigUInt64LE(off));
+  return {
+    startPriceUsd: u64(104) / 1e6,
+    closePriceUsd: u64(112) / 1e6,
+    createdTs: Number(data.readBigInt64LE(120)),
+    closeTs: Number(data.readBigInt64LE(128)),
+    yesPoolUsdc: u64(144) / 1e6,
+    noPoolUsdc: u64(152) / 1e6,
+    marketId: u64(176),
+    status: data[184],
+    winningSide: data[185],
+  };
+}
+
+function v1DurationLabel(secs: number | null): string | null {
+  const found = V1_DURATIONS.find((d) => d.seconds === secs);
+  return found ? found.label : null;
+}
+
+async function v1LongTailRows(): Promise<any[]> {
+  const now = Math.floor(Date.now() / 1000);
+  const [live, recent] = await Promise.all([
+    sb(`user_markets?status=eq.open&close_ts=gt.${now}&select=${V1_T2_SELECT}&order=close_ts.asc&limit=200`),
+    sb(`user_markets?close_ts=lte.${now}&close_ts=gt.${now - 7 * 24 * 3600}&select=${V1_T2_SELECT}&order=close_ts.desc&limit=200`),
+  ]);
+  const rows = [...(Array.isArray(live) ? live : []), ...(Array.isArray(recent) ? recent : [])]
+    .filter((row: any) => !V1_T2_HIDDEN.has(row.market_address));
+  return rows;
+}
+
+async function v1ShapeLongTail(rows: any[]): Promise<any[]> {
+  if (rows.length === 0) return [];
+  const accounts = await v1Accounts(rows.map((r: any) => r.market_address));
+  const ids = [...new Set(rows.map((r: any) => r.coingecko_id).filter(Boolean))];
+  const priceData = ids.length
+    ? await v1CoinGecko(`/simple/price?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`)
+    : null;
+  return rows.map((row: any, i: number) => {
+    const chain = v1DecodeTier2(accounts[i]);
+    const yesPool = chain ? chain.yesPoolUsdc : null;
+    const noPool = chain ? chain.noPoolUsdc : null;
+    const pool = yesPool !== null && noPool !== null ? yesPool + noPool : null;
+    const shareCents = (side: number | null) =>
+      side !== null && pool !== null && pool > 0 ? Math.round((side / pool) * 100) : null;
+    const durationSecs = row.duration_secs === null || row.duration_secs === undefined
+      ? null : Number(row.duration_secs);
+    const live = priceData?.[row.coingecko_id];
+    return {
+      id: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
+      seriesId: row.series_id ? String(row.series_id) : null,
+      address: row.market_address,
+      mint: row.token_mint,
+      coingeckoId: row.coingecko_id,
+      name: row.token_name || null,
+      symbol: row.token_symbol || null,
+      image: row.token_image || null,
+      creator: row.creator_wallet,
+      duration: v1DurationLabel(durationSecs),
+      durationSecs,
+      startPriceUsd: row.threshold_usd === null ? null : Number(row.threshold_usd),
+      priceUsd: typeof live?.usd === 'number' && live.usd > 0 ? live.usd : null,
+      priceUpdatedAt: typeof live?.last_updated_at === 'number' ? live.last_updated_at : null,
+      closeTs: Number(row.close_ts),
+      createdAt: row.created_at || null,
+      status: chain ? v1StatusName(chain.status) : row.status,
+      winningSide: chain && chain.status === 1
+        ? (chain.winningSide === 1 ? 'yes' : 'no')
+        : row.winner_side === null || row.winner_side === undefined
+          ? null : Number(row.winner_side) === 1 ? 'yes' : 'no',
+      closePriceUsd: chain && chain.status === 1
+        ? chain.closePriceUsd
+        : row.close_price_usd === null || row.close_price_usd === undefined
+          ? null : Number(row.close_price_usd),
+      yesPoolUsdc: yesPool,
+      noPoolUsdc: noPool,
+      poolUsdc: pool,
+      // Shares, not fixed odds: the cent price is the side pool
+      // over the whole pool and moves until the leg closes, so
+      // the payout is never a fixed amount. See README.
+      yesShareCents: shareCents(yesPool),
+      noShareCents: shareCents(noPool),
+    };
+  });
+}
+
+function v1GroupSeries(legs: any[]): any[] {
+  const groups = new Map<string, any[]>();
+  for (const leg of legs) {
+    const key = leg.seriesId || `legacy:${leg.address}`;
+    const group = groups.get(key) ?? [];
+    group.push(leg);
+    groups.set(key, group);
+  }
+  return [...groups.entries()].map(([key, group]) => {
+    const first = group[0];
+    const order = (leg: any) => V1_DURATIONS.findIndex((d) => d.seconds === leg.durationSecs);
+    const sorted = [...group].sort((a, b) => order(a) - order(b));
+    return {
+      seriesId: first.seriesId,
+      mint: first.mint,
+      coingeckoId: first.coingeckoId,
+      name: first.name,
+      symbol: first.symbol,
+      image: first.image,
+      creator: first.creator,
+      startPriceUsd: first.startPriceUsd,
+      priceUsd: first.priceUsd,
+      legs: sorted,
+      key,
+    };
+  }).map(({ key, ...series }) => series);
+}
+
+// --- internal site endpoints, reshaped --------------------------------
+async function v1Internal(path: string, init?: any): Promise<any | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 20_000);
+  try {
+    const res = await fetch(`${V1_SITE_URL}${path}`, { ...init, signal: ctrl.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// --- v1 router ----------------------------------------------------------
+async function v1HandleKeys(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    v1Error(res, 405, 'method_not_allowed', 'POST only');
+    return;
+  }
+  if (!v1RateLimit(res, `keys:${req.headers?.['x-forwarded-for'] || 'anon'}`, 10)) return;
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const wallet = typeof body.wallet === 'string' ? body.wallet.trim() : '';
+  const message = typeof body.message === 'string' ? body.message : '';
+  const signature = typeof body.signature === 'string' ? body.signature : '';
+  if (!v1IsWallet(wallet) || !message || !signature) {
+    v1Error(res, 400, 'bad_request',
+      'Send wallet, message and signature. Message format: "Agora API key\\nWallet: <wallet>\\nTime: <unix seconds>", signed by the wallet, signature base64.');
+    return;
+  }
+  const parts = message.split('\n');
+  const timeSecs = parts.length === 3 ? Number(parts[2].replace('Time: ', '')) : NaN;
+  if (parts[0] !== 'Agora API key' || parts[1] !== `Wallet: ${wallet}`
+    || !Number.isFinite(timeSecs)
+    || message !== `Agora API key\nWallet: ${wallet}\nTime: ${timeSecs}`) {
+    v1Error(res, 400, 'bad_message',
+      'Message must be exactly "Agora API key\\nWallet: <wallet>\\nTime: <unix seconds>".');
+    return;
+  }
+  if (Math.abs(Math.floor(Date.now() / 1000) - timeSecs) > 600) {
+    v1Error(res, 400, 'message_expired', 'That signed message is too old. Sign a fresh one.');
+    return;
+  }
+  try {
+    const sigBytes = Uint8Array.from(Buffer.from(signature, 'base64'));
+    if (sigBytes.length !== 64) throw new Error('bad signature');
+    const key = await crypto.subtle.importKey(
+      'raw', v1Base58Decode(wallet) as BufferSource, { name: 'Ed25519' }, false, ['verify'],
+    );
+    const ok = await crypto.subtle.verify(
+      'Ed25519', key, sigBytes, new TextEncoder().encode(message),
+    );
+    if (!ok) throw new Error('bad signature');
+  } catch {
+    v1Error(res, 401, 'bad_signature', 'Signature does not match this wallet.');
+    return;
+  }
+  json(res, 200, {
+    ok: true,
+    wallet,
+    apiKey: await v1KeyForWallet(wallet),
+    header: 'X-Agora-Key',
+    rateLimit: '120 requests a minute, 10 a minute on POST /api/v1/long-tail/check',
+  });
+}
+
+async function handleV1(req: any, res: any, path: string, params: URLSearchParams): Promise<void> {
+  const segments = path.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+  const route = segments.join('/');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-agora-key');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).send('');
+    return;
+  }
+  if (route === '' || route === 'docs') {
+    json(res, 200, {
+      ok: true,
+      name: 'Agora Market API',
+      version: 'v1',
+      docs: 'https://github.com/iamsuperfly/Agora#agora-market-api',
+      auth: 'Send X-Agora-Key on every route except this index and POST /api/v1/keys. Keys are free, sign a wallet message, see the README.',
+      endpoints: [
+        'POST /api/v1/keys',
+        'GET /api/v1/prices',
+        'GET /api/v1/markets?asset_class=stocks|crypto&asset=NVDA&duration=30m|1h|4h|1d',
+        'GET /api/v1/markets/{id}',
+        'GET /api/v1/long-tail?status=open|closed',
+        'GET /api/v1/long-tail/{seriesId or leg id}',
+        'GET /api/v1/settled',
+        'GET /api/v1/booking/{code}',
+        'POST /api/v1/long-tail/check { mint, creator? }',
+      ],
+      data: 'Data by CoinGecko API. Markets and pools are read from Solana devnet.',
+    });
+    return;
+  }
+  if (route === 'keys') {
+    await v1HandleKeys(req, res);
+    return;
+  }
+  const wallet = await v1VerifyKey(req.headers?.['x-agora-key']);
+  if (!wallet) {
+    v1Error(res, 401, 'missing_or_bad_key',
+      'Send a valid X-Agora-Key header. Keys are free: POST /api/v1/keys with a signed wallet message, see the README.');
+    return;
+  }
+  const isCheck = route === 'long-tail/check';
+  if (!v1RateLimit(res, `${isCheck ? 'check' : 'v1'}:${wallet}`, isCheck ? 10 : 120)) return;
+
+  try {
+    if (route === 'prices' && req.method === 'GET') {
+      const cacheKey = 'v1:prices';
+      if (v1Cached(res, cacheKey, 30_000)) return;
+      const members = await v1Members();
+      if (members.length === 0) {
+        v1Error(res, 503, 'unavailable', 'Prices are unavailable right now. Try again in a moment.');
+        return;
+      }
+      const prices = await v1LivePrices(members);
+      v1SendCached(res, cacheKey, 200, {
+        ok: true,
+        lockDate: lagosDate(0),
+        prices: members.map((m) => ({
+          asset: m.symbol, name: m.name, assetClass: m.assetClass,
+          coingeckoId: m.id, ...prices[m.symbol],
+        })),
+        data: 'Data by CoinGecko API.',
+      });
+      return;
+    }
+
+    if (route === 'markets' && req.method === 'GET') {
+      const assetClass = params.get('asset_class');
+      const asset = params.get('asset')?.toUpperCase();
+      const duration = params.get('duration');
+      if (assetClass && assetClass !== 'crypto' && assetClass !== 'stocks') {
+        v1Error(res, 400, 'bad_request', 'asset_class must be crypto or stocks.');
+        return;
+      }
+      if (duration && !V1_DURATIONS.some((d) => d.label === duration)) {
+        v1Error(res, 400, 'bad_request', 'duration must be 30m, 1h, 4h or 1d.');
+        return;
+      }
+      const cacheKey = `v1:markets:${assetClass || ''}:${asset || ''}:${duration || ''}`;
+      if (v1Cached(res, cacheKey, 15_000)) return;
+      const { markets, config } = await v1LoadTier1();
+      const filtered = markets.filter((m) =>
+        (!assetClass || m.assetClass === assetClass)
+        && (!asset || m.asset === asset)
+        && (!duration || m.duration === duration));
+      v1SendCached(res, cacheKey, 200, {
+        ok: true,
+        count: filtered.length,
+        limits: {
+          maxSingleStakeUsdc: config.maxSingleStakeUsdc,
+          maxMultiStakeUsdc: config.maxMultiStakeUsdc,
+          maxPayoutUsdc: config.maxPayoutUsdc,
+        },
+        markets: filtered,
+        data: 'Data by CoinGecko API. Odds price from the posted on-chain price, the same inputs the site slip uses, and lock only when a bet is placed.',
+      });
+      return;
+    }
+
+    if (segments[0] === 'markets' && segments.length === 2 && req.method === 'GET') {
+      const id = Number(segments[1]);
+      if (!Number.isInteger(id) || id <= 0) {
+        v1Error(res, 400, 'bad_request', 'Market id must be a positive whole number.');
+        return;
+      }
+      const { markets } = await v1LoadTier1();
+      const current = markets.find((m) => m.id === id);
+      if (current) {
+        json(res, 200, { ok: true, market: current });
+        return;
+      }
+      // Not a current epoch market: read the account directly so
+      // a settled or older market still answers, asset from the
+      // source id stored on chain, never guessed from the id.
+      const address = marketPda(CREATORS[0], id).toBase58();
+      const [account, configAccount] = await v1Accounts([address, v1ConfigPda()]);
+      const chain = v1DecodeMarket(account);
+      if (!chain) {
+        v1Error(res, 404, 'not_found', 'That market was not found.');
+        return;
+      }
+      const asset = chain.sourceId ? assetForSourceId(chain.sourceId) : 'SOL';
+      const members = await v1Members().catch(() => [] as V1Member[]);
+      const member = members.find((m) => m.symbol === asset);
+      const durationSecs = V1_DURATIONS
+        .map((d) => d.seconds)
+        .find((secs) => chain.closeTs % secs === 0) ?? null;
+      const def: V1SeriesDef = {
+        asset,
+        assetClass: member?.assetClass ?? 'crypto',
+        label: v1DurationLabel(durationSecs) ?? '',
+        seconds: durationSecs ?? 0,
+        baseId: 0,
+      };
+      const [postedAccount] = await v1Accounts([v1PostedPricePda(asset)]);
+      let posted: { priceUsd: number; ageSecs: number } | null = null;
+      if (postedAccount && postedAccount.length >= 64) {
+        const d = new DataView(postedAccount.buffer, postedAccount.byteOffset, postedAccount.byteLength);
+        posted = {
+          priceUsd: Number(d.getBigInt64(40, true)) / 1e6,
+          ageSecs: Math.floor(Date.now() / 1000) - Number(d.getBigInt64(48, true)),
+        };
+      }
+      json(res, 200, {
+        ok: true,
+        market: v1ShapeMarket({
+          id, address, def, chain, posted,
+          aggYesUsdc: chain.yesLiabilityUsdc, aggNoUsdc: chain.noLiabilityUsdc,
+          config: v1DecodeConfig(configAccount),
+          now: Math.floor(Date.now() / 1000),
+        }),
+      });
+      return;
+    }
+
+    if (route === 'long-tail' && req.method === 'GET') {
+      const status = params.get('status');
+      if (status && status !== 'open' && status !== 'closed') {
+        v1Error(res, 400, 'bad_request', 'status must be open or closed.');
+        return;
+      }
+      const cacheKey = `v1:long-tail:${status || ''}`;
+      if (v1Cached(res, cacheKey, 15_000)) return;
+      const legs = await v1ShapeLongTail(await v1LongTailRows());
+      const now = Math.floor(Date.now() / 1000);
+      const filtered = legs.filter((leg) =>
+        !status || (status === 'open'
+          ? leg.status === 'open' && leg.closeTs > now
+          : leg.closeTs <= now));
+      v1SendCached(res, cacheKey, 200, {
+        ok: true,
+        count: filtered.length,
+        series: v1GroupSeries(filtered),
+        data: 'Data by CoinGecko API. Share cent prices move until each leg closes, the payout is never a fixed amount.',
+      });
+      return;
+    }
+
+    if (segments[0] === 'long-tail' && segments.length === 2 && req.method === 'GET') {
+      const wanted = segments[1];
+      const legs = await v1ShapeLongTail(await v1LongTailRows());
+      const series = v1GroupSeries(legs).find((s) =>
+        s.seriesId === wanted || s.legs.some((leg: any) => String(leg.id) === wanted));
+      if (!series) {
+        v1Error(res, 404, 'not_found', 'That Long Tail series was not found.');
+        return;
+      }
+      json(res, 200, { ok: true, series });
+      return;
+    }
+
+    if (route === 'long-tail/check' && req.method === 'POST') {
+      let body: any = {};
+      try {
+        body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+      } catch {
+        body = {};
+      }
+      const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
+      if (!mint) {
+        v1Error(res, 400, 'bad_request', 'Send { mint } with the Solana token contract address, creator is optional.');
+        return;
+      }
+      const result = await v1Internal('/api/tier2?action=check', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mint, creator: body.creator }),
+      });
+      if (!result) {
+        v1Error(res, 502, 'unavailable', 'Could not check this token right now. Try again in a moment.');
+        return;
+      }
+      json(res, 200, result);
+      return;
+    }
+
+    if (route === 'settled' && req.method === 'GET') {
+      const cacheKey = 'v1:settled';
+      if (v1Cached(res, cacheKey, 30_000)) return;
+      const result = await v1Internal('/api/settled', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (!result || !Array.isArray(result.markets)) {
+        v1Error(res, 502, 'unavailable', 'Settled results are unavailable right now. Try again in a moment.');
+        return;
+      }
+      v1SendCached(res, cacheKey, 200, {
+        ok: true,
+        count: result.markets.length,
+        markets: result.markets.map((m: any) => ({
+          id: m.marketId,
+          address: m.address,
+          asset: m.asset,
+          duration: m.label,
+          thresholdUsd: m.thresholdUsd,
+          closeTs: m.closeTs,
+          resolvedPriceUsd: m.resolvedPriceUsd,
+          winningSide: m.winningSide === 1 ? 'yes' : 'no',
+          winningOdds: (m.winningSide === 1 ? m.yesOddsMilli : m.noOddsMilli)
+            ? (m.winningSide === 1 ? m.yesOddsMilli : m.noOddsMilli) / 1000 : null,
+          betCount: m.betCount,
+          stakedUsdc: m.stakedUsdc,
+        })),
+      });
+      return;
+    }
+
+    if (segments[0] === 'booking' && segments.length === 2 && req.method === 'GET') {
+      const code = segments[1].toUpperCase();
+      if (!/^[A-Z0-9]{6,10}$/.test(code)) {
+        v1Error(res, 400, 'bad_request', 'Booking code must be 6 to 10 letters and numbers.');
+        return;
+      }
+      const result = await v1Internal('/api/share', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'resolve', code }),
+      });
+      const share = result?.share;
+      if (!share) {
+        v1Error(res, 404, 'not_found', 'That booking code was not found.');
+        return;
+      }
+      const { markets } = await v1LoadTier1();
+      const byAddress = new Map(markets.map((m) => [m.address, m]));
+      const byId = new Map(markets.map((m) => [m.id, m]));
+      const now = Math.floor(Date.now() / 1000);
+      const legs = (Array.isArray(share.legs) ? share.legs : []).map((leg: any) => {
+        const live = byAddress.get(leg.market_address) ?? byId.get(Number(leg.market_id));
+        const finished = leg.close_ts <= now || (live && live.status === 'resolved');
+        const liveOdds = !finished && live
+          ? (leg.side === 1 ? live.yesOdds : live.noOdds) : null;
+        return {
+          marketId: Number(leg.market_id),
+          address: leg.market_address,
+          asset: leg.asset,
+          duration: leg.series || live?.duration || null,
+          side: leg.side === 1 ? 'yes' : 'no',
+          thresholdUsd: Number(leg.threshold_usd),
+          closeTs: Number(leg.close_ts),
+          lockedOdds: leg.locked_odds_milli ? Number(leg.locked_odds_milli) / 1000 : null,
+          liveOdds,
+          finished,
+          result: live && live.status === 'resolved'
+            ? (live.winningSide === (leg.side === 1 ? 'yes' : 'no') ? 'won' : 'lost')
+            : finished ? 'waiting_for_result' : null,
+        };
+      });
+      const openLegs = legs.filter((leg: any) => !leg.finished && leg.liveOdds);
+      const liveTotalOdds = openLegs.length
+        ? Math.round(openLegs.reduce((acc: number, leg: any) => acc * leg.liveOdds, 1) * 1000) / 1000
+        : null;
+      json(res, 200, {
+        ok: true,
+        booking: {
+          code: share.code,
+          link: share.link,
+          stakeUsdc: Number(share.stake_usdc),
+          lockedTotalOdds: share.combined_odds_milli
+            ? Number(share.combined_odds_milli) / 1000 : null,
+          liveTotalOdds,
+          cappedPayoutUsdc: share.capped_payout_usdc ?? null,
+          expired: share.expired === true,
+          copiedCount: share.copied_count ?? null,
+          legs,
+        },
+        note: 'Live odds update until a bet is placed, finished legs are marked and left out of the live total. Locked odds belong to the original slip.',
+      });
+      return;
+    }
+
+    v1Error(res, 404, 'not_found',
+      'That endpoint does not exist. GET /api/v1 lists every endpoint.');
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'unknown error';
+    console.error('[Agora] market api v1 failed', route, reason);
+    v1Error(res, 502, 'unavailable', 'The Agora Market API is unavailable right now. Try again in a moment.');
+  }
 }
