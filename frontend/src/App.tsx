@@ -454,7 +454,9 @@ export default function App() {
   // the twelve house series plus the Tier 1d series from the
   // daily Top 20 lock, both keeper creators, newest close first.
   // Rows show asset, duration, close time, opening and close
-  // price, and the winning side only (12 Dec 2026). The API
+  // price, and the winning side only (12 Dec 2026). Yes/No won
+  // links to the market account on Solana Explorer devnet,
+  // where the stamped resolved close price is stored. The API
   // still returns bet counts, stakes and odds for other readers.
   // This is a public list of settled markets only, never
   // personal bet history.
@@ -1611,6 +1613,17 @@ export default function App() {
         ) {
           continue;
         }
+        // The Explorer link must land on this market account,
+        // never on an address the API merely claims. Derive the
+        // market PDA from the settled market id under the keeper
+        // creator and skip any row whose address does not match.
+        let derivedAddress: string;
+        try {
+          derivedAddress = marketPda(KEEPER_CREATOR, BigInt(m.marketId))[0].toBase58();
+        } catch {
+          continue;
+        }
+        if (derivedAddress !== m.address) continue;
         markets.push({
           marketId: m.marketId,
           address: m.address,
@@ -4343,7 +4356,7 @@ export default function App() {
           <div>
             {settledMarkets.map((m) => (
               <p key={m.address}>
-                {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+                {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · <a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>{m.winningSide === SIDE_YES ? 'Yes' : 'No'} won</a>
               </p>
             ))}
           </div>
