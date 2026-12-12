@@ -1121,8 +1121,17 @@ async function v1ShapeLongTail(rows: any[]): Promise<any[]> {
     const pool = yesPool !== null && noPool !== null ? yesPool + noPool : null;
     const shareCents = (side: number | null) =>
       side !== null && pool !== null && pool > 0 ? Math.round((side / pool) * 100) : null;
-    const durationSecs = row.duration_secs === null || row.duration_secs === undefined
+    // Legacy rows carry no duration_secs, backfill from the
+    // recorded creation time to close, snapped to a known leg
+    // length, same rule as api/tier2.ts.
+    let durationSecs = row.duration_secs === null || row.duration_secs === undefined
       ? null : Number(row.duration_secs);
+    if (durationSecs === null && row.created_at) {
+      const raw = Number(row.close_ts) - Math.floor(Date.parse(row.created_at) / 1000);
+      const nearest = V1_DURATIONS.map((d) => d.seconds)
+        .reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+      durationSecs = Math.abs(nearest - raw) <= 900 ? nearest : raw > 0 ? raw : null;
+    }
     const live = priceData?.[row.coingecko_id];
     return {
       id: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
@@ -1532,24 +1541,33 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
       const byAddress = new Map(markets.map((m) => [m.address, m]));
       const byId = new Map(markets.map((m) => [m.id, m]));
       const now = Math.floor(Date.now() / 1000);
-      const legs = (Array.isArray(share.legs) ? share.legs : []).map((leg: any) => {
+      const rawLegs = Array.isArray(share.legs) ? share.legs : [];
+      // Finished legs are read from chain directly: the current
+      // epoch list no longer holds them, and the result must
+      // say won or lost, not waiting, once settlement lands.
+      const legAccounts = await v1Accounts(rawLegs.map((leg: any) => leg.market_address));
+      const legs = rawLegs.map((leg: any, i: number) => {
         const live = byAddress.get(leg.market_address) ?? byId.get(Number(leg.market_id));
-        const finished = leg.close_ts <= now || (live && live.status === 'resolved');
+        const chain = v1DecodeMarket(legAccounts[i]);
+        const finished = leg.close_ts <= now || (live && live.status === 'resolved')
+          || (chain && chain.status !== 0);
         const liveOdds = !finished && live
           ? (leg.side === 1 ? live.yesOdds : live.noOdds) : null;
+        const side = leg.side === 1 ? 'yes' : 'no';
         return {
           marketId: Number(leg.market_id),
           address: leg.market_address,
           asset: leg.asset,
           duration: leg.series || live?.duration || null,
-          side: leg.side === 1 ? 'yes' : 'no',
+          side,
           thresholdUsd: Number(leg.threshold_usd),
           closeTs: Number(leg.close_ts),
           lockedOdds: leg.locked_odds_milli ? Number(leg.locked_odds_milli) / 1000 : null,
           liveOdds,
           finished,
-          result: live && live.status === 'resolved'
-            ? (live.winningSide === (leg.side === 1 ? 'yes' : 'no') ? 'won' : 'lost')
+          result: chain && chain.status === 1
+            ? ((chain.winningSide === 1 ? 'yes' : 'no') === side ? 'won' : 'lost')
+            : chain && chain.status === 2 ? 'cancelled'
             : finished ? 'waiting_for_result' : null,
         };
       });

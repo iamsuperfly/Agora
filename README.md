@@ -171,6 +171,91 @@ Data by CoinGecko API, on every screen that shows CoinGecko data.
 
 ---
 
+## Agora Market API
+
+Agora is market infrastructure, so the markets are readable by other builders, not only by this site. The Agora Market API is a free, read only REST API over the same markets, pools and prices the site shows. Nothing in it moves money: betting and series creation still happen with a wallet signature, and Long Tail creation still needs the Agora recorder signature after the safety checks pass.
+
+Base URL: `https://agora-alpha-nine.vercel.app/api/v1`
+
+| Endpoint | What it returns |
+| --- | --- |
+| `GET /api/v1` | Endpoint index, no key needed |
+| `POST /api/v1/keys` | Free API key for a signed wallet |
+| `GET /api/v1/prices` | Live prices, top 20 crypto and top 20 stocks from the daily lock |
+| `GET /api/v1/markets` | Tier 1 markets with live odds. Filters: `asset_class=stocks\|crypto`, `asset=NVDA`, `duration=30m\|1h\|4h\|1d` |
+| `GET /api/v1/markets/{id}` | One Tier 1 market, current, settled or older |
+| `GET /api/v1/long-tail` | Long Tail series with legs, pools and share cent prices. Filter: `status=open\|closed` |
+| `GET /api/v1/long-tail/{id}` | One series by series id, or by any leg market id |
+| `GET /api/v1/settled` | Settled Tier 1 results, markets with bets first, stakes and bet counts |
+| `GET /api/v1/booking/{code}` | A booking code slip: locked odds, live odds, finished legs marked with their result |
+| `POST /api/v1/long-tail/check` | Token safety checks for `{ mint, creator? }`, the same checks series creation runs |
+
+Odds in `/markets` and `/booking` price from the posted on-chain price and the aggregate book, the same inputs the site slip reprices from, so API odds and site odds agree. Odds update live and lock only when a bet is placed. Long Tail share cent prices are the side pool over the whole pool and move until each leg closes, so a payout is never a fixed amount. Data by CoinGecko API, markets and pools read from Solana devnet.
+
+### Keys and rate limit
+
+Every endpoint except the index and key issuance needs an `X-Agora-Key` header. Keys are free and read only. Sign this message with your wallet and post it:
+
+```
+Agora API key
+Wallet: <your wallet address>
+Time: <unix seconds>
+```
+
+```
+curl -X POST https://agora-alpha-nine.vercel.app/api/v1/keys \
+  -H 'content-type: application/json' \
+  -d '{"wallet":"<wallet>","message":"Agora API key\nWallet: <wallet>\nTime: <unix seconds>","signature":"<base64 signature>"}'
+```
+
+The reply carries your `apiKey`. A public dev key is provided for trying the API straight away, rate limited like any other key:
+
+```
+agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM
+```
+
+Rate limit is 120 requests a minute per key, 10 a minute on `POST /api/v1/long-tail/check` because each check spends CoinGecko quota. Responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. Live prices are cached 60 seconds and market lists 15 seconds server side, so callers share upstream calls instead of burning quota. Errors are plain JSON: `{ "ok": false, "code": "missing_or_bad_key", "error": "..." }`.
+
+### Examples
+
+curl, stock markets settling every half hour:
+
+```
+curl -H 'X-Agora-Key: agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM' \
+  'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'
+```
+
+JavaScript, Long Tail series and pools:
+
+```js
+const res = await fetch('https://agora-alpha-nine.vercel.app/api/v1/long-tail?status=open', {
+  headers: { 'X-Agora-Key': process.env.AGORA_API_KEY },
+});
+const { series } = await res.json();
+for (const s of series) {
+  for (const leg of s.legs) {
+    console.log(s.symbol, leg.duration, leg.yesShareCents + 'c', leg.yesPoolUsdc, leg.noPoolUsdc);
+  }
+}
+```
+
+Python, check a token before creating a series on the site:
+
+```python
+import os, requests
+
+res = requests.post(
+    'https://agora-alpha-nine.vercel.app/api/v1/long-tail/check',
+    headers={'X-Agora-Key': os.environ['AGORA_API_KEY']},
+    json={'mint': 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm'},
+)
+print(res.json())
+```
+
+The API rides inside `api/settled.ts` behind rewrites in `vercel.json`, because the Hobby plan allows 12 serverless functions and `api/` already has 12. No new function was created for it.
+
+---
+
 ## Tech stack
 
 - **Smart contracts**, Native Rust, no Anchor, two programs on Solana Devnet: Tier 1 in `program/`, Long Tail in `program-tier2/`
@@ -283,6 +368,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
 | CoinGecko data at work | Top 20 ranking, open and close prices, live prices, Long Tail token safety checks, all from CoinGecko API |
 | Long Tail | User-created Solana memecoin markets live, safety checked with CoinGecko onchain data, creators earn a share of each leg pool, series legs under duration tabs |
+| Market infrastructure | Agora Market API, free read only REST API with wallet issued keys: prices, Tier 1 markets and live odds, Long Tail series and pools, settled results, booking codes, token safety checks |
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
