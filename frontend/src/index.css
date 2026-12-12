@@ -313,6 +313,10 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
 .creator-row-detail { display: block; margin-top: 6px; font-size: 13px; color: #333; }
 .creator-row-fee { display: block; margin-top: 2px; font-size: 13px; font-weight: 700; }
 .creator-row-duration { display: inline-block; margin-left: 8px; padding: 1px 6px; border: 1px solid #050505; background: #ffd400; color: #000; font-size: 11px; font-weight: 800; vertical-align: 2px; }
+.creator-row-sell { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+.creator-row-sell label { display: flex; align-items: center; gap: 6px; font-weight: 700; }
+.creator-row-sell input { width: 110px; padding: 6px 8px; border: 1px solid #050505; font: inherit; }
+.creator-row-sell-quote { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; }
 
 /* Slip count badge and mobile bottom navigation, 11 Dec 2026.
    SportyBet style: green floating slip button with a small count

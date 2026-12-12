@@ -1,6 +1,6 @@
 //! Error codes for the Agora Tier 2 pool market program.
 //!
-//! Numbered errors, codes 0-27. The numbering is kept stable so
+//! Numbered errors, codes 0-31. The numbering is kept stable so
 //! clients can match on the codes, same convention as the Tier 1
 //! program.
 
@@ -81,6 +81,18 @@ pub enum Tier2Error {
     /// Seed cap percent is zero (not configured, creation
     /// fails closed) or over 100.
     InvalidSeedCap = 27,
+    /// Sell shares sigma is zero in config, selling fails
+    /// closed until the admin sets the sell parameters.
+    SellNotConfigured = 28,
+    /// Sell quote is older than the freshness window, or from
+    /// the future, so the attested live price cannot be used.
+    QuoteStale = 29,
+    /// Sell payout computed on chain is below the minimum
+    /// payout the seller accepted in the quote.
+    PayoutBelowMinimum = 30,
+    /// Sell stake is more than the position holds on that
+    /// side.
+    InsufficientPosition = 31,
 }
 
 impl From<Tier2Error> for ProgramError {

@@ -3,14 +3,16 @@
 // else's series never showed on the profile. This section reads
 // the wallet position account for every listed Long Tail market
 // in one batched chain read and shows every position with stake,
-// live or closed. Shares are a display of the pool split, the
-// program has no sell or cash out instruction for Long Tail, so
-// there is deliberately no sell button: a position is held to
-// close, then winners claim and void markets refund in full.
+// live or closed. Live positions can be sold back to the pool,
+// part or all: the API prices a quote from the live token price
+// and co-signs it, the program computes the payout on chain and
+// refuses a stale quote. Winners claim after close and void
+// markets refund the remaining stake in full.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Connection, PublicKey, Transaction } from '@solana/web3.js';
 import { confirmTransactionHttps } from './lib/solana';
 import {
+  TIER2_SIDE_NO,
   TIER2_SIDE_YES,
   decodeTier2Market,
   decodeTier2Position,
@@ -22,10 +24,12 @@ import {
   tier2FetchMarkets,
   tier2PlainTxError,
   tier2PositionPda,
+  tier2PrepareSell,
   tier2SharesHeld,
   type Tier2MarketListing,
   type Tier2MarketState,
   type Tier2PositionState,
+  type Tier2PreparedSell,
 } from './lib/tier2';
 import { pollWhileVisible } from './lib/polling';
 
@@ -69,6 +73,11 @@ export default function LongTailPositions({
   const [listError, setListError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
+  const [sellSharesInput, setSellSharesInput] = useState<Record<string, string>>({});
+  const [sellQuote, setSellQuote] = useState<{
+    key: string;
+    prepared: Tier2PreparedSell;
+  } | null>(null);
   const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
   const loadInFlight = useRef(false);
 
@@ -167,6 +176,82 @@ export default function LongTailPositions({
     }
   }
 
+  async function onQuoteSell(
+    row: PositionRow,
+    side: number,
+    stakeUsdc: number,
+    sidePoolUsdc: number,
+    poolUsdc: number,
+  ) {
+    if (!publicKey) return;
+    const key = `${row.listing.address}:${side}`;
+    const sharesHeld = tier2SharesHeld(stakeUsdc, sidePoolUsdc, poolUsdc);
+    const raw = (sellSharesInput[key] ?? '').trim();
+    const shares = raw === '' ? sharesHeld : Number(raw);
+    if (!(shares > 0) || shares > sharesHeld + 0.005) {
+      setNotice(`Enter shares between 0 and ${sharesHeld.toFixed(2)} to sell.`);
+      return;
+    }
+    // Shares back to stake: stake is shares times the side
+    // share of the pool. Selling everything burns the exact
+    // held stake, no rounding dust left behind.
+    const sellStakeUsdc =
+      shares >= sharesHeld - 0.005
+        ? stakeUsdc
+        : Math.min(stakeUsdc, shares * (sidePoolUsdc / poolUsdc));
+    const stakeBaseUnits = BigInt(Math.floor(sellStakeUsdc * 1_000_000));
+    if (stakeBaseUnits < 10_000n) {
+      setNotice('Sell at least 0.01 USDC of stake.');
+      return;
+    }
+    setBusy(key);
+    setNotice('');
+    setSellQuote(null);
+    try {
+      const prepared = await tier2PrepareSell({
+        market: row.listing.address,
+        bettor: publicKey.toBase58(),
+        side,
+        stakeBaseUnits,
+      });
+      setSellQuote({ key, prepared });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Could not price that sell, try again.');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function onConfirmSell(row: PositionRow, side: number) {
+    if (!publicKey || !sellQuote) return;
+    const key = `${row.listing.address}:${side}`;
+    if (sellQuote.key !== key) return;
+    if (Math.floor(Date.now() / 1000) > sellQuote.prepared.quote.expiresTs) {
+      setSellQuote(null);
+      setNotice('That sell quote expired. Get a fresh quote and try again.');
+      return;
+    }
+    setBusy(key);
+    setNotice('');
+    try {
+      const tx = Transaction.from(
+        Buffer.from(sellQuote.prepared.transaction, 'base64'),
+      );
+      const sig = await sendTransaction(tx, connection);
+      await confirmTransactionHttps(connection, sig);
+      setNotice(
+        `Sold ${sellQuote.prepared.quote.sharesSold.toFixed(2)} ${side === TIER2_SIDE_YES ? 'Yes' : 'No'} shares for about ${formatUsdc(sellQuote.prepared.quote.payoutUsdc)} USDC.`,
+      );
+      setSellQuote(null);
+      void load();
+    } catch (err) {
+      const plain = tier2PlainTxError(err);
+      setNotice(plain ? `Sell failed. ${plain}` : 'Sell failed, try again.');
+    } finally {
+      setBusy('');
+    }
+  }
+
   if (!publicKey) return null;
 
   const liveRows = rows.filter(
@@ -228,7 +313,7 @@ export default function LongTailPositions({
           {position.claimed
             ? 'Claimed.'
             : live
-              ? `Payout if it closed now: ${yesStake > 0 ? `Yes wins ${formatUsdc(payoutIfClosedNow(yesStake, yesPool))} USDC` : ''}${yesStake > 0 && noStake > 0 ? ', ' : ''}${noStake > 0 ? `No wins ${formatUsdc(payoutIfClosedNow(noStake, noPool))} USDC` : ''}. Held until close, payout moves as bets come in.`
+              ? `Payout if it closed now: ${yesStake > 0 ? `Yes wins ${formatUsdc(payoutIfClosedNow(yesStake, yesPool))} USDC` : ''}${yesStake > 0 && noStake > 0 ? ', ' : ''}${noStake > 0 ? `No wins ${formatUsdc(payoutIfClosedNow(noStake, noPool))} USDC` : ''}. Payout moves as bets come in, or sell shares back to the pool below.`
               : claimable > 0
                 ? `${formatUsdc(claimable)} USDC ready to claim.`
                 : market.status === 1
@@ -245,6 +330,76 @@ export default function LongTailPositions({
             {busy === listing.address ? 'Working' : `Claim ${formatUsdc(claimable)} USDC`}
           </button>
         )}
+        {live && !position.claimed &&
+          [
+            { side: TIER2_SIDE_YES, label: 'Yes', stake: yesStake, sidePool: yesPool },
+            { side: TIER2_SIDE_NO, label: 'No', stake: noStake, sidePool: noPool },
+          ]
+            .filter((entry) => entry.stake > 0)
+            .map((entry) => {
+              const key = `${listing.address}:${entry.side}`;
+              const sharesHeld = tier2SharesHeld(entry.stake, entry.sidePool, pool);
+              const quote =
+                sellQuote && sellQuote.key === key ? sellQuote.prepared.quote : null;
+              return (
+                <span key={key} className="creator-row-sell">
+                  <label>
+                    Sell {entry.label} shares
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      max={sharesHeld.toFixed(2)}
+                      placeholder={sharesHeld.toFixed(2)}
+                      value={sellSharesInput[key] ?? ''}
+                      onChange={(event) => {
+                        setSellSharesInput((prev) => ({
+                          ...prev,
+                          [key]: event.target.value,
+                        }));
+                        setSellQuote(null);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!!busy}
+                    onClick={() =>
+                      void onQuoteSell(row, entry.side, entry.stake, entry.sidePool, pool)
+                    }
+                  >
+                    {busy === key && !quote ? 'Pricing' : `Sell ${entry.label} shares`}
+                  </button>
+                  {quote && (
+                    <span className="creator-row-sell-quote">
+                      Sell {quote.sharesSold.toFixed(2)} {entry.label} shares for about{' '}
+                      {formatUsdc(quote.payoutUsdc)} USDC, at least{' '}
+                      {formatUsdc(quote.minPayoutUsdc)} USDC. Live price against the
+                      start price, {Math.round(quote.winProbability * 100)} percent win
+                      chance, {(quote.sellFeeBps / 100).toFixed(2)} percent sell fee
+                      stays in the pool. Quote expires soon.
+                      <button
+                        type="button"
+                        className="btn green"
+                        disabled={!!busy}
+                        onClick={() => void onConfirmSell(row, entry.side)}
+                      >
+                        {busy === key ? 'Working' : 'Confirm sell'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!!busy}
+                        onClick={() => setSellQuote(null)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  )}
+                </span>
+              );
+            })}
       </div>
     );
   }
@@ -254,8 +409,8 @@ export default function LongTailPositions({
       <h2>My Long Tail bets</h2>
       <p>
         Every Long Tail position this wallet holds, read from the chain.
-        Shares are held until the market closes, there is no sell back
-        before close. Winners claim here after the result.
+        Sell Yes or No shares back to the pool before close at a live
+        quoted price, or hold to close and claim here after the result.
       </p>
       {notice && <p role="status">{notice}</p>}
       {loading && rows.length === 0 && <p>Loading your Long Tail bets...</p>}

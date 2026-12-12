@@ -300,11 +300,24 @@ export default function Docs() {
               refused on chain.
             </p>
             <p>
-              Bets are 1 to 50 USDC, repeat bets and both sides allowed, no multi, no cash out. Winners
+              Bets are 1 to 50 USDC, repeat bets and both sides allowed, no multi. Winners
               split the leg pool after a 2 percent pool fee: 1.5 percent to Agora, 0.5 percent to the
               creator, paid automatically to the creator wallet as each leg resolves. There is nothing
               for a creator to claim, and the creator cannot bet on any leg of their own series, blocked
               on chain.
+            </p>
+            <h3>Sell shares</h3>
+            <p>
+              A bettor can sell part or all of a Yes or No position back to the leg pool before
+              close, from My Long Tail bets in the profile. The sell is priced on chain from the
+              live CoinGecko price against the starting price, the time left, and the volatility
+              and sell fee held in the program config, so a side that is losing near close sells
+              for little and a side that is winning sells near its payout if it closed now. The
+              quote shows the payout and a minimum payout before you sign, and it expires quickly.
+              The burned stake leaves your position and the side total, the payout leaves the
+              vault, and the sell fee stays in the pool for the remaining bettors. The creator
+              holds no position and cannot sell, and the house seed can never be sold. A void leg
+              refunds the remaining stake in full.
             </p>
             <p>
               The creation fee is charged once per series, not once per leg. Its amount is read live

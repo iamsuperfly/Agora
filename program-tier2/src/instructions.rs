@@ -1,14 +1,15 @@
 //! Instruction handlers (native Solana program, no Anchor).
 //!
-//! Thirteen instructions: InitVault, FundVault, CreateMarket,
+//! Fifteen instructions: InitVault, FundVault, CreateMarket,
 //! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
 //! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations,
-//! SetSeedCap.
+//! SetSeedCap, SellShares, SetSellParams.
 //! Borsh enum, one byte discriminant in declaration order:
 //! InitVault 0, FundVault 1, CreateMarket 2, PlaceBet 3,
 //! Resolve 4, Claim 5, Void 6, InitConfig 7, UpdateConfig 8,
 //! SetRecorderGrace 9, CreateSeriesMarket 10,
-//! SetSeriesDurations 11.
+//! SetSeriesDurations 11, SetSeedCap 12, SellShares 13,
+//! SetSellParams 14.
 //! The config and series instructions were appended so the
 //! original discriminants never move.
 //! Account order for each instruction is documented on the enum
@@ -47,14 +48,25 @@ use solana_program::{
 use crate::errors::Tier2Error;
 use crate::state::{
     is_accepted_usdc_mint, keeper_pubkey, outstanding_seed_base, pool_fees,
-    recorder_authorized, seed_cap_allows, seed_cap_percent, set_seed_cap,
-    seed_vault_pda, series_creator_fee_lamports, series_duration, split_seed,
+    recorder_authorized, seed_cap_allows, seed_cap_percent, sell_fee_bps,
+    sell_payout, sell_sigma_bps, set_seed_cap, set_sell_params, seed_vault_pda,
+    series_creator_fee_lamports, series_duration, split_seed,
     valid_series_durations, void_allowed, void_refund, winner_payout,
     winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
     CONFIG_LEN_V2, CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
     MIN_BET_BASE, POSITION_LEN, SEED_VAULT_SEED, SIDE_NO, SIDE_YES, STATUS_OPEN,
     STATUS_RESOLVED, STATUS_VOID, VAULT_SEED,
 };
+
+/// Freshness window for a sell quote: the recorder attests
+/// the live price and the quote time in the instruction, and
+/// the program refuses a quote older than this, so a seller
+/// cannot hold a stale price and sell into a moved market.
+pub const SELL_QUOTE_MAX_AGE_SECS: i64 = 120;
+/// Smallest stake that can be sold in one sell, USDC base
+/// units: 0.01 USDC, so partial sells can be small without
+/// dust sells spamming the pool.
+pub const MIN_SELL_BASE: u64 = 10_000;
 
 #[derive(BorshSerialize, BorshDeserialize, Debug)]
 pub enum Tier2Instruction {
@@ -209,6 +221,41 @@ pub enum Tier2Instruction {
     /// Accounts: admin (signer, payer), config PDA, system
     /// program.
     SetSeedCap { percent: u8, outstanding_base: u64 },
+    /// Sell part or all of a position back to the pool before
+    /// close. Args: side (1 Yes, 2 No), stake amount in USDC
+    /// base units to burn from that side, live price in micro
+    /// USD attested by the recorder co-signature, quote time
+    /// in unix seconds, minimum payout in USDC base units the
+    /// seller accepts. The program prices the sell itself
+    /// from the attested live price against the start price,
+    /// the time left and the sigma and sell fee held in
+    /// config, so the caller cannot name their own price: the
+    /// recorder signs only a quote the API priced from the
+    /// live CoinGecko price, and the quote dies after the
+    /// freshness window. The burned stake leaves the position
+    /// and the side total, the payout leaves the vault, and
+    /// the sell fee stays in the pool for the remaining
+    /// bettors. The creator has no position and cannot sell,
+    /// and the house seed position can never sell, so the
+    /// seed stays in every pool until resolve or void.
+    /// Accounts: bettor (signer), market PDA, position PDA,
+    /// market vault PDA, bettor token account, config PDA,
+    /// recorder (signer), token program.
+    SellShares {
+        side: u8,
+        stake_amount: u64,
+        live_price_micro_usd: u64,
+        quote_ts: i64,
+        min_payout_base: u64,
+    },
+    /// Set the sell shares parameters held in config: sell
+    /// fee in basis points of the sell value and hourly
+    /// volatility sigma in basis points for sell pricing.
+    /// Admin only. Sigma must be positive, the fee must be
+    /// under 100 percent. Selling fails closed while sigma
+    /// is zero. Args: sell fee bps, sigma bps per hour.
+    /// Accounts: admin (signer), config PDA.
+    SetSellParams { sell_fee_bps: u16, sigma_bps: u16 },
 }
 
 pub fn process_instruction(
@@ -290,6 +337,25 @@ pub fn process_instruction(
             percent,
             outstanding_base,
         } => set_seed_cap_instruction(program_id, accounts, percent, outstanding_base),
+        Tier2Instruction::SellShares {
+            side,
+            stake_amount,
+            live_price_micro_usd,
+            quote_ts,
+            min_payout_base,
+        } => sell_shares(
+            program_id,
+            accounts,
+            side,
+            stake_amount,
+            live_price_micro_usd,
+            quote_ts,
+            min_payout_base,
+        ),
+        Tier2Instruction::SetSellParams {
+            sell_fee_bps,
+            sigma_bps,
+        } => set_sell_params_instruction(program_id, accounts, sell_fee_bps, sigma_bps),
     }
 }
 
@@ -1466,6 +1532,193 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     Ok(())
 }
 
+fn set_sell_params_instruction(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    sell_fee_bps_arg: u16,
+    sigma_bps_arg: u16,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let admin = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    if !admin.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    if sigma_bps_arg == 0 || sell_fee_bps_arg as u64 >= crate::state::BPS_DENOMINATOR {
+        return Err(Tier2Error::SellNotConfigured.into());
+    }
+    let mut config = load_config(program_id, config_account)?;
+    if *admin.key != config.admin {
+        return Err(Tier2Error::NotAdmin.into());
+    }
+    set_sell_params(&mut config, sell_fee_bps_arg, sigma_bps_arg);
+    save_config(config_account, &config)?;
+    msg!(
+        "Tier 2 sell params set: fee {} bps, sigma {} bps per hour",
+        sell_fee_bps_arg,
+        sigma_bps_arg
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sell_shares(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    side: u8,
+    stake_amount: u64,
+    live_price_micro_usd: u64,
+    quote_ts: i64,
+    min_payout_base: u64,
+) -> ProgramResult {
+    let iter = &mut accounts.iter();
+    let bettor = next_account_info(iter)?;
+    let market_account = next_account_info(iter)?;
+    let position_account = next_account_info(iter)?;
+    let vault_account = next_account_info(iter)?;
+    let bettor_token_account = next_account_info(iter)?;
+    let config_account = next_account_info(iter)?;
+    let recorder = next_account_info(iter)?;
+    let token_program = next_account_info(iter)?;
+
+    if !bettor.is_signer {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    if side != SIDE_YES && side != SIDE_NO {
+        return Err(Tier2Error::InvalidSide.into());
+    }
+    if stake_amount < MIN_SELL_BASE {
+        return Err(Tier2Error::InvalidAmount.into());
+    }
+    if live_price_micro_usd == 0 {
+        return Err(Tier2Error::InvalidPrice.into());
+    }
+    // The house seed position can never sell: the seed stays
+    // in the pool until resolve or void, so outstanding seed
+    // accounting and pool depth never move under a sell.
+    if *bettor.key == keeper_pubkey() {
+        return Err(Tier2Error::Unauthorized.into());
+    }
+    let config = load_config(program_id, config_account)?;
+    let sigma_bps = sell_sigma_bps(&config);
+    if sigma_bps == 0 {
+        return Err(Tier2Error::SellNotConfigured.into());
+    }
+    // The recorder attests the live price by co-signing, the
+    // same gate as creation: a sell priced by the caller
+    // alone cannot exist.
+    if !recorder_authorized(&config.recorder, recorder.key, recorder.is_signer) {
+        return Err(Tier2Error::NotRecorder.into());
+    }
+    let mut market = load_market(market_account)?;
+    let (market_pda, market_bump) = Market::market_pda(program_id, market.market_id);
+    if market_pda != *market_account.key {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    if market.status != STATUS_OPEN {
+        return Err(Tier2Error::MarketNotOpen.into());
+    }
+    if *bettor.key == market.creator {
+        return Err(Tier2Error::CreatorCannotBet.into());
+    }
+    let clock = Clock::get()?;
+    let now = clock.unix_timestamp;
+    if now >= market.close_ts {
+        return Err(Tier2Error::MarketClosedForBetting.into());
+    }
+    // The chain clock is a stake weighted estimate and can sit
+    // behind wall time, so a quote stamped slightly ahead of it
+    // is still fresh. A quote far in the future is refused the
+    // same as a stale one.
+    if quote_ts > now + 60 || now - quote_ts > SELL_QUOTE_MAX_AGE_SECS {
+        return Err(Tier2Error::QuoteStale.into());
+    }
+    let (vault_pda, _vault_bump) = Market::vault_pda(program_id, &market_pda);
+    if vault_pda != *vault_account.key {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    let (position_pda, _position_bump) =
+        Position::position_pda(program_id, &market_pda, bettor.key);
+    if position_pda != *position_account.key {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    let mut position = load_position(position_account)?;
+    if position.bettor != *bettor.key || position.market != market_pda {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    if position.claimed != 0 {
+        return Err(Tier2Error::AlreadyClaimed.into());
+    }
+    if position.amount_on(side) < stake_amount {
+        return Err(Tier2Error::InsufficientPosition.into());
+    }
+    let (bettor_mint, token_owner) = token_account_mint_owner(bettor_token_account)?;
+    if token_owner != *bettor.key {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    let (vault_mint, _vault_owner) = token_account_mint_owner(vault_account)?;
+    if vault_mint != bettor_mint {
+        return Err(Tier2Error::WrongMint.into());
+    }
+    // The vault must actually hold the pool the totals claim,
+    // so a sell can never pay out money that is not there.
+    let vault_balance = token_account_amount(vault_account)?;
+    if vault_balance < market.pool_base() {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+
+    let side_total = if side == SIDE_YES {
+        market.yes_total
+    } else {
+        market.no_total
+    };
+    let payout = sell_payout(
+        stake_amount,
+        side,
+        side_total,
+        market.pool_base(),
+        market.start_price_micro_usd,
+        live_price_micro_usd,
+        market.close_ts - now,
+        sigma_bps,
+        sell_fee_bps(&config),
+    )
+    .ok_or(Tier2Error::InvalidAmount)?;
+    if payout < min_payout_base {
+        return Err(Tier2Error::PayoutBelowMinimum.into());
+    }
+
+    let id_bytes = market.market_id.to_le_bytes();
+    let bump_arr = [market_bump];
+    let market_seeds: [&[u8]; 3] = [MARKET_SEED, &id_bytes, &bump_arr];
+    transfer_tokens_signed(
+        vault_account,
+        bettor_token_account,
+        market_account,
+        token_program,
+        payout,
+        &market_seeds,
+    )?;
+
+    if side == SIDE_YES {
+        position.yes_amount -= stake_amount;
+        market.yes_total -= stake_amount;
+    } else {
+        position.no_amount -= stake_amount;
+        market.no_total -= stake_amount;
+    }
+    save_position(position_account, &position)?;
+    save_market(market_account, &market)?;
+    msg!(
+        "Tier 2 sell: market {} side {} stake {} payout {} base units",
+        market.market_id,
+        side,
+        stake_amount,
+        payout
+    );
+    Ok(())
+}
+
 fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let iter = &mut accounts.iter();
     let signer = next_account_info(iter)?;
@@ -1587,6 +1840,23 @@ mod tests {
                     outstanding_base: 1,
                 },
                 12,
+            ),
+            (
+                Tier2Instruction::SellShares {
+                    side: SIDE_NO,
+                    stake_amount: 1_000_000,
+                    live_price_micro_usd: 55_982,
+                    quote_ts: 1_700_000_000,
+                    min_payout_base: 1,
+                },
+                13,
+            ),
+            (
+                Tier2Instruction::SetSellParams {
+                    sell_fee_bps: 200,
+                    sigma_bps: 300,
+                },
+                14,
             ),
         ];
         for (instruction, expected) in cases {

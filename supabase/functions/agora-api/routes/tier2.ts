@@ -54,6 +54,17 @@ import {
 // key is the house wallet secret already in Supabase Edge Function secrets for
 // the keeper, server only, never returned.
 //
+// POST /api/tier2?action=prepare-sell { market, bettor, side,
+// stakeBaseUnits }: prices a sell of part or all of a position
+// back to the pool from the live CoinGecko price, builds the
+// SellShares transaction and co-signs it as recorder. The
+// recorder signature attests the live price and quote time in
+// the instruction, the program computes the payout itself from
+// that price, the time left and the sigma and sell fee held in
+// config, and refuses a quote older than its freshness window,
+// so the browser cannot name its own sell price. No new route:
+// this is one more action on the existing tier2 endpoint.
+//
 // POST /api/tier2?action=refresh: keeper only, signed with
 // the keeper wallet. Syncs the user_markets row from the
 // market account after the Tier 2 keeper settles or voids,
@@ -268,6 +279,7 @@ async function readTier2Market(address: string): Promise<any | null> {
     return {
       creator: base58Encode(buf.subarray(8, 40)),
       tokenMint: base58Encode(buf.subarray(40, 72)),
+      coingeckoId: buf.subarray(72, 104).toString('utf8').replace(/\0.*$/, ''),
       startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
       createdTs: Number(buf.readBigInt64LE(120)),
       closePriceMicroUsd: Number(buf.readBigUInt64LE(112)),
@@ -1175,6 +1187,252 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
   }
 }
 
+// Sell quote maths, mirroring program-tier2 state::sell_payout
+// exactly: win payout is stake over side total times 98 percent
+// of the pool, live value is win payout times the side win
+// probability from the live price against the start price
+// (lognormal, config sigma, time left), less the config sell
+// fee. The program recomputes this on chain from the attested
+// price, so this quote is a preview, never the authority.
+function normCdf(z: number): number {
+  const sign = z < 0 ? -1 : 1;
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const erf =
+    1 -
+    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+      0.254829592) *
+      t *
+      Math.exp(-x * x);
+  return 0.5 * (1 + sign * erf);
+}
+
+function sellQuoteBase(args: {
+  stakeBase: number;
+  side: number;
+  sideTotalBase: number;
+  poolBase: number;
+  startPriceMicroUsd: number;
+  livePriceMicroUsd: number;
+  secsLeft: number;
+  sigmaBps: number;
+  sellFeeBps: number;
+}): { payoutBase: number; winProbability: number } | null {
+  const { stakeBase, side, sideTotalBase, poolBase } = args;
+  if (!(stakeBase > 0) || !(sideTotalBase > 0) || !(poolBase > 0)) return null;
+  if (stakeBase > sideTotalBase) return null;
+  if (!(args.startPriceMicroUsd > 0) || !(args.livePriceMicroUsd > 0)) return null;
+  if (!(args.sigmaBps > 0) || args.sellFeeBps >= 10_000) return null;
+  const tau = Math.max(30, args.secsLeft);
+  const sigma = (args.sigmaBps / 10_000) * Math.sqrt(tau / 3600);
+  const z = Math.log(args.livePriceMicroUsd / args.startPriceMicroUsd) / sigma;
+  const pYes = Math.min(0.99, Math.max(0.01, normCdf(z)));
+  const pSide = side === 1 ? pYes : 1 - pYes;
+  const winPayout = (stakeBase / sideTotalBase) * poolBase * 0.98;
+  const value = winPayout * pSide * (1 - args.sellFeeBps / 10_000);
+  const payoutBase = Math.floor(value);
+  if (!(payoutBase >= 1) || payoutBase >= poolBase) return null;
+  return { payoutBase, winProbability: pSide };
+}
+
+async function handlePrepareSell(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const marketAddress = typeof body.market === 'string' ? body.market.trim() : '';
+  const bettor = typeof body.bettor === 'string' ? body.bettor.trim() : '';
+  const side = Number(body.side);
+  const stakeBase = Math.floor(Number(body.stakeBaseUnits));
+  if (!isPubkey(marketAddress) || !isPubkey(bettor)) {
+    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then sell.'] });
+    return;
+  }
+  if (side !== 1 && side !== 2) {
+    json(res, 200, { ok: false, reasons: ['Pick Yes or No shares to sell.'] });
+    return;
+  }
+  if (!Number.isFinite(stakeBase) || stakeBase < 10_000) {
+    json(res, 200, { ok: false, reasons: ['Sell at least 0.01 USDC of stake.'] });
+    return;
+  }
+  const walletSecret = process.env.DEPLOY_WALLET_SECRET;
+  if (!walletSecret) {
+    json(res, 500, { ok: false, error: 'Selling is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  let recorder: Keypair;
+  try {
+    recorder = Keypair.fromSecretKey(base58Decode(walletSecret.trim()));
+  } catch {
+    json(res, 500, { ok: false, error: 'Selling is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  if (recorder.publicKey.toBase58() !== KEEPER_WALLET) {
+    json(res, 500, { ok: false, error: 'Selling is unavailable right now. Try again in a moment.' });
+    return;
+  }
+  try {
+    const market = await readTier2Market(marketAddress);
+    if (!market) {
+      json(res, 200, { ok: false, reasons: ['That market was not found.'] });
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    if (market.status !== 0 || now >= market.closeTs) {
+      json(res, 200, { ok: false, reasons: ['This market has closed, selling is over. Claim after the result.'] });
+      return;
+    }
+    if (bettor === market.creator) {
+      json(res, 200, { ok: false, reasons: ['You created this market, so you hold no shares to sell.'] });
+      return;
+    }
+    if (bettor === KEEPER_WALLET) {
+      json(res, 200, { ok: false, reasons: ['The house seed cannot be sold.'] });
+      return;
+    }
+    const programId = new PublicKey(TIER2_PROGRAM_ID);
+    const bettorKey = new PublicKey(bettor);
+    const marketKey = new PublicKey(marketAddress);
+    const usdcMint = new PublicKey(USDC_MINT_DEVNET);
+    const config = pda([Buffer.from('t2config')], programId);
+    const vault = pda([Buffer.from('t2vault'), marketKey.toBuffer()], programId);
+    const position = pda(
+      [Buffer.from('t2position'), marketKey.toBuffer(), bettorKey.toBuffer()],
+      programId,
+    );
+    const connection = new Connection(DEVNET_RPC, 'confirmed');
+    const [configInfo, positionInfo] = await connection.getMultipleAccountsInfo([
+      config,
+      position,
+    ]);
+    if (!configInfo || configInfo.data.length < 153) {
+      json(res, 200, { ok: false, reasons: ['Selling is not switched on yet.'] });
+      return;
+    }
+    const configBuf = Buffer.from(configInfo.data);
+    const sellFeeBps = configBuf.readUInt16LE(105 + 9);
+    const sigmaBps = configBuf.readUInt16LE(105 + 11);
+    if (!(sigmaBps > 0)) {
+      json(res, 200, { ok: false, reasons: ['Selling is not switched on yet.'] });
+      return;
+    }
+    if (!positionInfo || positionInfo.data.length < 104) {
+      json(res, 200, { ok: false, reasons: ['No position found for this wallet on that market.'] });
+      return;
+    }
+    const posBuf = Buffer.from(positionInfo.data);
+    const heldBase = Number(posBuf.readBigUInt64LE(side === 1 ? 72 : 80));
+    if (posBuf[88] !== 0) {
+      json(res, 200, { ok: false, reasons: ['This position was already claimed.'] });
+      return;
+    }
+    if (stakeBase > heldBase) {
+      json(res, 200, { ok: false, reasons: ['You hold less than that on this side.'] });
+      return;
+    }
+    if (!market.coingeckoId) {
+      json(res, 200, { ok: false, reasons: ['Live price unavailable, try again in a moment.'] });
+      return;
+    }
+    const priceRes = await coingecko(
+      `/simple/price?ids=${encodeURIComponent(market.coingeckoId)}&vs_currencies=usd&include_last_updated_at=true`,
+    );
+    const entry = priceRes.data?.[market.coingeckoId];
+    const livePriceUsd = Number(entry?.usd);
+    const updatedAt = Number(entry?.last_updated_at);
+    if (!(livePriceUsd > 0) || !Number.isFinite(updatedAt) || now - updatedAt > 300) {
+      json(res, 200, { ok: false, reasons: ['Live price is stale, try again in a moment.'] });
+      return;
+    }
+    const livePriceMicroUsd = Math.round(livePriceUsd * 1_000_000);
+    if (!(livePriceMicroUsd > 0)) {
+      json(res, 200, { ok: false, reasons: ['This token price is too small to price a sell.'] });
+      return;
+    }
+    const sideTotalBase = side === 1 ? market.yesTotalBase : market.noTotalBase;
+    const poolBase = market.yesTotalBase + market.noTotalBase;
+    const quote = sellQuoteBase({
+      stakeBase,
+      side,
+      sideTotalBase,
+      poolBase,
+      startPriceMicroUsd: market.startPriceMicroUsd,
+      livePriceMicroUsd,
+      secsLeft: market.closeTs - now,
+      sigmaBps,
+      sellFeeBps,
+    });
+    if (!quote) {
+      json(res, 200, { ok: false, reasons: ['That sell is worth too little to price. Sell more shares.'] });
+      return;
+    }
+    // Minimum payout the seller accepts: 98 percent of the
+    // quote, so pool moves between quote and landing cannot
+    // quietly cut the payout, the program refuses instead.
+    const minPayoutBase = Math.floor(quote.payoutBase * 0.98);
+    const bettorAta = getAssociatedTokenAddressSync(usdcMint, bettorKey);
+    const ataInfo = await connection.getAccountInfo(bettorAta).catch(() => null);
+    const data = Buffer.alloc(1 + 1 + 8 + 8 + 8 + 8);
+    data[0] = 13;
+    data[1] = side;
+    data.writeBigUInt64LE(BigInt(stakeBase), 2);
+    data.writeBigUInt64LE(BigInt(livePriceMicroUsd), 10);
+    data.writeBigInt64LE(BigInt(now), 18);
+    data.writeBigUInt64LE(BigInt(minPayoutBase), 26);
+    const tx = new Transaction();
+    if (!ataInfo) {
+      tx.add(createAssociatedTokenAccountInstruction(bettorKey, bettorAta, bettorKey, usdcMint));
+    }
+    tx.add(
+      new TransactionInstruction({
+        programId,
+        keys: [
+          { pubkey: bettorKey, isSigner: true, isWritable: true },
+          { pubkey: marketKey, isSigner: false, isWritable: true },
+          { pubkey: position, isSigner: false, isWritable: true },
+          { pubkey: vault, isSigner: false, isWritable: true },
+          { pubkey: bettorAta, isSigner: false, isWritable: true },
+          { pubkey: config, isSigner: false, isWritable: false },
+          { pubkey: recorder.publicKey, isSigner: true, isWritable: false },
+          { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data,
+      }),
+    );
+    const { blockhash } = await connection.getLatestBlockhash('confirmed');
+    tx.recentBlockhash = blockhash;
+    tx.feePayer = bettorKey;
+    tx.partialSign(recorder);
+    const sharesSold = (stakeBase / 1_000_000) / (sideTotalBase / poolBase);
+    json(res, 200, {
+      ok: true,
+      transaction: tx.serialize({ requireAllSignatures: false }).toString('base64'),
+      quote: {
+        side,
+        stakeUsdc: stakeBase / 1_000_000,
+        sharesSold,
+        payoutUsdc: quote.payoutBase / 1_000_000,
+        minPayoutUsdc: minPayoutBase / 1_000_000,
+        livePriceUsd,
+        startPriceUsd: market.startPriceMicroUsd / 1_000_000,
+        winProbability: quote.winProbability,
+        sellFeeBps,
+        quoteTs: now,
+        expiresTs: now + 120,
+      },
+    });
+  } catch {
+    json(res, 502, { ok: false, error: 'Could not price that sell. Try again in a moment.' });
+  }
+}
+
 export default async function handler(req: any, res: any): Promise<void> {
   let action = '';
   if (req.query && typeof req.query.action === 'string') {
@@ -1192,6 +1450,10 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   if (action === 'prepare-create') {
     await handlePrepareCreate(req, res);
+    return;
+  }
+  if (action === 'prepare-sell') {
+    await handlePrepareSell(req, res);
     return;
   }
   if (action === 'markets') {

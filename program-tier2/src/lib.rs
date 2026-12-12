@@ -20,9 +20,14 @@
 //! only, never in the repo):
 //! AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL
 //!
-//! Twelve instructions: InitVault, FundVault, CreateMarket,
+//! Fifteen instructions: InitVault, FundVault, CreateMarket,
 //! PlaceBet, Resolve, Claim, Void, InitConfig, UpdateConfig,
-//! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations.
+//! SetRecorderGrace, CreateSeriesMarket, SetSeriesDurations,
+//! SetSeedCap, SellShares, SetSellParams. SellShares lets a
+//! bettor sell part or all of a position back to the pool
+//! before close at a live value priced on chain from the
+//! recorder-attested live price, the time left and the sigma
+//! and sell fee held in config.
 //! The creator fee, house seed amount, market duration,
 //! recorder pubkey, permissionless void grace window and the
 //! four series durations live in the config account, set by

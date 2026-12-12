@@ -248,7 +248,12 @@ impl Position {
 ///   105  reserved               [u8; 16]  seed cap: [0] cap
 ///                                        percent, [1..9]
 ///                                        outstanding seed
-///                                        base u64, rest zero
+///                                        base u64; sell
+///                                        shares: [9..11]
+///                                        sell fee bps u16,
+///                                        [11..13] sigma
+///                                        bps per hour u16,
+///                                        rest zero
 ///   121  series_durations       [i64; 4] series leg lengths,
 ///                                        seconds, shortest
 ///                                        first; all zero
@@ -411,6 +416,25 @@ pub fn set_seed_cap(config: &mut Config, percent: u8, outstanding_base: u64) {
     config.reserved[1..9].copy_from_slice(&outstanding_base.to_le_bytes());
 }
 
+/// Sell shares parameters, held in config reserved bytes:
+/// reserved[9..11] is the sell fee in basis points of the
+/// sell value, reserved[11..13] is the hourly volatility
+/// sigma in basis points used to price a sell from the live
+/// price against the start price. Zero sigma fails closed
+/// until the admin sets it, same convention as the seed cap.
+pub fn sell_fee_bps(config: &Config) -> u16 {
+    u16::from_le_bytes(config.reserved[9..11].try_into().unwrap())
+}
+
+pub fn sell_sigma_bps(config: &Config) -> u16 {
+    u16::from_le_bytes(config.reserved[11..13].try_into().unwrap())
+}
+
+pub fn set_sell_params(config: &mut Config, fee_bps: u16, sigma_bps: u16) {
+    config.reserved[9..11].copy_from_slice(&fee_bps.to_le_bytes());
+    config.reserved[11..13].copy_from_slice(&sigma_bps.to_le_bytes());
+}
+
 pub fn seed_cap_allows(
     percent: u8,
     outstanding_base: u64,
@@ -470,6 +494,108 @@ pub fn winner_payout(
     }
     ((amount_on_winning_side as u128 * distributable_base as u128)
         / winning_total as u128) as u64
+}
+
+/// Standard normal CDF, Abramowitz and Stegun erf
+/// approximation, same form as the Tier 1 program. Accurate
+/// to about 1e-7, far tighter than a sell quote needs.
+pub fn norm_cdf(z: f64) -> f64 {
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let x = z.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let erf = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t
+            - 0.284_496_736)
+            * t
+            + 0.254_829_592)
+            * t
+            * (-x * x).exp();
+    0.5 * (1.0 + sign * erf)
+}
+
+/// Probability the Yes side wins from the live price against
+/// the start price, lognormal with the config hourly sigma
+/// over the time left, clamped to 1..99 percent so a sell
+/// quote never prices a side as certain or worthless while
+/// the market is still open. Time left is floored at 30
+/// seconds, same convention as Tier 1 cash out.
+pub fn yes_win_probability(
+    start_price_micro_usd: u64,
+    live_price_micro_usd: u64,
+    secs_left: i64,
+    sigma_bps_per_hour: u16,
+) -> Option<f64> {
+    if start_price_micro_usd == 0 || live_price_micro_usd == 0 || sigma_bps_per_hour == 0 {
+        return None;
+    }
+    let tau = (secs_left.max(30)) as f64;
+    let sigma = (sigma_bps_per_hour as f64 / BPS_DENOMINATOR as f64) * (tau / 3600.0).sqrt();
+    if !(sigma > 0.0) {
+        return None;
+    }
+    let z = ((live_price_micro_usd as f64) / (start_price_micro_usd as f64)).ln() / sigma;
+    Some(norm_cdf(z).clamp(0.01, 0.99))
+}
+
+/// Sell shares payout. Shares are a display of stake
+/// proportion: one share pays the distributable fraction
+/// (pool minus the 2 percent resolve fees) if its side wins,
+/// so a stake of `stake_base` on a side holding `side_total`
+/// of a `pool_base` pool owns stake/side of the pool and its
+/// win payout is stake/side times 98 percent of the pool.
+/// Selling burns that stake from the position and the side
+/// total and pays its live value now: win payout times the
+/// side win probability from the attested live price, less
+/// the config sell fee. The fee stays in the pool for the
+/// remaining bettors. The payout is always below the pool:
+/// stake is at most the side total, probability is clamped
+/// under 1, and the 98 percent factor and sell fee both cut
+/// it further, so the vault stays solvent for every remaining
+/// claim. Returns None on any zero or invalid input.
+#[allow(clippy::too_many_arguments)]
+pub fn sell_payout(
+    stake_base: u64,
+    side: u8,
+    side_total: u64,
+    pool_base: u64,
+    start_price_micro_usd: u64,
+    live_price_micro_usd: u64,
+    secs_left: i64,
+    sigma_bps_per_hour: u16,
+    sell_fee_bps: u16,
+) -> Option<u64> {
+    if stake_base == 0 || side_total == 0 || pool_base == 0 || stake_base > side_total {
+        return None;
+    }
+    if sell_fee_bps as u64 >= BPS_DENOMINATOR {
+        return None;
+    }
+    let p_yes = yes_win_probability(
+        start_price_micro_usd,
+        live_price_micro_usd,
+        secs_left,
+        sigma_bps_per_hour,
+    )?;
+    let p_side = if side == SIDE_YES {
+        p_yes
+    } else if side == SIDE_NO {
+        1.0 - p_yes
+    } else {
+        return None;
+    };
+    let win_payout = stake_base as f64 / side_total as f64
+        * pool_base as f64
+        * (1.0 - (HOUSE_FEE_BPS + CREATOR_FEE_BPS) as f64 / BPS_DENOMINATOR as f64);
+    let value = win_payout * p_side
+        * (1.0 - sell_fee_bps as f64 / BPS_DENOMINATOR as f64);
+    if !(value >= 1.0) {
+        return None;
+    }
+    let payout = value.floor() as u64;
+    if payout == 0 || payout >= pool_base {
+        return None;
+    }
+    Some(payout)
 }
 
 /// Void refund: the whole stake back, both sides, no fee.
@@ -741,6 +867,85 @@ mod tests {
         assert_eq!(winning_side(100, 101), SIDE_YES);
         assert_eq!(winning_side(100, 100), SIDE_NO);
         assert_eq!(winning_side(100, 99), SIDE_NO);
+    }
+
+    #[test]
+    fn sell_payout_at_start_price_is_half_win_value_less_fees() {
+        // Pool 122, No side 82.50, stake 50, live price equals
+        // start so probability is one half either side. Win
+        // payout is 50/82.50 x 98 percent of 122 = 72.46, sell
+        // value half of that less the 2 percent sell fee.
+        let payout = sell_payout(
+            50_000_000, SIDE_NO, 82_500_000, 122_000_000,
+            55_982, 55_982, 7_200, 300, 200,
+        )
+        .unwrap();
+        assert!((35_505_690..=35_505_700).contains(&payout), "payout {payout}");
+        // Same numbers on Yes price the same at the start
+        // price, within the erf approximation dust.
+        let yes = sell_payout(
+            50_000_000, SIDE_YES, 82_500_000, 122_000_000,
+            55_982, 55_982, 7_200, 300, 200,
+        )
+        .unwrap();
+        assert!(yes.abs_diff(payout) <= 2, "yes {yes} no {payout}");
+    }
+
+    #[test]
+    fn sell_payout_moves_with_live_price_and_time() {
+        // Price up 5 percent with an hour left at 3 percent
+        // hourly sigma: Yes is likely, No is not, and the two
+        // sell values split the win value between them.
+        let yes = sell_payout(
+            10_000_000, SIDE_YES, 50_000_000, 100_000_000,
+            100_000, 105_000, 3_600, 300, 200,
+        )
+        .unwrap();
+        let no = sell_payout(
+            10_000_000, SIDE_NO, 50_000_000, 100_000_000,
+            100_000, 105_000, 3_600, 300, 200,
+        )
+        .unwrap();
+        assert!(yes > no * 4, "yes {yes} no {no}");
+        // Near close the losing side is worth the 1 percent
+        // probability floor, never a full stake refund: the
+        // known-loser exit cannot drain the pool.
+        let loser = sell_payout(
+            50_000_000, SIDE_NO, 82_500_000, 122_000_000,
+            55_982, 70_000, 60, 300, 200,
+        )
+        .unwrap();
+        assert!(loser < 1_000_000, "loser payout {loser}");
+        // The winning side near close sells near its win
+        // payout, still under the pool and under the win value.
+        let winner = sell_payout(
+            50_000_000, SIDE_YES, 82_500_000, 122_000_000,
+            55_982, 70_000, 60, 300, 200,
+        )
+        .unwrap();
+        assert!(winner > 70_000_000 && winner < 72_460_000, "winner {winner}");
+    }
+
+    #[test]
+    fn sell_payout_rejects_invalid_inputs() {
+        // Zero stake, stake over the side total, zero prices,
+        // zero sigma (not configured) and a fee at 100 percent
+        // all fail closed.
+        assert_eq!(sell_payout(0, SIDE_YES, 50, 100, 100, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(51, SIDE_YES, 50, 100, 100, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 0, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 0, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 100, 3600, 0, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 100, 3600, 300, 10_000), None);
+        assert_eq!(sell_payout(10, SIDE_NONE, 50, 100, 100, 100, 3600, 300, 200), None);
+        // Config reserved round trip, seed cap bytes untouched.
+        let mut config = Config::new(Pubkey::default(), 1, 2, 3, 254, 0, Pubkey::default(), [0; 4]);
+        set_seed_cap(&mut config, 70, 123_456);
+        set_sell_params(&mut config, 200, 300);
+        assert_eq!(sell_fee_bps(&config), 200);
+        assert_eq!(sell_sigma_bps(&config), 300);
+        assert_eq!(seed_cap_percent(&config), 70);
+        assert_eq!(outstanding_seed_base(&config), 123_456);
     }
 
     #[test]

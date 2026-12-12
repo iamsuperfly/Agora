@@ -8,8 +8,10 @@
 // checks the token, the creator signs and pays the fee held in
 // the program config once for the series, and the house seeds
 // every leg half Yes half No from the seed vault. Bets are 1
-// to 50 USDC, repeat bets and both sides allowed, no multi, no
-// cash out. Winners split the pool after a 2 percent fee, 1.5
+// to 50 USDC, repeat bets and both sides allowed, no multi.
+// Shares can be sold back to the pool before close at a live
+// value priced on chain from the recorder-attested live price.
+// Winners split the pool after a 2 percent fee, 1.5
 // percent to Agora and 0.5 percent to the creator. One live
 // series per token, max 3 live created series per wallet, both
 // checked by the API before creation and the creator block
@@ -18,7 +20,10 @@
 // Program AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL, devnet.
 // Instruction discriminants and account order mirror
 // program-tier2/src/instructions.rs: CreateSeriesMarket 10,
-// PlaceBet 3, Claim 5. Account layouts mirror
+// PlaceBet 3, Claim 5, SellShares 13 (built and recorder
+// co-signed by the API prepare-sell action, never here, so the
+// live price in the instruction is attested server side).
+// Account layouts mirror
 // program-tier2/src/state.rs, offsets documented there and
 // repeated at each decoder below.
 import { apiUrl } from './api';
@@ -553,6 +558,60 @@ export async function tier2PrepareCreate(
   };
 }
 
+export interface Tier2SellQuote {
+  side: number;
+  stakeUsdc: number;
+  sharesSold: number;
+  payoutUsdc: number;
+  minPayoutUsdc: number;
+  livePriceUsd: number;
+  startPriceUsd: number;
+  winProbability: number;
+  sellFeeBps: number;
+  quoteTs: number;
+  expiresTs: number;
+}
+
+export interface Tier2PreparedSell {
+  transaction: string;
+  quote: Tier2SellQuote;
+}
+
+// Ask the API to price and prepare a sell. The API reads the
+// market, position and config from chain, fetches the live
+// CoinGecko price, quotes the sell with the same maths the
+// program runs, builds the SellShares transaction and co-signs
+// as recorder to attest the live price and quote time. The
+// seller signs in their wallet. The quote expires quickly and
+// the program refuses a stale one, so a fresh quote is fetched
+// for every sell attempt.
+export async function tier2PrepareSell(args: {
+  market: string;
+  bettor: string;
+  side: number;
+  stakeBaseUnits: bigint;
+}): Promise<Tier2PreparedSell> {
+  const res = await fetch(apiUrl('/api/tier2?action=prepare-sell'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      market: args.market,
+      bettor: args.bettor,
+      side: args.side,
+      stakeBaseUnits: Number(args.stakeBaseUnits),
+    }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.ok !== true) {
+    const reasons = Array.isArray(data?.reasons) ? data.reasons.map(String) : [];
+    throw new Error(reasons[0] || data?.error || 'Could not price that sell, try again.');
+  }
+  if (!data.transaction || !data.quote) {
+    throw new Error('Could not price that sell, try again.');
+  }
+  return { transaction: String(data.transaction), quote: data.quote as Tier2SellQuote };
+}
+
 export interface Tier2MarketListing {
   marketId: number;
   address: string;
@@ -732,6 +791,18 @@ export function tier2PlainTxError(err: unknown): string {
   }
   if (/Custom: 26|0x1a\b|SeedCapExceeded/i.test(text)) {
     return 'Long Tail is full for now. Try again after some markets close.';
+  }
+  if (/Custom: 28|0x1c\b|SellNotConfigured/i.test(text)) {
+    return 'Selling is not switched on yet.';
+  }
+  if (/Custom: 29|0x1d\b|QuoteStale/i.test(text)) {
+    return 'That sell quote expired. Get a fresh quote and try again.';
+  }
+  if (/Custom: 30|0x1e\b|PayoutBelowMinimum/i.test(text)) {
+    return 'The payout moved below your quote. Get a fresh quote and try again.';
+  }
+  if (/Custom: 31|0x1f\b|InsufficientPosition/i.test(text)) {
+    return 'You hold less than that on this side.';
   }
   if (/insufficient funds|insufficient lamports/i.test(text)) {
     return 'Not enough in your wallet for that. Check your SOL and USDC, then try again.';
