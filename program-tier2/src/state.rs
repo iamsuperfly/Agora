@@ -93,7 +93,11 @@ pub const SIDE_NO: u8 = 2;
 ///   104  start_price_micro_usd  u64   live price at creation
 ///   112  close_price_micro_usd  u64   0 until resolved
 ///   120  created_ts         i64
-///   128  close_ts           i64       created_ts + config duration
+///   128  close_ts           i64       next epoch boundary for
+///                                     the config duration,
+///                                     rolled one duration
+///                                     when under 300 seconds
+///                                     would remain
 ///   136  seed_base          u64       house seed, USDC base units
 ///   144  yes_total          u64       includes the Yes seed half
 ///   152  no_total           u64       includes the No seed half
@@ -104,7 +108,13 @@ pub const SIDE_NO: u8 = 2;
 ///   185  winning_side       u8        0 none, 1 yes, 2 no
 ///   186  bump               u8        market PDA bump
 ///   187  vault_bump         u8        vault PDA bump
-///   188  reserved           [u8; 32]
+///   188  reserved           [u8; 32]  [0..8] start_price_ts
+///                                     i64, [8..16]
+///                                     close_price_ts i64,
+///                                     rest zero. Markets
+///                                     created before price
+///                                     timestamps existed
+///                                     read zero for both.
 /// Total: 220.
 #[derive(BorshSerialize, BorshDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Market {
@@ -145,6 +155,28 @@ impl Market {
 
     pub fn pool_base(&self) -> u64 {
         self.yes_total.saturating_add(self.no_total)
+    }
+
+    /// Unix time of the start price, stored in reserved
+    /// [0..8]. Zero on markets created before this field
+    /// existed, which means unknown, never a real price time.
+    pub fn start_price_ts(&self) -> i64 {
+        i64::from_le_bytes(self.reserved[0..8].try_into().unwrap())
+    }
+
+    pub fn set_start_price_ts(&mut self, price_ts: i64) {
+        self.reserved[0..8].copy_from_slice(&price_ts.to_le_bytes());
+    }
+
+    /// Unix time of the close price, stored in reserved
+    /// [8..16]. Zero until resolved, and zero on markets
+    /// resolved before this field existed.
+    pub fn close_price_ts(&self) -> i64 {
+        i64::from_le_bytes(self.reserved[8..16].try_into().unwrap())
+    }
+
+    pub fn set_close_price_ts(&mut self, price_ts: i64) {
+        self.reserved[8..16].copy_from_slice(&price_ts.to_le_bytes());
     }
 
     pub fn winning_total(&self) -> u64 {
@@ -367,6 +399,80 @@ pub fn series_duration(series_durations: &[i64; 4], duration_index: u8) -> Optio
         return None;
     }
     Some(duration)
+}
+
+/// Smallest time a new market may have left before its
+/// aligned close. A creation landing closer than this to the
+/// next boundary rolls to the boundary after it, so no leg
+/// opens with under five minutes to bet.
+pub const MIN_CLOSE_REMAINING_SECS: i64 = 300;
+/// Start price time window at creation, relative to the chain
+/// clock time stored as created_ts: at most 300 seconds old
+/// and at most 60 seconds ahead. The future allowance covers
+/// the chain clock sitting behind wall time. The recorder
+/// co-signature attests the price and this time together.
+pub const START_PRICE_TS_MAX_AGE_SECS: i64 = 300;
+pub const START_PRICE_TS_MAX_FUTURE_SECS: i64 = 60;
+/// Close price time window at resolve: the first chart point
+/// at or after close_ts, no more than 300 seconds after it,
+/// and no more than 60 seconds ahead of the chain clock, the
+/// same future allowance as the start price.
+pub const CLOSE_PRICE_TS_WINDOW_SECS: i64 = 300;
+pub const CLOSE_PRICE_TS_MAX_FUTURE_SECS: i64 = 60;
+
+/// Aligned close time for a nominal duration: the next UTC
+/// epoch calendar boundary for that duration after now. The
+/// configured durations 1800, 3600, 14400 and 86400 divide
+/// the UTC day, so their epoch boundaries are the half hour,
+/// hour, four hour and midnight boundaries. When under
+/// MIN_CLOSE_REMAINING_SECS would remain, the close rolls one
+/// whole duration to the following boundary. Exactly 300
+/// seconds remaining does not roll. Creation exactly on a
+/// boundary closes one duration later, never at once. None
+/// on a non-positive duration or overflow, so creation fails
+/// closed.
+pub fn aligned_close_ts(now_ts: i64, duration_secs: i64) -> Option<i64> {
+    if duration_secs <= 0 {
+        return None;
+    }
+    let until_next_boundary = duration_secs - now_ts.rem_euclid(duration_secs);
+    let mut close_ts = now_ts.checked_add(until_next_boundary)?;
+    if until_next_boundary < MIN_CLOSE_REMAINING_SECS {
+        close_ts = close_ts.checked_add(duration_secs)?;
+    }
+    Some(close_ts)
+}
+
+/// Start price time check at creation: within
+/// [created_ts - 300, created_ts + 60], both ends inclusive.
+pub fn valid_start_price_ts(price_ts: i64, created_ts: i64) -> bool {
+    match (
+        created_ts.checked_sub(START_PRICE_TS_MAX_AGE_SECS),
+        created_ts.checked_add(START_PRICE_TS_MAX_FUTURE_SECS),
+    ) {
+        (Some(earliest), Some(latest)) => price_ts >= earliest && price_ts <= latest,
+        _ => false,
+    }
+}
+
+/// Close price time check at resolve: within
+/// [close_ts, close_ts + 300], both ends inclusive, and no
+/// more than 60 seconds ahead of the chain clock. A resolve
+/// submitted long after close still passes when the price
+/// time itself sits in the close window, so a keeper outage
+/// never makes a market unresolvable.
+pub fn valid_close_price_ts(price_ts: i64, close_ts: i64, now_ts: i64) -> bool {
+    match (
+        close_ts.checked_add(CLOSE_PRICE_TS_WINDOW_SECS),
+        now_ts.checked_add(CLOSE_PRICE_TS_MAX_FUTURE_SECS),
+    ) {
+        (Some(latest_in_window), Some(latest_vs_clock)) => {
+            price_ts >= close_ts
+                && price_ts <= latest_in_window
+                && price_ts <= latest_vs_clock
+        }
+        _ => false,
+    }
 }
 
 /// Creator fee for one series leg: the full config fee on the
@@ -708,6 +814,122 @@ mod tests {
         assert_eq!(series_duration(&[0, 0, 0, 0], 0), None);
         assert_eq!(series_duration(&[111, 0, 333, 444], 1), None);
         assert_eq!(series_duration(&[111, -5, 333, 444], 1), None);
+    }
+
+    #[test]
+    fn aligned_close_lands_on_epoch_boundaries() {
+        // 1,728,000,000 is 20,000 whole UTC days after the
+        // epoch, so it is a boundary for every configured
+        // duration: 1800, 3600, 14400 and 86400.
+        let boundary = 1_728_000_000;
+        for duration in [1800, 3600, 14400, 86400] {
+            // Exactly on a boundary: one full duration later.
+            assert_eq!(aligned_close_ts(boundary, duration), Some(boundary + duration));
+            // Just after a boundary: the next boundary.
+            assert_eq!(aligned_close_ts(boundary + 1, duration), Some(boundary + duration));
+            // Exactly 300 seconds left: no roll.
+            assert_eq!(
+                aligned_close_ts(boundary + duration - 300, duration),
+                Some(boundary + duration)
+            );
+            // 299 seconds left: rolls one whole duration.
+            assert_eq!(
+                aligned_close_ts(boundary + duration - 299, duration),
+                Some(boundary + 2 * duration)
+            );
+            // One second before a boundary rolls past it, so
+            // the leg still gets a full duration to run.
+            assert_eq!(aligned_close_ts(boundary - 1, duration), Some(boundary + duration));
+            // Exactly 300 seconds before a boundary keeps it.
+            assert_eq!(aligned_close_ts(boundary - 300, duration), Some(boundary));
+        }
+        // Non-positive durations and overflow fail closed.
+        assert_eq!(aligned_close_ts(boundary, 0), None);
+        assert_eq!(aligned_close_ts(boundary, -1800), None);
+        assert_eq!(aligned_close_ts(i64::MAX, 86400), None);
+    }
+
+    #[test]
+    fn start_price_ts_window_is_inclusive() {
+        let created = 1_728_000_000;
+        assert!(!valid_start_price_ts(created - 301, created));
+        assert!(valid_start_price_ts(created - 300, created));
+        assert!(valid_start_price_ts(created, created));
+        assert!(valid_start_price_ts(created + 60, created));
+        assert!(!valid_start_price_ts(created + 61, created));
+        // Zero is not a valid start price time on a real
+        // market, so the new argument cannot be left unset.
+        assert!(!valid_start_price_ts(0, created));
+    }
+
+    #[test]
+    fn close_price_ts_window_is_inclusive_and_not_future() {
+        let close = 1_728_000_000;
+        // At the close itself, the price time may run up to
+        // the 60 second future allowance and no further.
+        assert!(!valid_close_price_ts(close - 1, close, close));
+        assert!(valid_close_price_ts(close, close, close));
+        assert!(valid_close_price_ts(close + 60, close, close));
+        assert!(!valid_close_price_ts(close + 61, close, close));
+        // Once the clock is past the window, the whole
+        // window is usable and nothing past it is.
+        assert!(valid_close_price_ts(close, close, close + 300));
+        assert!(valid_close_price_ts(close + 300, close, close + 300));
+        assert!(!valid_close_price_ts(close + 301, close, close + 301));
+        // A late resolve with an in-window price time passes:
+        // the window binds the price, not the submission.
+        assert!(valid_close_price_ts(close + 120, close, close + 86_400));
+        assert!(!valid_close_price_ts(0, close, close + 86_400));
+    }
+
+    #[test]
+    fn price_timestamps_live_in_market_reserved() {
+        let mut market = Market {
+            discriminator: Market::DISCRIMINATOR,
+            creator: Pubkey::default(),
+            token_mint: Pubkey::default(),
+            coingecko_id: [0u8; 32],
+            start_price_micro_usd: 0,
+            close_price_micro_usd: 0,
+            created_ts: 0,
+            close_ts: 0,
+            seed_base: 0,
+            yes_total: 0,
+            no_total: 0,
+            distributable_base: 0,
+            resolved_ts: 0,
+            market_id: 0,
+            status: 0,
+            winning_side: 0,
+            bump: 0,
+            vault_bump: 0,
+            reserved: [0u8; 32],
+        };
+        // Old markets: reserved is all zero, both times read
+        // zero and the layout size never moves.
+        assert_eq!(market.start_price_ts(), 0);
+        assert_eq!(market.close_price_ts(), 0);
+        market.set_start_price_ts(1_728_000_000);
+        // Setting the close time leaves the start time and
+        // the rest of reserved untouched.
+        market.set_close_price_ts(1_728_086_400);
+        assert_eq!(market.start_price_ts(), 1_728_000_000);
+        assert_eq!(market.close_price_ts(), 1_728_086_400);
+        assert_eq!(&market.reserved[16..32], &[0u8; 16]);
+        // Serialized offsets: reserved starts at 188, so the
+        // start time sits at 188..196 and the close time at
+        // 196..204.
+        let bytes = borsh::to_vec(&market).unwrap();
+        assert_eq!(bytes.len(), MARKET_LEN);
+        assert_eq!(
+            i64::from_le_bytes(bytes[188..196].try_into().unwrap()),
+            1_728_000_000
+        );
+        assert_eq!(
+            i64::from_le_bytes(bytes[196..204].try_into().unwrap()),
+            1_728_086_400
+        );
+        assert_eq!(&bytes[204..220], &[0u8; 16]);
     }
 
     #[test]

@@ -9,6 +9,17 @@
 // the program config once for the series, and the house seeds
 // every leg half Yes half No from the seed vault. Bets are 1
 // to 50 USDC, repeat bets and both sides allowed, no multi.
+// Legs close at the next UTC calendar boundary for their
+// nominal duration, rolling to the following boundary when
+// under 300 seconds remains at creation, so the exact close
+// time matters more than the duration label. The start
+// price carries its exact timestamp (start_price_ts in the
+// create args, stored in reserved[0..8]) and settlement
+// stamps the close price time in reserved[8..16]. A series
+// is public for 24 hours from its earliest leg creation,
+// then it leaves the public list even if a leg is open or
+// unclaimed. The profile reads every recorded market, so
+// claims and creator fees stay reachable after that.
 // Shares can be sold back to the pool before close at a live
 // value priced on chain from the recorder-attested live price.
 // Winners split the pool after a 2 percent fee, 1.5
@@ -26,7 +37,7 @@
 // Account layouts mirror
 // program-tier2/src/state.rs, offsets documented there and
 // repeated at each decoder below.
-import { apiUrl } from './api';
+import { apiFetch, apiUrl } from './api';
 import {
   Connection,
   PublicKey,
@@ -39,7 +50,7 @@ import {
   createAssociatedTokenAccountInstruction,
   getAssociatedTokenAddress,
 } from '@solana/spl-token';
-import { KEEPER_PUBKEY, RPC_ENDPOINTS, USDC_MINT_DEVNET, connection as makeConnection } from './solana';
+import { KEEPER_PUBKEY, USDC_MINT_DEVNET, fetchAccountsBatched } from './solana';
 import { formatPriceUsd } from './priceFormat';
 
 export const TIER2_PROGRAM_ID = new PublicKey(
@@ -69,6 +80,33 @@ export function formatTier2DurationLabel(secs: number | null | undefined): strin
   }
   const days = secs / 86_400;
   return `${Number.isInteger(days) ? days : Number(days.toFixed(1))}d`;
+}
+
+// Next UTC calendar boundary for a nominal duration: the
+// close is a whole multiple of the duration in unix time.
+// When under 300 seconds remains, the close rolls to the
+// following boundary, so a leg never opens with under five
+// minutes to bet. This mirrors the program close rule and
+// is the create fallback when a chain read has not landed.
+export function tier2AlignedCloseTs(durationSecs: number, fromTs: number): number {
+  const next = (Math.floor(fromTs / durationSecs) + 1) * durationSecs;
+  return next - fromTs < 300 ? next + durationSecs : next;
+}
+
+// Nominal leg duration from chain created and close times,
+// for a legacy row with no stored duration. Aligned closes
+// run shorter or a little longer than the label, legacy
+// closes ran the label length from creation, so the known
+// length nearest the actual run names the leg.
+export function tier2NominalDurationSecs(
+  createdTs: number,
+  closeTs: number,
+): number | null {
+  if (!(closeTs > createdTs)) return null;
+  const raw = closeTs - createdTs;
+  const known = [1800, 3600, 14400, 86400];
+  const nearest = known.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+  return Math.abs(nearest - raw) <= 900 ? nearest : raw;
 }
 
 export function tier2ConfigPda(): [PublicKey, number] {
@@ -111,6 +149,12 @@ function borshU64(v: bigint): Uint8Array {
   return out;
 }
 
+function borshI64(v: bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigInt64(0, v, true);
+  return out;
+}
+
 function concat(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let off = 0;
@@ -131,9 +175,12 @@ function instructionData(discriminant: number, ...parts: Uint8Array[]): Buffer {
 // creator (signer, payer), house wallet (fee destination),
 // config PDA, market PDA, market vault PDA, house position PDA,
 // seed vault PDA, USDC mint, token program, system program,
-// rent, recorder (signer). The fee and seed amounts are not
-// arguments: the program reads both from the config account,
-// so the caller cannot change either one. The recorder held
+// rent, recorder (signer). Args append start_price_ts i64
+// after duration_index: the exact timestamp of the start
+// price, stored in reserved[0..8] on the market. The fee
+// and seed amounts are not arguments: the program reads
+// both from the config account, so the caller cannot change
+// either one. The recorder held
 // in config must co-sign, the API signs only after the token
 // checks pass, so direct creation cannot exist. The site
 // gets a prepared, recorder-signed transaction from the API
@@ -145,6 +192,7 @@ export function tier2CreateSeriesMarketIx(
   coingeckoId: string,
   startPriceMicroUsd: bigint,
   durationIndex: number,
+  startPriceTs: number,
 ): TransactionInstruction {
   const [config] = tier2ConfigPda();
   const [market] = tier2MarketPda(marketId);
@@ -176,6 +224,7 @@ export function tier2CreateSeriesMarketIx(
       coingeckoIdBytes,
       borshU64(startPriceMicroUsd),
       new Uint8Array([durationIndex]),
+      borshI64(BigInt(startPriceTs)),
     ),
   });
 }
@@ -267,14 +316,19 @@ export interface Tier2MarketState {
   marketId: bigint;
   status: number;
   winningSide: number;
+  startPriceTs: number | null;
+  closePriceTs: number | null;
 }
 
 // Market account, 220 bytes. Offsets from state.rs: creator 8,
 // token mint 40, coingecko id 72 (32 bytes), start price 104,
 // close price 112, created 120, close 128, seed 136, yes total
 // 144, no total 152, distributable 160, resolved 168, market id
-// 176, status 184, winning side 185. Status 0 open, 1 resolved,
-// 2 void. Winning side 0 none, 1 Yes, 2 No.
+// 176, status 184, winning side 185, reserved 188. Inside
+// reserved, [0..8] at 188 is start_price_ts i64 and [8..16]
+// at 196 is close_price_ts i64, zero on legacy markets and
+// read here as null. Status 0 open, 1 resolved, 2 void.
+// Winning side 0 none, 1 Yes, 2 No.
 export function decodeTier2Market(address: PublicKey, data: Uint8Array): Tier2MarketState {
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
   return {
@@ -294,6 +348,12 @@ export function decodeTier2Market(address: PublicKey, data: Uint8Array): Tier2Ma
     marketId: d.getBigUint64(176, true),
     status: data[184],
     winningSide: data[185],
+    startPriceTs: Number(d.getBigInt64(188, true)) > 0
+      ? Number(d.getBigInt64(188, true))
+      : null,
+    closePriceTs: Number(d.getBigInt64(196, true)) > 0
+      ? Number(d.getBigInt64(196, true))
+      : null,
   };
 }
 
@@ -326,21 +386,21 @@ export async function fetchTier2Accounts(
   addresses: PublicKey[],
 ): Promise<({ data: Uint8Array } | null)[] | null> {
   if (addresses.length === 0) return [];
-  for (const url of RPC_ENDPOINTS) {
-    try {
-      const endpointConn = makeConnection(url);
-      const infos = await Promise.race([
-        endpointConn.getMultipleAccountsInfo(addresses),
-        new Promise<never>((_resolve, reject) =>
-          setTimeout(() => reject(new Error('request timed out')), 8_000),
-        ),
-      ]);
-      return infos.map((info) => (info ? { data: new Uint8Array(info.data) } : null));
-    } catch {
-      // Try the next endpoint.
-    }
+  // One getMultipleAccounts call takes at most 100 accounts.
+  // Chunks run in parallel and identical batches share one
+  // in-flight request in fetchAccountsBatched, so profile
+  // sections mounting together no longer queue duplicate
+  // reads behind each other on a hard refresh.
+  const chunks: PublicKey[][] = [];
+  for (let start = 0; start < addresses.length; start += 100) {
+    chunks.push(addresses.slice(start, start + 100));
   }
-  return null;
+  try {
+    const parts = await Promise.all(chunks.map((chunk) => fetchAccountsBatched(chunk)));
+    return parts.flat();
+  } catch {
+    return null;
+  }
 }
 
 export interface Tier2Config {
@@ -496,6 +556,11 @@ export interface Tier2PreparedSeriesMarket {
   marketId: number;
   address: string;
   durationSecs: number;
+  // Expected aligned close, the next UTC calendar boundary
+  // for the nominal duration, rolling when under 300
+  // seconds remains. The chain close read after signing is
+  // exact and wins over this expectation.
+  closeTs: number | null;
 }
 
 export interface Tier2PreparedCreate {
@@ -504,6 +569,12 @@ export interface Tier2PreparedCreate {
   seriesId: string;
   token: Tier2CheckToken;
   startPriceUsd: number;
+  // Exact timestamp of the start price, from CoinGecko
+  // last_updated_at where possible, else the server fetch
+  // time the recorder attested. Sent in the create args and
+  // stored on every leg.
+  startPriceTs: number | null;
+  startPriceSource: string | null;
   creatorFeeSol: number;
   seedUsdcPerMarket: number;
   seriesSeedUsdc: number;
@@ -541,6 +612,7 @@ export async function tier2PrepareCreate(
         marketId: Number(leg.marketId),
         address: String(leg.address ?? ''),
         durationSecs: Number(leg.durationSecs),
+        closeTs: typeof leg.closeTs === 'number' && leg.closeTs > 0 ? leg.closeTs : null,
       }))
     : [];
   if (transactions.length === 0 || markets.length === 0 || !data.seriesId) {
@@ -552,6 +624,12 @@ export async function tier2PrepareCreate(
     seriesId: String(data.seriesId),
     token: data.token,
     startPriceUsd: Number(data.startPriceUsd),
+    startPriceTs:
+      typeof data.startPriceTs === 'number' && data.startPriceTs > 0
+        ? data.startPriceTs
+        : null,
+    startPriceSource:
+      typeof data.startPriceSource === 'string' ? data.startPriceSource : null,
     creatorFeeSol: Number(data.creatorFeeSol),
     seedUsdcPerMarket: Number(data.seedUsdcPerMarket),
     seriesSeedUsdc: Number(data.seriesSeedUsdc),
@@ -566,6 +644,9 @@ export interface Tier2SellQuote {
   minPayoutUsdc: number;
   livePriceUsd: number;
   startPriceUsd: number;
+  createdTs: number | null;
+  startPriceTs: number | null;
+  closePriceTs: number | null;
   winProbability: number;
   sellFeeBps: number;
   quoteTs: number;
@@ -627,6 +708,14 @@ export interface Tier2MarketListing {
   winningSide: number;
   closePriceUsd: number | null;
   createdAt: string | null;
+  createdTs: number | null;
+  startPriceTs: number | null;
+  closePriceTs: number | null;
+  visibleUntilTs: number | null;
+  yesPoolUsdc: number | null;
+  noPoolUsdc: number | null;
+  distributableUsdc: number | null;
+  seedUsdc: number | null;
   seriesId: string | null;
   durationSecs: number | null;
 }
@@ -639,14 +728,10 @@ function normalizeStatus(value: unknown): number {
   return 0;
 }
 
-export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
-  const res = await fetch(apiUrl('/api/tier2?action=markets'));
-  if (!res.ok) throw new Error('Long Tail markets are unavailable right now. Trying again.');
-  const data = await res.json();
-  const rows = Array.isArray(data)
-    ? data
-    : [...(Array.isArray(data?.live) ? data.live : []), ...(Array.isArray(data?.recentlyClosed) ? data.recentlyClosed : [])];
-  return rows.map((row: Record<string, unknown>) => ({
+function normalizeListing(row: Record<string, unknown>): Tier2MarketListing {
+  const ts = (value: unknown): number | null =>
+    typeof value === 'number' && value > 0 ? value : null;
+  return {
     marketId: Number(row.marketId),
     address: String(row.address ?? ''),
     mint: String(row.mint ?? ''),
@@ -661,11 +746,121 @@ export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
     winningSide: Number(row.winningSide ?? 0),
     closePriceUsd: typeof row.closePriceUsd === 'number' ? row.closePriceUsd : null,
     createdAt: typeof row.createdAt === 'string' && row.createdAt ? row.createdAt : null,
+    createdTs: ts(row.createdTs),
+    startPriceTs: ts(row.startPriceTs),
+    closePriceTs: ts(row.closePriceTs),
+    visibleUntilTs: ts(row.visibleUntilTs),
+    yesPoolUsdc: typeof row.yesPoolUsdc === 'number' ? row.yesPoolUsdc : null,
+    noPoolUsdc: typeof row.noPoolUsdc === 'number' ? row.noPoolUsdc : null,
+    distributableUsdc:
+      typeof row.distributableUsdc === 'number' ? row.distributableUsdc : null,
+    seedUsdc: typeof row.seedUsdc === 'number' ? row.seedUsdc : null,
     seriesId: typeof row.seriesId === 'string' && row.seriesId ? row.seriesId : null,
     durationSecs: typeof row.durationSecs === 'number' && row.durationSecs > 0
       ? row.durationSecs
       : null,
-  })).filter((row: Tier2MarketListing) => row.address.length > 0);
+  };
+}
+
+// Listing reads are shared across every section on the page
+// and cached for five seconds. Profile mounts My Long Tail
+// bets and My Long Tail together, and both used to fetch the
+// same profile list, then re-read the same market accounts,
+// doubling the queue on the Edge Function and RPC proxy.
+// Five seconds is inside the 15 second poll, so rows still
+// refresh on the next tick, and pool totals in the listing
+// render at once instead of waiting for a second chain read.
+const listingCache = new Map<string, { at: number; rows: Tier2MarketListing[] }>();
+const listingInFlight = new Map<string, Promise<Tier2MarketListing[]>>();
+
+async function fetchTier2Listing(path: string): Promise<Tier2MarketListing[]> {
+  const cached = listingCache.get(path);
+  if (cached && Date.now() - cached.at < 5_000) return cached.rows;
+  const shared = listingInFlight.get(path);
+  if (shared) return shared;
+  const read = (async () => {
+    const res = await apiFetch(path);
+    if (!res.ok) throw new Error('Long Tail markets are unavailable right now. Trying again.');
+    const data = await res.json();
+    const rows = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.markets)
+        ? data.markets
+        : [
+            ...(Array.isArray(data?.live) ? data.live : []),
+            ...(Array.isArray(data?.recentlyClosed) ? data.recentlyClosed : []),
+          ];
+    const listings = rows
+      .map((row: Record<string, unknown>) => normalizeListing(row))
+      .filter((row: Tier2MarketListing) => row.address.length > 0);
+    listingCache.set(path, { at: Date.now(), rows: listings });
+    return listings;
+  })();
+  listingInFlight.set(path, read);
+  try {
+    return await read;
+  } finally {
+    listingInFlight.delete(path);
+  }
+}
+
+// Public list. The API only returns a series for 24 hours
+// from its earliest leg creation, closed legs inside that
+// window included, then the series is gone from here even
+// if a leg is open or unclaimed.
+export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
+  return fetchTier2Listing('/api/tier2?action=markets');
+}
+
+// Profile list: every recorded market, limit 1000 on the
+// API, hidden test markets excluded, no 24 hour cut. My
+// Long Tail bets and My Long Tail read this so positions,
+// claims and creator fees stay reachable after a series
+// leaves the public list.
+export async function tier2FetchProfileMarkets(): Promise<Tier2MarketListing[]> {
+  return fetchTier2Listing('/api/tier2?action=profile-markets');
+}
+
+// Market state from the listing alone. The API already read
+// the market account to shape the listing, pools included,
+// so profile positions can render from it when a second
+// browser chain read fails or queues behind everything else
+// on a hard refresh. The chain read still refreshes this
+// when it lands. Null pools mean the listing predates pool
+// totals, and the caller keeps waiting for the chain read.
+export function tier2MarketStateFromListing(
+  row: Tier2MarketListing,
+): Tier2MarketState | null {
+  if (row.yesPoolUsdc === null || row.noPoolUsdc === null) return null;
+  try {
+    const yesTotal = BigInt(Math.round(row.yesPoolUsdc * 1_000_000));
+    const noTotal = BigInt(Math.round(row.noPoolUsdc * 1_000_000));
+    return {
+      address: new PublicKey(row.address),
+      creator: new PublicKey(row.creator),
+      tokenMint: new PublicKey(row.mint),
+      coingeckoId: row.coingeckoId,
+      startPriceMicroUsd: BigInt(Math.round(row.startPriceUsd * 1_000_000)),
+      closePriceMicroUsd: BigInt(Math.round((row.closePriceUsd ?? 0) * 1_000_000)),
+      createdTs: row.createdTs ?? 0,
+      closeTs: row.closeTs,
+      seedBase: BigInt(Math.round((row.seedUsdc ?? 0) * 1_000_000)),
+      yesTotal,
+      noTotal,
+      distributableBase:
+        row.distributableUsdc !== null
+          ? BigInt(Math.round(row.distributableUsdc * 1_000_000))
+          : ((yesTotal + noTotal) * BigInt(10_000 - TIER2_FEE_BPS)) / 10_000n,
+      resolvedTs: 0,
+      marketId: BigInt(row.marketId),
+      status: row.status,
+      winningSide: row.winningSide,
+      startPriceTs: row.startPriceTs,
+      closePriceTs: row.closePriceTs,
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Record a created market after the create transaction
@@ -682,6 +877,8 @@ export async function tier2RecordMarket(record: {
   image: string | null;
   creator: string;
   startPriceUsd: number;
+  startPriceTs?: number | null;
+  durationSecs?: number | null;
   closeTs: number;
   signature: string;
 }): Promise<void> {
@@ -707,6 +904,7 @@ export async function tier2RecordSeries(record: {
   image: string | null;
   creator: string;
   startPriceUsd: number;
+  startPriceTs?: number | null;
   createTx: string;
 }): Promise<void> {
   const res = await fetch(apiUrl('/api/tier2?action=markets'), {
@@ -730,8 +928,10 @@ export async function tier2FetchLivePrices(
   for (const id of ids) out[id] = null;
   if (ids.length === 0) return out;
   try {
-    const res = await fetch(
-      apiUrl(`/api/coingecko?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`),
+    const res = await apiFetch(
+      `/api/coingecko?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`,
+      {},
+      8_000,
     );
     if (!res.ok) return out;
     const data = await res.json();

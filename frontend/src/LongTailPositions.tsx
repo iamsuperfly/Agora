@@ -1,7 +1,10 @@
 // My Long Tail bets on the profile, 12 Dec 2026. CreatorMarkets
 // only lists series the wallet created, so a bet on somebody
 // else's series never showed on the profile. This section reads
-// the wallet position account for every listed Long Tail market
+// every recorded market from the profile list, with no 24 hour
+// public visibility cut, so a position and its claim stay here
+// after the series leaves the public Long Tail list. It reads
+// the wallet position account for every recorded Long Tail market
 // in one batched chain read and shows every position with stake,
 // live or closed. Live positions can be sold back to the pool,
 // part or all: the API prices a quote from the live token price
@@ -21,7 +24,9 @@ import {
   tier2ClaimIx,
   tier2ClaimableUsdc,
   tier2EnsureUsdcAtaIx,
-  tier2FetchMarkets,
+  tier2FetchProfileMarkets,
+  tier2MarketStateFromListing,
+  tier2NominalDurationSecs,
   tier2PlainTxError,
   tier2PositionPda,
   tier2PrepareSell,
@@ -37,6 +42,17 @@ function formatUsdc(value: number): string {
   return value.toLocaleString(undefined, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
+  });
+}
+
+function formatTs(ts: number | null | undefined): string {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
   });
 }
 
@@ -95,7 +111,7 @@ export default function LongTailPositions({
     if (loadInFlight.current) return;
     loadInFlight.current = true;
     try {
-      const listings = await tier2FetchMarkets();
+      const listings = await tier2FetchProfileMarkets();
       const marketAddresses: PublicKey[] = [];
       const validListings: Tier2MarketListing[] = [];
       for (const row of listings) {
@@ -113,17 +129,20 @@ export default function LongTailPositions({
         fetchTier2Accounts(marketAddresses),
         fetchTier2Accounts(positionAddresses),
       ]);
-      if (!marketInfos || !positionInfos) {
+      if (!positionInfos) {
         throw new Error('chain read failed');
       }
       const next: PositionRow[] = [];
       validListings.forEach((listing, i) => {
-        const marketInfo = marketInfos[i];
+        const marketInfo = marketInfos?.[i];
         const positionInfo = positionInfos[i];
-        if (!marketInfo || marketInfo.data.length < 220) return;
         if (!positionInfo || positionInfo.data.length < 104) return;
         try {
-          const market = decodeTier2Market(marketAddresses[i], marketInfo.data);
+          const market =
+            marketInfo && marketInfo.data.length >= 220
+              ? decodeTier2Market(marketAddresses[i], marketInfo.data)
+              : tier2MarketStateFromListing(listing);
+          if (!market) return;
           const position = decodeTier2Position(positionInfo.data);
           if (position.yesAmount === 0n && position.noAmount === 0n) return;
           if (!position.bettor.equals(publicKey)) return;
@@ -271,10 +290,11 @@ export default function LongTailPositions({
     const live = market.status === 0 && market.closeTs > nowSecs;
     const claimable = tier2ClaimableUsdc(market, position);
     const duration = formatTier2DurationLabel(
-      listing.durationSecs ?? (market.closeTs > market.createdTs
-        ? market.closeTs - market.createdTs
-        : null),
+      listing.durationSecs ??
+        tier2NominalDurationSecs(market.createdTs, market.closeTs),
     );
+    const startPriceTs = market.startPriceTs ?? listing.startPriceTs;
+    const closePriceTs = market.closePriceTs ?? listing.closePriceTs;
     const payoutIfClosedNow = (stake: number, sidePool: number) =>
       sidePool > 0 ? (stake / sidePool) * pool * 0.98 : 0;
 
@@ -308,6 +328,9 @@ export default function LongTailPositions({
             ? `${tier2SharesHeld(noStake, noPool, pool).toFixed(2)} No shares, ${formatUsdc(noStake)} USDC staked`
             : ''}
           {' · '}Yes pool {formatUsdc(yesPool)} USDC, No pool {formatUsdc(noPool)} USDC
+          {' · '}closes {formatTs(market.closeTs)} at the UTC calendar boundary
+          {startPriceTs ? `, start price stamped ${formatTs(startPriceTs)}` : ''}
+          {closePriceTs ? `, settlement price stamped ${formatTs(closePriceTs)}` : ''}
         </span>
         <span className="creator-row-fee">
           {position.claimed
@@ -411,6 +434,9 @@ export default function LongTailPositions({
         Every Long Tail position this wallet holds, read from the chain.
         Sell Yes or No shares back to the pool before close at a live
         quoted price, or hold to close and claim here after the result.
+        A series leaves the public Long Tail list 24 hours after it was
+        created, even with a leg open or unclaimed. Your position stays
+        here, so you can still sell before close and claim after it.
       </p>
       {notice && <p role="status">{notice}</p>}
       {loading && rows.length === 0 && <p>Loading your Long Tail bets...</p>}

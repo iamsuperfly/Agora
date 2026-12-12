@@ -47,11 +47,12 @@ use solana_program::{
 
 use crate::errors::Tier2Error;
 use crate::state::{
-    is_accepted_usdc_mint, keeper_pubkey, outstanding_seed_base, pool_fees,
-    recorder_authorized, seed_cap_allows, seed_cap_percent, sell_fee_bps,
+    aligned_close_ts, is_accepted_usdc_mint, keeper_pubkey, outstanding_seed_base,
+    pool_fees, recorder_authorized, seed_cap_allows, seed_cap_percent, sell_fee_bps,
     sell_payout, sell_sigma_bps, set_seed_cap, set_sell_params, seed_vault_pda,
     series_creator_fee_lamports, series_duration, split_seed,
-    valid_series_durations, void_allowed, void_refund, winner_payout,
+    valid_close_price_ts, valid_series_durations, valid_start_price_ts,
+    void_allowed, void_refund, winner_payout,
     winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
     CONFIG_LEN_V2, CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
     MIN_BET_BASE, POSITION_LEN, SEED_VAULT_SEED, SIDE_NO, SIDE_YES, STATUS_OPEN,
@@ -85,13 +86,21 @@ pub enum Tier2Instruction {
     /// creator fee. Args: market id (u64, unique, chosen by the
     /// app), token mint (the memecoin), CoinGecko id zero padded
     /// to 32 bytes, start price in micro USD (live price at
-    /// creation, from Agora). The creator fee and the house seed
+    /// creation, from Agora), start price time in unix seconds.
+    /// The start price time is appended after the original
+    /// args and is attested by the recorder co-signature with
+    /// the price itself. The program accepts it only within
+    /// 300 seconds before to 60 seconds after the creation
+    /// chain clock, and stores it in market reserved [0..8].
+    /// The creator fee and the house seed
     /// are NOT arguments: both are read from the config account,
     /// so the caller cannot influence either amount. The fee in
     /// lamports goes to the house wallet, the seed in USDC base
     /// units moves from the seed vault into the pool, half Yes
-    /// half No. close_ts is computed on chain: now plus the
-    /// duration held in the config account.
+    /// half No. close_ts is computed on chain: the next UTC
+    /// epoch boundary for the duration held in the config
+    /// account, rolled one whole duration when under 300
+    /// seconds would remain.
     /// Accounts: creator (signer, payer), house wallet (fee
     /// destination), config PDA, market PDA, market vault PDA,
     /// house position PDA, seed vault PDA, USDC mint, token
@@ -105,6 +114,7 @@ pub enum Tier2Instruction {
         token_mint: Pubkey,
         coingecko_id: [u8; 32],
         start_price_micro_usd: u64,
+        start_price_ts: i64,
     },
     /// Bet on a side. Args: side (1 Yes, 2 No), amount in USDC
     /// base units, 1 to 50 USDC. Repeat bets and both sides
@@ -114,7 +124,13 @@ pub enum Tier2Instruction {
     /// vault PDA, token program, system program, rent.
     PlaceBet { side: u8, amount: u64 },
     /// Resolve on the CoinGecko close price. Keeper only, at or
-    /// after close. Args: close price in micro USD. Close above
+    /// after close. Args: close price in micro USD, close price
+    /// time in unix seconds, appended after the original arg.
+    /// The price time must sit in [close_ts, close_ts + 300]
+    /// and no more than 60 seconds ahead of the chain clock,
+    /// so the settled price is the first chart point at or
+    /// after close, never a later live price. It is stored in
+    /// market reserved [8..16]. Close above
     /// start means Yes wins, close at or below start means No
     /// wins. Fees are paid out of the vault here: 1.5 percent
     /// of the pool to the house token account, 0.5 percent to
@@ -122,7 +138,10 @@ pub enum Tier2Instruction {
     /// Accounts: keeper (signer), market PDA, market vault PDA,
     /// house token account, creator token account, token
     /// program.
-    Resolve { close_price_micro_usd: u64 },
+    Resolve {
+        close_price_micro_usd: u64,
+        price_ts: i64,
+    },
     /// Claim a payout (resolved) or a full refund (void). The
     /// house claims its seed share the same way, keeper signing,
     /// and its payout destination must be the seed vault so the
@@ -192,7 +211,15 @@ pub enum Tier2Instruction {
     /// positive because the admin has not set the durations
     /// yet, fails closed before anything is created.
     /// Args: market id, token mint, CoinGecko id zero padded
-    /// to 32 bytes, start price in micro USD, duration index.
+    /// to 32 bytes, start price in micro USD, duration index,
+    /// start price time in unix seconds, appended after the
+    /// duration index and attested by the recorder
+    /// co-signature, same window and storage as CreateMarket.
+    /// The leg close is the next UTC epoch boundary for the
+    /// selected nominal duration, rolled one whole duration
+    /// when under 300 seconds would remain, so legs close on
+    /// the half hour, hour, four hour and midnight boundaries
+    /// for the configured durations.
     /// Accounts: same order as CreateMarket: creator
     /// (signer, payer), house wallet (fee destination),
     /// config PDA, market PDA, market vault PDA, house
@@ -204,6 +231,7 @@ pub enum Tier2Instruction {
         coingecko_id: [u8; 32],
         start_price_micro_usd: u64,
         duration_index: u8,
+        start_price_ts: i64,
     },
     /// Set the four series durations, shortest first. Admin
     /// only. All four must be positive and strictly
@@ -273,6 +301,7 @@ pub fn process_instruction(
             token_mint,
             coingecko_id,
             start_price_micro_usd,
+            start_price_ts,
         } => create_market(
             program_id,
             accounts,
@@ -280,13 +309,15 @@ pub fn process_instruction(
             token_mint,
             coingecko_id,
             start_price_micro_usd,
+            start_price_ts,
         ),
         Tier2Instruction::PlaceBet { side, amount } => {
             place_bet(program_id, accounts, side, amount)
         }
         Tier2Instruction::Resolve {
             close_price_micro_usd,
-        } => resolve(program_id, accounts, close_price_micro_usd),
+            price_ts,
+        } => resolve(program_id, accounts, close_price_micro_usd, price_ts),
         Tier2Instruction::Claim => claim(program_id, accounts),
         Tier2Instruction::Void => void_market(program_id, accounts),
         Tier2Instruction::InitConfig {
@@ -321,6 +352,7 @@ pub fn process_instruction(
             coingecko_id,
             start_price_micro_usd,
             duration_index,
+            start_price_ts,
         } => create_series_market(
             program_id,
             accounts,
@@ -329,6 +361,7 @@ pub fn process_instruction(
             coingecko_id,
             start_price_micro_usd,
             duration_index,
+            start_price_ts,
         ),
         Tier2Instruction::SetSeriesDurations { durations } => {
             set_series_durations(program_id, accounts, durations)
@@ -698,6 +731,7 @@ fn fund_vault(program_id: &Pubkey, accounts: &[AccountInfo], amount: u64) -> Pro
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_market(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -705,8 +739,10 @@ fn create_market(
     token_mint: Pubkey,
     coingecko_id: [u8; 32],
     start_price_micro_usd: u64,
+    start_price_ts: i64,
 ) -> ProgramResult {
-    // Legacy single market: config duration, full creator fee.
+    // Legacy single market: config duration, full creator fee,
+    // same aligned close rule as a series leg.
     create_market_internal(
         program_id,
         accounts,
@@ -715,9 +751,11 @@ fn create_market(
         coingecko_id,
         start_price_micro_usd,
         None,
+        start_price_ts,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_series_market(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -726,6 +764,7 @@ fn create_series_market(
     coingecko_id: [u8; 32],
     start_price_micro_usd: u64,
     duration_index: u8,
+    start_price_ts: i64,
 ) -> ProgramResult {
     create_market_internal(
         program_id,
@@ -735,15 +774,20 @@ fn create_series_market(
         coingecko_id,
         start_price_micro_usd,
         Some(duration_index),
+        start_price_ts,
     )
 }
 
 /// Shared market creation. A duration index of None is the
-/// legacy CreateMarket: length is the single config duration
-/// and the full creator fee is charged. Some(index) is one
-/// series leg: length is that entry of the config series
-/// durations, the creator fee is charged on leg 0 only, and
-/// the house seed is the full config seed either way.
+/// legacy CreateMarket: nominal length is the single config
+/// duration and the full creator fee is charged. Some(index)
+/// is one series leg: nominal length is that entry of the
+/// config series durations, the creator fee is charged on
+/// leg 0 only, and the house seed is the full config seed
+/// either way. Both paths close on the next UTC epoch
+/// boundary for the nominal duration, rolled one duration
+/// when under 300 seconds would remain, and both store the
+/// recorder attested start price time in reserved [0..8].
 #[allow(clippy::too_many_arguments)]
 fn create_market_internal(
     program_id: &Pubkey,
@@ -753,6 +797,7 @@ fn create_market_internal(
     coingecko_id: [u8; 32],
     start_price_micro_usd: u64,
     duration_index: Option<u8>,
+    start_price_ts: i64,
 ) -> ProgramResult {
     let iter = &mut accounts.iter();
     let creator = next_account_info(iter)?;
@@ -819,6 +864,19 @@ fn create_market_internal(
     if duration_secs <= 0 {
         return Err(Tier2Error::InvalidAmount.into());
     }
+    // Creation time and aligned close, fixed before any
+    // account is created or fee moves. The start price time
+    // rides in the recorder co-signed instruction, so the
+    // recorder attests price and time together, and the
+    // program bounds that time against the chain clock that
+    // becomes created_ts.
+    let clock = Clock::get()?;
+    let created_ts = clock.unix_timestamp;
+    if !valid_start_price_ts(start_price_ts, created_ts) {
+        return Err(Tier2Error::InvalidStartPriceTs.into());
+    }
+    let close_ts = aligned_close_ts(created_ts, duration_secs)
+        .ok_or(Tier2Error::ArithmeticOverflow)?;
     if !is_accepted_usdc_mint(mint_account.key) {
         return Err(Tier2Error::WrongMint.into());
     }
@@ -858,12 +916,6 @@ fn create_market_internal(
     ) {
         return Err(Tier2Error::SeedCapExceeded.into());
     }
-
-    let clock = Clock::get()?;
-    let created_ts = clock.unix_timestamp;
-    let close_ts = created_ts
-        .checked_add(duration_secs)
-        .ok_or(Tier2Error::ArithmeticOverflow)?;
 
     // Market account.
     let id_bytes = market_id.to_le_bytes();
@@ -941,7 +993,7 @@ fn create_market_internal(
     )?;
 
     let (yes_half, no_half) = split_seed(seed_base);
-    let market = Market {
+    let mut market = Market {
         discriminator: Market::DISCRIMINATOR,
         creator: *creator.key,
         token_mint,
@@ -962,6 +1014,7 @@ fn create_market_internal(
         vault_bump,
         reserved: [0u8; 32],
     };
+    market.set_start_price_ts(start_price_ts);
     save_market(market_account, &market)?;
 
     let mut house_position =
@@ -977,10 +1030,11 @@ fn create_market_internal(
     save_config(config_account, &config)?;
 
     msg!(
-        "Tier 2 market {} created by {}, seed {} base units, closes at {}",
+        "Tier 2 market {} created by {}, seed {} base units, start price ts {}, closes at {}",
         market_id,
         creator.key,
         seed_base,
+        start_price_ts,
         close_ts
     );
     Ok(())
@@ -1360,6 +1414,7 @@ fn resolve(
     program_id: &Pubkey,
     accounts: &[AccountInfo],
     close_price_micro_usd: u64,
+    price_ts: i64,
 ) -> ProgramResult {
     let iter = &mut accounts.iter();
     let keeper = next_account_info(iter)?;
@@ -1385,6 +1440,13 @@ fn resolve(
     let clock = Clock::get()?;
     if clock.unix_timestamp < market.close_ts {
         return Err(Tier2Error::ResolveTooEarly.into());
+    }
+    // The price must be timed inside the close window, so a
+    // keeper that arrives late settles on the chart point at
+    // close, never on the live price at submission. Checked
+    // before any fee moves.
+    if !valid_close_price_ts(price_ts, market.close_ts, clock.unix_timestamp) {
+        return Err(Tier2Error::InvalidClosePriceTs.into());
     }
     let (vault_pda, _vault_bump) = Market::vault_pda(program_id, &market_pda);
     if vault_pda != *vault_account.key {
@@ -1429,19 +1491,21 @@ fn resolve(
 
     market.winning_side = winning_side(market.start_price_micro_usd, close_price_micro_usd);
     market.close_price_micro_usd = close_price_micro_usd;
+    market.set_close_price_ts(price_ts);
     market.distributable_base = distributable;
     market.resolved_ts = clock.unix_timestamp;
     market.status = STATUS_RESOLVED;
     save_market(market_account, &market)?;
     release_outstanding_seed(program_id, config_account, market.seed_base)?;
     msg!(
-        "Tier 2 market {} resolved: winning side {}, pool {}, house fee {}, creator fee {}, distributable {}",
+        "Tier 2 market {} resolved: winning side {}, pool {}, house fee {}, creator fee {}, distributable {}, close price ts {}",
         market.market_id,
         market.winning_side,
         pool,
         house_fee,
         creator_fee,
-        distributable
+        distributable,
+        price_ts
     );
     Ok(())
 }
@@ -1777,6 +1841,7 @@ mod tests {
                     token_mint: Pubkey::default(),
                     coingecko_id: [0u8; 32],
                     start_price_micro_usd: 1,
+                    start_price_ts: 1_728_000_000,
                 },
                 2,
             ),
@@ -1790,6 +1855,7 @@ mod tests {
             (
                 Tier2Instruction::Resolve {
                     close_price_micro_usd: 1,
+                    price_ts: 1_728_000_000,
                 },
                 4,
             ),
@@ -1825,6 +1891,7 @@ mod tests {
                     coingecko_id: [0u8; 32],
                     start_price_micro_usd: 1,
                     duration_index: 0,
+                    start_price_ts: 1_728_000_000,
                 },
                 10,
             ),
@@ -1868,34 +1935,70 @@ mod tests {
     #[test]
     fn create_market_carries_no_amounts() {
         // Discriminant 1 + market id 8 + token mint 32 +
-        // coingecko id 32 + start price 8 = 81 bytes. No seed
-        // and no creator fee field exists for a caller to set:
-        // both amounts are read from the config account.
+        // coingecko id 32 + start price 8 + start price ts 8
+        // = 89 bytes, the price time appended after the
+        // original args. No seed and no creator fee field
+        // exists for a caller to set: both amounts are read
+        // from the config account.
         let instruction = Tier2Instruction::CreateMarket {
             market_id: 7,
             token_mint: Pubkey::default(),
             coingecko_id: [0u8; 32],
             start_price_micro_usd: 17_200,
+            start_price_ts: 1_728_000_000,
         };
         let bytes = borsh::to_vec(&instruction).unwrap();
-        assert_eq!(bytes.len(), 81);
+        assert_eq!(bytes.len(), 89);
+        assert_eq!(
+            i64::from_le_bytes(bytes[81..89].try_into().unwrap()),
+            1_728_000_000
+        );
+    }
+
+    #[test]
+    fn resolve_appends_price_ts() {
+        // Discriminant 1 + close price 8 + price ts 8 = 17
+        // bytes, the price time appended after the original
+        // close price arg.
+        let instruction = Tier2Instruction::Resolve {
+            close_price_micro_usd: 17_200,
+            price_ts: 1_728_000_000,
+        };
+        let bytes = borsh::to_vec(&instruction).unwrap();
+        assert_eq!(bytes.len(), 17);
+        assert_eq!(bytes[0], 4);
+        assert_eq!(
+            u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
+            17_200
+        );
+        assert_eq!(
+            i64::from_le_bytes(bytes[9..17].try_into().unwrap()),
+            1_728_000_000
+        );
     }
 
     #[test]
     fn series_instruction_sizes() {
-        // CreateMarket layout plus the one byte duration
-        // index: 82 bytes. Still no seed and no creator fee
-        // field for a caller to set.
+        // Original CreateMarket layout plus the one byte
+        // duration index plus the appended start price ts:
+        // 90 bytes, duration index at 81 and the price time
+        // after it. Still no seed and no creator fee field
+        // for a caller to set.
         let instruction = Tier2Instruction::CreateSeriesMarket {
             market_id: 7,
             token_mint: Pubkey::default(),
             coingecko_id: [0u8; 32],
             start_price_micro_usd: 17_200,
             duration_index: 2,
+            start_price_ts: 1_728_000_000,
         };
         let bytes = borsh::to_vec(&instruction).unwrap();
-        assert_eq!(bytes.len(), 82);
+        assert_eq!(bytes.len(), 90);
         assert_eq!(bytes[81], 2);
+        assert_eq!(
+            i64::from_le_bytes(bytes[82..90].try_into().unwrap()),
+            1_728_000_000
+        );
         // Discriminant 1 + four i64 durations = 33 bytes.
         let instruction = Tier2Instruction::SetSeriesDurations {
             durations: [111, 222, 333, 444],

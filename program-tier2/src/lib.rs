@@ -34,7 +34,14 @@
 //! the admin, so they are enforced by the program without
 //! being hardcoded. A series opens one market per duration,
 //! each with the full house seed, and the creator fee is
-//! charged on the first leg only. Creation requires the
+//! charged on the first leg only. Every leg closes on the
+//! next UTC epoch boundary for its nominal duration, rolled
+//! one duration when under 300 seconds would remain, and the
+//! legacy single market follows the same aligned rule. The
+//! start price time is attested by the recorder co-signature
+//! at creation and the close price time is checked against
+//! the close window at resolve, both stored in the market
+//! reserved bytes. Creation requires the
 //! recorder co-signature, given by the API only after the
 //! token checks pass, and anyone can void an unresolved
 //! market after close plus the grace window, so

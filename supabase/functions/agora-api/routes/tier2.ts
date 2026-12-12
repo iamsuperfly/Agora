@@ -31,28 +31,46 @@ import {
 // Upstream failure is ok false with a retry reason, never a
 // 500 stack. This action only checks, it creates nothing.
 //
-// GET /api/tier2?action=markets: live markets (open, close in
-// the future) and recently closed ones (closed in the last 7
-// days) from Supabase user_markets, newest close first. The
-// site shows a series for 24 hours from creation, then a
-// closed leg only to a wallet with an unclaimed claim on
-// it, and creator
-// fee history reads the same 7 day window, so the data stays
-// complete here and the display rule lives in the site. Pool
-// totals and live price are read from chain and CoinGecko by
-// the site, this list is the index of which markets exist.
+// GET /api/tier2?action=markets: the public Long Tail list.
+// A series is visible here only for 24 hours from the
+// earliest leg creation (chain created_ts, falling back to
+// the recorded created_at). After that it is gone from this
+// list completely, even if a leg is still open or a payout
+// is unclaimed. Closed legs inside the 24 hour window are
+// included. Pool totals and live price are read from chain
+// and CoinGecko by the site, this list is the index of
+// which markets exist, with createdTs, startPriceTs and
+// closePriceTs from the market account where available.
+//
+// GET /api/tier2?action=profile-markets: every recorded
+// market, newest first, limit 1000, hidden test markets
+// excluded, with no 24 hour visibility cut. The profile
+// sections read this so positions, claims and creator fee
+// history stay reachable after a series leaves the public
+// list. It returns the same market shape as the public list.
 //
 // POST /api/tier2?action=prepare-create { mint, creator }:
-// re-runs every check, reads the series durations, creator
-// fee and per market seed live from the program config, then
-// builds the series create transactions and co-signs them as
-// recorder. One transaction when the serialized size fits,
-// otherwise two legs per transaction. The program requires the recorder
-// signature held in its config, so a series created by
-// calling the program directly cannot exist. Creator still
-// signs in their wallet and pays the fee and rent. Recorder
-// key is the house wallet secret already in Supabase Edge Function secrets for
-// the keeper, server only, never returned.
+// re-runs every check, fetches a fresh start price with its
+// exact timestamp (CoinGecko simple/price
+// include_last_updated_at for the CoinGecko id where
+// possible, otherwise a fresh onchain price stamped with
+// the server fetch time the recorder attests), reads the
+// series durations, creator fee and per market seed live
+// from the program config, then builds the series create
+// transactions and co-signs them as recorder. The create
+// args append start_price_ts i64 after duration_index, and
+// each leg closes at the next UTC calendar boundary for
+// its nominal duration, rolling to the following boundary
+// when under 300 seconds remains. The reply carries
+// startPriceTs and the expected aligned closeTs per leg.
+// One transaction when the serialized size fits, otherwise
+// two legs per transaction. The program requires the
+// recorder signature held in its config, so a series
+// created by calling the program directly cannot exist.
+// Creator still signs in their wallet and pays the fee and
+// rent. Recorder key is the house wallet secret already in
+// Supabase Edge Function secrets for the keeper, server
+// only, never returned.
 //
 // POST /api/tier2?action=prepare-sell { market, bettor, side,
 // stakeBaseUnits }: prices a sell of part or all of a position
@@ -95,6 +113,39 @@ const DEVNET_RPC = HELIUS_API_KEY
 const TIER2_PROGRAM_ID = 'AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL';
 const MAX_LIVE_SERIES_PER_CREATOR = 3;
 const RECENT_CLOSED_SECS = 7 * 24 * 3600;
+// Public visibility window and the close boundary roll rule.
+// A leg closes at the next UTC calendar boundary for its
+// nominal duration (close_ts is a whole multiple of the
+// duration), unless under 300 seconds remains at creation,
+// in which case it rolls to the following boundary. The
+// start price must be at most 300 seconds old when prepared.
+const PUBLIC_VISIBILITY_SECS = 24 * 3600;
+const CLOSE_ROLL_SECS = 300;
+const START_PRICE_MAX_AGE_SECS = 300;
+
+function alignedCloseTs(fromTs: number, durationSecs: number): number {
+  const next = (Math.floor(fromTs / durationSecs) + 1) * durationSecs;
+  return next - fromTs < CLOSE_ROLL_SECS ? next + durationSecs : next;
+}
+
+// A recorded close is valid when it is calendar aligned for
+// the nominal duration with 0 < close - created <= nominal
+// + 300 (the roll case), or when it is a legacy market whose
+// close was anchored to creation (close - created matches
+// the nominal duration within two minutes, covering the gap
+// between the create transactions landing).
+function closeMatchesDuration(
+  createdTs: number,
+  closeTs: number,
+  durationSecs: number,
+): boolean {
+  if (!(durationSecs > 0) || !(closeTs > createdTs)) return false;
+  const aligned =
+    closeTs % durationSecs === 0 &&
+    closeTs - createdTs <= durationSecs + CLOSE_ROLL_SECS;
+  const legacy = Math.abs(closeTs - createdTs - durationSecs) <= 120;
+  return aligned || legacy;
+}
 // Markets hidden from every listing, by address. The ANSEM
 // keeper test market from 11 Dec 2026 proved settlement, it
 // is not a user market and must not show. Records stay in
@@ -165,11 +216,19 @@ async function sb(path: string, method = 'GET', body?: unknown, prefer?: string)
     'content-type': 'application/json',
   };
   if (prefer) headers.Prefer = prefer;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8_000);
+  let res: Response;
+  try {
+    res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await res.text();
   if (!res.ok) {
     let detail = '';
@@ -189,7 +248,7 @@ async function sb(path: string, method = 'GET', body?: unknown, prefer?: string)
 const SELECT =
   'market_id,market_address,token_mint,coingecko_id,token_name,token_symbol,token_image,' +
   'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at,' +
-  'series_id,duration_secs';
+  'series_id,duration_secs,pool_yes_usdc,pool_no_usdc,total_pool_usdc';
 
 // Legacy rows recorded before durations were stored (ANSEM,
 // 11 Dec 2026) carry no duration_secs. Backfill from the
@@ -209,7 +268,29 @@ function legacyDurationSecs(row: any): number | null {
   return Math.abs(nearest - raw) <= 900 ? nearest : raw;
 }
 
-function shapeMarket(row: any): any {
+function createdTsOfRow(row: any, chain?: any): number | null {
+  if (chain && Number(chain.createdTs) > 0) return Number(chain.createdTs);
+  if (row.created_at) {
+    const parsed = Math.floor(Date.parse(row.created_at) / 1000);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+// One market shaped for the site and profile. Chain values
+// win where the market account was read: status, winning
+// side, close price and the three timestamps. createdTs
+// falls back to the recorded created_at, startPriceTs and
+// closePriceTs are null on legacy markets created before
+// the reserved timestamp fields existed (zero on chain).
+function shapeMarket(row: any, chain?: any): any {
+  const chainStatus = chain
+    ? chain.status === 1
+      ? 'resolved'
+      : chain.status === 2
+        ? 'void'
+        : 'open'
+    : null;
   return {
     marketId: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
     address: row.market_address || null,
@@ -219,16 +300,44 @@ function shapeMarket(row: any): any {
     symbol: row.token_symbol || null,
     image: row.token_image || null,
     creator: row.creator_wallet,
-    startPriceUsd: row.threshold_usd === null ? null : Number(row.threshold_usd),
-    closeTs: Number(row.close_ts),
-    status: row.status,
-    winningSide: row.winner_side === null || row.winner_side === undefined ? null : Number(row.winner_side),
-    closePriceUsd:
-      row.close_price_usd === null || row.close_price_usd === undefined
+    startPriceUsd:
+      chain && chain.startPriceMicroUsd > 0
+        ? chain.startPriceMicroUsd / 1_000_000
+        : row.threshold_usd === null
+          ? null
+          : Number(row.threshold_usd),
+    closeTs: chain ? Number(chain.closeTs) : Number(row.close_ts),
+    status: chainStatus || row.status,
+    winningSide: chain
+      ? chain.status === 1
+        ? Number(chain.winningSide)
+        : null
+      : row.winner_side === null || row.winner_side === undefined
         ? null
-        : Number(row.close_price_usd),
+        : Number(row.winner_side),
+    closePriceUsd:
+      chain && chain.status === 1
+        ? chain.closePriceMicroUsd / 1_000_000
+        : row.close_price_usd === null || row.close_price_usd === undefined
+          ? null
+          : Number(row.close_price_usd),
+    yesPoolUsdc: chain
+      ? chain.yesTotalBase / 1_000_000
+      : row.pool_yes_usdc === null || row.pool_yes_usdc === undefined
+        ? null
+        : Number(row.pool_yes_usdc),
+    noPoolUsdc: chain
+      ? chain.noTotalBase / 1_000_000
+      : row.pool_no_usdc === null || row.pool_no_usdc === undefined
+        ? null
+        : Number(row.pool_no_usdc),
+    distributableUsdc: chain ? chain.distributableBase / 1_000_000 : null,
+    seedUsdc: chain ? chain.seedBase / 1_000_000 : null,
     createTx: row.create_tx || null,
     createdAt: row.created_at || null,
+    createdTs: createdTsOfRow(row, chain),
+    startPriceTs: chain && chain.startPriceTs > 0 ? Number(chain.startPriceTs) : null,
+    closePriceTs: chain && chain.closePriceTs > 0 ? Number(chain.closePriceTs) : null,
     seriesId: row.series_id ? String(row.series_id) : null,
     durationSecs: legacyDurationSecs(row),
   };
@@ -252,7 +361,38 @@ function liveSeriesCount(rows: any, excludeSeriesId?: string): number {
 // token_mint 40, coingecko_id 72, start_price_micro_usd 104,
 // close_price_micro_usd 112, created_ts 120, close_ts 128,
 // seed_base 136, yes_total 144, no_total 152, distributable 160,
-// resolved_ts 168, market_id 176, status 184, winning_side 185.
+// resolved_ts 168, market_id 176, status 184, winning_side 185,
+// reserved 188. Inside reserved, [0..8] is start_price_ts
+// i64 (the exact timestamp of the starting price, attested
+// by the recorder at creation) and [8..16] is close_price_ts
+// i64 (the exact timestamp of the settlement price, stamped
+// at close). Both are zero on legacy markets.
+function decodeTier2MarketAccount(info: any): any | null {
+  if (!info || info.owner !== TIER2_PROGRAM_ID) return null;
+  const buf = Buffer.from(info.data[0], 'base64');
+  if (buf.length < 220) return null;
+  if (buf.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
+  return {
+    creator: base58Encode(buf.subarray(8, 40)),
+    tokenMint: base58Encode(buf.subarray(40, 72)),
+    coingeckoId: buf.subarray(72, 104).toString('utf8').replace(/\0.*$/, ''),
+    startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
+    createdTs: Number(buf.readBigInt64LE(120)),
+    closePriceMicroUsd: Number(buf.readBigUInt64LE(112)),
+    closeTs: Number(buf.readBigInt64LE(128)),
+    seedBase: Number(buf.readBigUInt64LE(136)),
+    yesTotalBase: Number(buf.readBigUInt64LE(144)),
+    noTotalBase: Number(buf.readBigUInt64LE(152)),
+    distributableBase: Number(buf.readBigUInt64LE(160)),
+    resolvedTs: Number(buf.readBigInt64LE(168)),
+    marketId: Number(buf.readBigUInt64LE(176)),
+    status: buf[184],
+    winningSide: buf[185],
+    startPriceTs: Number(buf.readBigInt64LE(188)),
+    closePriceTs: Number(buf.readBigInt64LE(196)),
+  };
+}
+
 async function readTier2Market(address: string): Promise<any | null> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 10_000);
@@ -270,35 +410,118 @@ async function readTier2Market(address: string): Promise<any | null> {
     });
     const data: any = await res.json();
     if (!res.ok || data.error) throw new Error('Chain read failed');
-    const info = data.result?.value;
-    if (!info) return null;
-    if (info.owner !== TIER2_PROGRAM_ID) return null;
-    const buf = Buffer.from(info.data[0], 'base64');
-    if (buf.length < 220) return null;
-    if (buf.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
-    return {
-      creator: base58Encode(buf.subarray(8, 40)),
-      tokenMint: base58Encode(buf.subarray(40, 72)),
-      coingeckoId: buf.subarray(72, 104).toString('utf8').replace(/\0.*$/, ''),
-      startPriceMicroUsd: Number(buf.readBigUInt64LE(104)),
-      createdTs: Number(buf.readBigInt64LE(120)),
-      closePriceMicroUsd: Number(buf.readBigUInt64LE(112)),
-      closeTs: Number(buf.readBigInt64LE(128)),
-      yesTotalBase: Number(buf.readBigUInt64LE(144)),
-      noTotalBase: Number(buf.readBigUInt64LE(152)),
-      resolvedTs: Number(buf.readBigInt64LE(168)),
-      marketId: Number(buf.readBigUInt64LE(176)),
-      status: buf[184],
-      winningSide: buf[185],
-    };
+    return decodeTier2MarketAccount(data.result?.value);
   } finally {
     clearTimeout(t);
   }
 }
 
+// Batched market account read for the listing endpoints, 100
+// accounts per RPC call. A failed batch reads as nulls and
+// the caller falls back to the recorded row, never a guess.
+async function readTier2Markets(addresses: string[]): Promise<(any | null)[]> {
+  const batches: string[][] = [];
+  for (let start = 0; start < addresses.length; start += 100) {
+    batches.push(addresses.slice(start, start + 100));
+  }
+  const readBatch = async (batch: string[]): Promise<(any | null)[]> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 8_000);
+      try {
+        const res = await fetch(DEVNET_RPC, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getMultipleAccounts',
+            params: [batch, { encoding: 'base64' }],
+          }),
+          signal: ctrl.signal,
+        });
+        const data: any = await res.json();
+        if (!res.ok || data.error || !Array.isArray(data.result?.value)) {
+          throw new Error('Chain read failed');
+        }
+        return data.result.value.map((info: any) => decodeTier2MarketAccount(info));
+      } catch {
+        if (attempt === 1) return batch.map(() => null);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    return batch.map(() => null);
+  };
+  const parts = await Promise.all(batches.map(readBatch));
+  return parts.flat();
+}
+
+// Shape recorded rows with their chain accounts, hidden test
+// markets excluded, duplicates by address dropped. Each leg
+// also carries visibleUntilTs: earliest leg creation in its
+// series plus 24 hours, the moment it leaves public lists.
+async function shapeRecordedMarkets(rows: any[]): Promise<any[]> {
+  const seen = new Set<string>();
+  const kept: any[] = [];
+  for (const row of rows) {
+    if (!row?.market_address || HIDDEN_MARKET_ADDRESSES.has(row.market_address)) continue;
+    if (seen.has(row.market_address)) continue;
+    seen.add(row.market_address);
+    kept.push(row);
+  }
+  const chains = await readTier2Markets(kept.map((row: any) => row.market_address));
+  const shaped = kept.map((row: any, i: number) => shapeMarket(row, chains[i]));
+  const earliestBySeries = new Map<string, number>();
+  for (const leg of shaped) {
+    if (leg.createdTs === null) continue;
+    const key = leg.seriesId || `legacy:${leg.address}`;
+    const known = earliestBySeries.get(key);
+    if (known === undefined || leg.createdTs < known) earliestBySeries.set(key, leg.createdTs);
+  }
+  for (const leg of shaped) {
+    const earliest = earliestBySeries.get(leg.seriesId || `legacy:${leg.address}`);
+    leg.visibleUntilTs = earliest === undefined ? null : earliest + PUBLIC_VISIBILITY_SECS;
+  }
+  return shaped;
+}
+
+const listingResponseCache = new Map<string, { at: number; body: any }>();
+const listingResponseInFlight = new Map<string, Promise<any>>();
+
+async function cachedListing(key: string, build: () => Promise<any>): Promise<any> {
+  const cached = listingResponseCache.get(key);
+  if (cached && Date.now() - cached.at < 5_000) return cached.body;
+  const shared = listingResponseInFlight.get(key);
+  if (shared) return shared;
+  const read = build().then((body) => {
+    listingResponseCache.set(key, { at: Date.now(), body });
+    return body;
+  });
+  listingResponseInFlight.set(key, read);
+  try {
+    return await read;
+  } finally {
+    listingResponseInFlight.delete(key);
+  }
+}
+
 async function handleGet(res: any): Promise<void> {
+  const body = await cachedListing('markets', buildMarketsBody);
+  json(res, 200, body);
+}
+
+async function buildMarketsBody(): Promise<any> {
   const now = Math.floor(Date.now() / 1000);
-  const [live, recent] = await Promise.all([
+  const visibilityStartIso = new Date((now - PUBLIC_VISIBILITY_SECS) * 1000).toISOString();
+  // Candidate rows are a superset of the visible set: open
+  // legs, legs closed in the last 7 days, and anything
+  // recorded inside the visibility window (which catches a
+  // leg voided early, before its close time). The 24 hour
+  // rule itself is applied below on the earliest leg
+  // creation in each series, chain created_ts first.
+  const [live, recent, recorded] = await Promise.all([
     sb(
       `user_markets?status=eq.open&close_ts=gt.${now}&select=${SELECT}` +
         `&order=close_ts.asc&limit=200`,
@@ -307,25 +530,54 @@ async function handleGet(res: any): Promise<void> {
       `user_markets?close_ts=lte.${now}&close_ts=gt.${now - RECENT_CLOSED_SECS}&select=${SELECT}` +
         `&order=close_ts.desc&limit=200`,
     ),
+    sb(
+      `user_markets?created_at=gte.${encodeURIComponent(visibilityStartIso)}&select=${SELECT}` +
+        `&order=created_at.desc&limit=1000`,
+    ),
   ]);
-  const visible = (rows: any) =>
-    (Array.isArray(rows) ? rows : [])
-      .filter((row: any) => !HIDDEN_MARKET_ADDRESSES.has(row.market_address))
-      .map(shapeMarket);
-  json(res, 200, {
+  const shaped = await shapeRecordedMarkets([
+    ...(Array.isArray(live) ? live : []),
+    ...(Array.isArray(recent) ? recent : []),
+    ...(Array.isArray(recorded) ? recorded : []),
+  ]);
+  // Gone fully once the series is 24 hours old, open or
+  // closed, claimed or not. Claims live on in the profile.
+  const visible = shaped.filter(
+    (leg: any) => leg.visibleUntilTs !== null && now < leg.visibleUntilTs,
+  );
+  const isLive = (leg: any) => leg.status === 'open' && leg.closeTs > now;
+  return {
     ok: true,
-    live: visible(live),
-    recentlyClosed: visible(recent),
+    live: visible.filter(isLive).sort((a: any, b: any) => a.closeTs - b.closeTs),
+    recentlyClosed: visible
+      .filter((leg: any) => !isLive(leg))
+      .sort((a: any, b: any) => b.closeTs - a.closeTs),
+  };
+}
+
+// Profile list: all recorded markets, limit 1000, hidden
+// excluded, no visibility cut, so a claim or creator fee
+// record is still reachable after the public 24 hours end.
+async function handleProfileMarkets(res: any): Promise<void> {
+  const body = await cachedListing('profile-markets', async () => {
+    const rows = await sb(
+      `user_markets?select=${SELECT}&order=created_at.desc&limit=1000`,
+    );
+    const markets = await shapeRecordedMarkets(Array.isArray(rows) ? rows : []);
+    return { ok: true, count: markets.length, markets };
   });
+  json(res, 200, body);
 }
 
 
 // Series record: four legs, one row each, all verified on
 // chain before anything is inserted. The legs must share the
-// creator, mint and start price, each close time must match
-// the chain exactly, and each duration must match the leg's
-// close minus created time on chain within two minutes, which
-// covers the gap between the transactions landing.
+// creator, mint, start price and start price timestamp, each
+// close time must match the chain exactly, and each close
+// must fit its nominal duration under the calendar boundary
+// rule (aligned, 0 < close - created <= nominal + 300) or
+// the legacy creation anchored rule for markets created
+// before aligned closes existed.
 async function handleSeriesPost(body: any, res: any): Promise<void> {
   const seriesId = typeof body.seriesId === 'string' ? body.seriesId.trim() : '';
   const legs = Array.isArray(body.markets) ? body.markets : [];
@@ -336,6 +588,10 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   const image = typeof body.image === 'string' ? body.image.trim().slice(0, 500) : '';
   const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
   const startPriceUsd = Number(body.startPriceUsd);
+  const startPriceTs =
+    body.startPriceTs === null || body.startPriceTs === undefined
+      ? null
+      : Number(body.startPriceTs);
   const createTx = typeof body.createTx === 'string' ? body.createTx.trim() : '';
 
   if (!seriesId || seriesId.length > 100) {
@@ -356,6 +612,10 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   }
   if (!Number.isFinite(startPriceUsd) || startPriceUsd <= 0) {
     json(res, 400, { ok: false, error: 'startPriceUsd must be above zero' });
+    return;
+  }
+  if (startPriceTs !== null && (!Number.isInteger(startPriceTs) || startPriceTs <= 0)) {
+    json(res, 400, { ok: false, error: 'startPriceTs must be a unix timestamp' });
     return;
   }
   if (createTx && !/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(createTx)) {
@@ -408,11 +668,21 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
       onChain.tokenMint !== mint ||
       onChain.closeTs !== leg.closeTs ||
       Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1 ||
-      Math.abs(onChain.closeTs - onChain.createdTs - leg.durationSecs) > 120
+      !closeMatchesDuration(onChain.createdTs, onChain.closeTs, leg.durationSecs) ||
+      (startPriceTs !== null &&
+        onChain.startPriceTs > 0 &&
+        onChain.startPriceTs !== startPriceTs)
     ) {
       json(res, 400, { ok: false, error: 'Series details do not match' });
       return;
     }
+  }
+  // Every leg of one series carries the same start price
+  // timestamp. A mix means the legs did not come from one
+  // prepared series. Legacy legs all read zero and pass.
+  if (new Set(onChainLegs.map((leg: any) => leg.startPriceTs)).size !== 1) {
+    json(res, 400, { ok: false, error: 'Series details do not match' });
+    return;
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -468,7 +738,9 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   json(res, 200, {
     ok: true,
     seriesId,
-    markets: savedRows.map((row: any, i: number) => shapeMarket({ ...rows[i], ...row })),
+    markets: savedRows.map((row: any, i: number) =>
+      shapeMarket({ ...rows[i], ...row }, onChainLegs[i]),
+    ),
   });
 }
 
@@ -492,6 +764,14 @@ async function handlePost(req: any, res: any): Promise<void> {
   const image = typeof body.image === 'string' ? body.image.trim().slice(0, 500) : '';
   const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
   const startPriceUsd = Number(body.startPriceUsd);
+  const startPriceTs =
+    body.startPriceTs === null || body.startPriceTs === undefined
+      ? null
+      : Number(body.startPriceTs);
+  const durationSecs =
+    body.durationSecs === null || body.durationSecs === undefined
+      ? null
+      : Number(body.durationSecs);
   const closeTs = Number(body.closeTs);
   const createTx = typeof body.createTx === 'string' ? body.createTx.trim() : '';
 
@@ -515,6 +795,14 @@ async function handlePost(req: any, res: any): Promise<void> {
     json(res, 400, { ok: false, error: 'closeTs is required' });
     return;
   }
+  if (startPriceTs !== null && (!Number.isInteger(startPriceTs) || startPriceTs <= 0)) {
+    json(res, 400, { ok: false, error: 'startPriceTs must be a unix timestamp' });
+    return;
+  }
+  if (durationSecs !== null && (!Number.isInteger(durationSecs) || durationSecs <= 0)) {
+    json(res, 400, { ok: false, error: 'durationSecs must be above zero' });
+    return;
+  }
   if (createTx && !/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(createTx)) {
     json(res, 400, { ok: false, error: 'createTx is not a transaction signature' });
     return;
@@ -533,12 +821,28 @@ async function handlePost(req: any, res: any): Promise<void> {
     json(res, 400, { ok: false, error: 'That market was not found' });
     return;
   }
+  // Nominal duration for the close rule: the supplied
+  // duration when present, else the known leg length whose
+  // aligned or legacy close matches the chain. A legacy
+  // single market with no matching known length still
+  // records on its actual run time, as before.
+  const nominalDurationSecs =
+    durationSecs ??
+    [1800, 3600, 14400, 86400].find((secs) =>
+      closeMatchesDuration(onChain.createdTs, onChain.closeTs, secs),
+    ) ??
+    Math.max(0, onChain.closeTs - onChain.createdTs);
   if (
     onChain.marketId !== marketId ||
     onChain.creator !== creator ||
     onChain.tokenMint !== mint ||
     onChain.closeTs !== closeTs ||
-    Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1
+    Math.abs(onChain.startPriceMicroUsd - Math.round(startPriceUsd * 1_000_000)) > 1 ||
+    (durationSecs !== null &&
+      !closeMatchesDuration(onChain.createdTs, onChain.closeTs, durationSecs)) ||
+    (startPriceTs !== null &&
+      onChain.startPriceTs > 0 &&
+      onChain.startPriceTs !== startPriceTs)
   ) {
     json(res, 400, { ok: false, error: 'Market details do not match' });
     return;
@@ -588,11 +892,14 @@ async function handlePost(req: any, res: any): Promise<void> {
     token_image: image || null,
     create_tx: createTx || null,
     series_id: null,
-    duration_secs: Math.max(0, onChain.closeTs - onChain.createdTs),
+    duration_secs: nominalDurationSecs,
   };
   const saved = await sb('user_markets', 'POST', row, 'return=representation');
   const savedRow = Array.isArray(saved) ? saved[0] : saved;
-  json(res, 200, { ok: true, market: savedRow ? shapeMarket({ ...row, ...savedRow }) : shapeMarket(row) });
+  json(res, 200, {
+    ok: true,
+    market: savedRow ? shapeMarket({ ...row, ...savedRow }, onChain) : shapeMarket(row, onChain),
+  });
 }
 
 // POST /api/tier2?action=refresh: keeper only. The local
@@ -674,7 +981,14 @@ async function handleRefresh(req: any, res: any): Promise<void> {
       json(res, 404, { ok: false, error: 'Market not found' });
       return;
     }
-    json(res, 200, { ok: true, status, marketId: chain.marketId });
+    json(res, 200, {
+      ok: true,
+      status,
+      marketId: chain.marketId,
+      createdTs: chain.createdTs > 0 ? chain.createdTs : null,
+      startPriceTs: chain.startPriceTs > 0 ? chain.startPriceTs : null,
+      closePriceTs: chain.closePriceTs > 0 ? chain.closePriceTs : null,
+    });
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Refresh failed';
     const authFailure = /keeper|sign|signature/i.test(msg);
@@ -986,6 +1300,78 @@ async function readTier2Config(connection: Connection): Promise<{
   };
 }
 
+// Fresh start price with its exact timestamp, fetched at
+// prepare time so the price and the timestamp always come
+// from the same source. First choice is CoinGecko
+// simple/price with include_last_updated_at for the token
+// CoinGecko id: the price used is that reply's price and
+// the timestamp is its last_updated_at, rejected when over
+// 300 seconds old. When that route has no usable price or
+// timestamp, a fresh onchain token price is fetched and
+// stamped with the server fetch time, which the recorder
+// signature attests. The older check price is never paired
+// with a newer timestamp.
+async function fetchFreshStartPrice(
+  token: any,
+  mint: string,
+): Promise<
+  | { priceUsd: number; startPriceTs: number; source: string }
+  | { error: string }
+> {
+  if (token.coingeckoId) {
+    try {
+      const res = await coingecko(
+        `/simple/price?ids=${encodeURIComponent(token.coingeckoId)}` +
+          '&vs_currencies=usd&include_last_updated_at=true',
+      );
+      const entry = res.data?.[token.coingeckoId];
+      const priceUsd = Number(entry?.usd);
+      if (res.status === 200 && priceUsd > 0) {
+        const updatedAt = Number(entry?.last_updated_at);
+        if (Number.isFinite(updatedAt) && updatedAt > 0) {
+          const now = Math.floor(Date.now() / 1000);
+          if (now - updatedAt > START_PRICE_MAX_AGE_SECS) {
+            return {
+              error: 'The live price for this token is stale. Try again in a moment.',
+            };
+          }
+          // The program accepts a start stamp at most 60
+          // seconds ahead of the chain clock at creation.
+          if (updatedAt - now > 60) {
+            return {
+              error: 'Could not read a fresh price for this token. Try again in a moment.',
+            };
+          }
+          return { priceUsd, startPriceTs: Math.floor(updatedAt), source: 'coingecko' };
+        }
+        // Price with no timestamp: stamp the server fetch
+        // time for this exact reply, attested by the recorder.
+        return {
+          priceUsd,
+          startPriceTs: Math.floor(Date.now() / 1000),
+          source: 'server-fetch',
+        };
+      }
+    } catch {
+      // Fall through to the fresh onchain fetch below.
+    }
+  }
+  try {
+    const res = await coingecko(`/onchain/networks/solana/tokens/${mint}`);
+    const priceUsd = Number(res.data?.data?.attributes?.price_usd);
+    if (res.status === 200 && priceUsd > 0) {
+      return {
+        priceUsd,
+        startPriceTs: Math.floor(Date.now() / 1000),
+        source: 'server-fetch',
+      };
+    }
+  } catch {
+    // Reported as unavailable below.
+  }
+  return { error: 'Could not read a fresh price for this token. Try again in a moment.' };
+}
+
 async function handlePrepareCreate(req: any, res: any): Promise<void> {
   if (req.method !== 'POST') {
     json(res, 405, { error: 'POST only' });
@@ -1011,11 +1397,20 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
     return;
   }
   const token = check.token;
-  const startPriceMicroUsd = Math.round(token.priceUsd * 1_000_000);
+  // Fresh start price and its exact timestamp, from one
+  // source, never the check price with a new stamp.
+  const fresh = await fetchFreshStartPrice(token, mint);
+  if ('error' in fresh) {
+    json(res, 200, { ok: false, reasons: [fresh.error], token, liveMarket: check.liveMarket });
+    return;
+  }
+  const startPriceMicroUsd = Math.round(fresh.priceUsd * 1_000_000);
   if (!(startPriceMicroUsd > 0)) {
     json(res, 200, { ok: false, reasons: ['This token price is too small to start a series.'] });
     return;
   }
+  const startPriceUsd = startPriceMicroUsd / 1_000_000;
+  const startPriceTs = fresh.startPriceTs;
   const walletSecret = process.env.DEPLOY_WALLET_SECRET;
   if (!walletSecret) {
     json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
@@ -1056,24 +1451,44 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
     // One base id for the series, one distinct market id per
     // leg. The series id is the first market id as a string.
     const baseMarketId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+    // Expected close per leg: the next UTC calendar
+    // boundary for the nominal duration from now, rolling
+    // one boundary when under 300 seconds remains. The
+    // program sets the exact close from the chain clock at
+    // creation, so a slow signature across a boundary can
+    // move it, and the site reads the chain close back.
+    const preparedAt = Math.floor(Date.now() / 1000);
     const legs = durations.map((durationSecs, durationIndex) => {
       const marketId = baseMarketId + durationIndex;
       const idBytes = Buffer.alloc(8);
       idBytes.writeBigUInt64LE(BigInt(marketId));
       const market = pda([Buffer.from('t2market'), idBytes], programId);
-      return { marketId, idBytes, market, durationSecs, durationIndex };
+      return {
+        marketId,
+        idBytes,
+        market,
+        durationSecs,
+        durationIndex,
+        closeTs: alignedCloseTs(preparedAt, durationSecs),
+      };
     });
     const seriesId = String(legs[0].marketId);
     const coingeckoIdBytes = Buffer.alloc(32);
     coingeckoIdBytes.write(String(token.coingeckoId).slice(0, 32), 'utf8');
     const priceBytes = Buffer.alloc(8);
     priceBytes.writeBigUInt64LE(BigInt(startPriceMicroUsd));
+    const startPriceTsBytes = Buffer.alloc(8);
+    startPriceTsBytes.writeBigInt64LE(BigInt(startPriceTs));
     // CreateSeriesMarket, instruction 10, same accounts as the
-    // legacy create. The program charges the creator fee only
-    // on the first leg, seeds every leg with the config seed,
-    // and takes each leg duration from the config list by
-    // index, so nothing about amounts or durations is decided
-    // by this endpoint or the browser.
+    // legacy create. Args append start_price_ts i64 after
+    // duration_index. The program charges the creator fee
+    // only on the first leg, seeds every leg with the config
+    // seed, takes each leg duration from the config list by
+    // index, closes each leg at its UTC calendar boundary,
+    // and stores start_price_ts in reserved[0..8], so nothing
+    // about amounts, durations, closes or the start stamp is
+    // decided by this endpoint beyond the attested price or
+    // by the browser.
     const legInstruction = (leg: (typeof legs)[number]): TransactionInstruction => {
       const vault = pda([Buffer.from('t2vault'), leg.market.toBuffer()], programId);
       const housePosition = pda(
@@ -1103,6 +1518,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
           coingeckoIdBytes,
           priceBytes,
           Buffer.from([leg.durationIndex]),
+          startPriceTsBytes,
         ]),
       });
     };
@@ -1174,10 +1590,13 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
         marketId: leg.marketId,
         address: leg.market.toBase58(),
         durationSecs: leg.durationSecs,
+        closeTs: leg.closeTs,
       })),
       seriesId,
-      token,
-      startPriceUsd: token.priceUsd,
+      token: { ...token, priceUsd: startPriceUsd },
+      startPriceUsd,
+      startPriceTs,
+      startPriceSource: fresh.source,
       creatorFeeSol: chainConfig.creatorFeeSol,
       seedUsdcPerMarket: chainConfig.seedUsdcPerMarket,
       seriesSeedUsdc: chainConfig.seedUsdcPerMarket * legs.length,
@@ -1422,6 +1841,9 @@ async function handlePrepareSell(req: any, res: any): Promise<void> {
         minPayoutUsdc: minPayoutBase / 1_000_000,
         livePriceUsd,
         startPriceUsd: market.startPriceMicroUsd / 1_000_000,
+        createdTs: market.createdTs > 0 ? market.createdTs : null,
+        startPriceTs: market.startPriceTs > 0 ? market.startPriceTs : null,
+        closePriceTs: market.closePriceTs > 0 ? market.closePriceTs : null,
         winProbability: quote.winProbability,
         sellFeeBps,
         quoteTs: now,
@@ -1458,6 +1880,21 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   if (action === 'markets') {
     await handleMarkets(req, res);
+    return;
+  }
+  if (action === 'profile-markets') {
+    try {
+      if (req.method !== 'GET') {
+        json(res, 405, { ok: false, error: 'GET only' });
+        return;
+      }
+      await handleProfileMarkets(res);
+    } catch {
+      json(res, 502, {
+        ok: false,
+        error: 'Long Tail markets are unavailable right now. Try again in a moment.',
+      });
+    }
     return;
   }
   if (action === 'refresh') {

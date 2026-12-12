@@ -5,7 +5,12 @@
 // and the selected leg renders the row, bet panel, shares and
 // pools. Browsing and token checking need no wallet, the
 // wallet gate sits at create, place bet and claim, same as
-// Tier 1. Market rows merge the API listing with the on-chain
+// Tier 1. Legs close at UTC calendar boundaries for their
+// nominal duration, rolling one boundary when under 300
+// seconds remains, and a series is public here for 24 hours
+// from its earliest leg creation, then gone even if a leg
+// is open or unclaimed. Claims after that live in the
+// profile. Market rows merge the API listing with the on-chain
 // pool totals, so the Yes and No pools and the payout preview
 // always come from the chain, never from a cached listing.
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -22,6 +27,7 @@ import {
   fetchTier2Config,
   formatTier2DurationLabel,
   formatTokenPriceUsd,
+  tier2AlignedCloseTs,
   tier2CheckToken,
   tier2ClaimIx,
   tier2ClaimableUsdc,
@@ -29,6 +35,7 @@ import {
   tier2EnsureUsdcAtaIx,
   tier2FetchLivePrices,
   tier2FetchMarkets,
+  tier2NominalDurationSecs,
   tier2PayoutPreviewUsdc,
   tier2PlaceBetIx,
   tier2PlainTxError,
@@ -64,6 +71,17 @@ function formatPriceAge(secs: number): string {
   const m = Math.floor((s % 3600) / 60);
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
   return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+}
+
+function formatTs(ts: number | null | undefined): string {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
 }
 
 function formatUsdc(value: number): string {
@@ -189,9 +207,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   }, [load]);
 
   // A market counts as live when the chain says open and the
-  // close is still ahead. Closed markets stay listed below so
-  // winners can claim. The chain read wins over the listing
-  // when both exist.
+  // close is still ahead. The chain read wins over the
+  // listing when both exist.
   const statusOf = (row: Tier2MarketListing): number => {
     const chain = chainMarkets[row.address];
     return chain ? chain.status : row.status;
@@ -200,24 +217,18 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     const chain = chainMarkets[row.address];
     return chain ? chain.closeTs : row.closeTs;
   };
-  const liveRows = listings.filter(
-    (row) => statusOf(row) === 0 && closeTsOf(row) > nowSecs,
-  );
-  // A series stays listed for 24 hours from creation, which
-  // is when its longest leg ends. Closed legs show inside
-  // that window, then the whole series leaves the closed
-  // list, unless the connected wallet still has an unclaimed
-  // claim on the market: then it stays for that wallet until
-  // they claim, so winnings are never stranded behind a
-  // hidden row. A market still waiting for settlement keeps
-  // showing to a bettor with an unclaimed position for the
-  // same reason. The API still returns 7 days of closed
-  // markets, My Long Tail creator fee history reads that
-  // window separately, this filter is display only.
+  // A series is public for 24 hours from its earliest leg
+  // creation, then it leaves this list completely, even if
+  // a leg is still open or a payout is unclaimed. Closed
+  // legs inside the window show below. The API already
+  // applies this rule, the same check runs here so a stale
+  // listing never outlives the window between polls. After
+  // the window, claims stay reachable in the profile.
   const SERIES_SHOW_SECS = 24 * 3600;
   const createdTsOf = (row: Tier2MarketListing): number => {
     const chain = chainMarkets[row.address];
     if (chain && chain.createdTs > 0) return chain.createdTs;
+    if (row.createdTs) return row.createdTs;
     if (row.createdAt) {
       const parsed = Math.floor(Date.parse(row.createdAt) / 1000);
       if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -234,17 +245,18 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     const known = seriesCreatedTs.get(key);
     if (known === undefined || created < known) seriesCreatedTs.set(key, created);
   }
-  const closedRows = listings.filter((row) => {
-    if (statusOf(row) === 0 && closeTsOf(row) > nowSecs) return false;
+  const isPublic = (row: Tier2MarketListing): boolean => {
     const seriesCreated = seriesCreatedTs.get(row.seriesId || row.address) ?? createdTsOf(row);
-    if (nowSecs <= seriesCreated + SERIES_SHOW_SECS) return true;
-    if (!publicKey) return false;
-    const chain = chainMarkets[row.address];
-    const position = positions[row.address];
-    if (!chain || !position || position.claimed) return false;
-    if (position.yesAmount === 0n && position.noAmount === 0n) return false;
-    return chain.status === 0 || tier2ClaimableUsdc(chain, position) > 0;
-  });
+    if (nowSecs >= seriesCreated + SERIES_SHOW_SECS) return false;
+    return !row.visibleUntilTs || nowSecs < row.visibleUntilTs;
+  };
+  const publicRows = listings.filter(isPublic);
+  const liveRows = publicRows.filter(
+    (row) => statusOf(row) === 0 && closeTsOf(row) > nowSecs,
+  );
+  const closedRows = publicRows.filter(
+    (row) => !(statusOf(row) === 0 && closeTsOf(row) > nowSecs),
+  );
 
   // Leg duration from the listing, or from the chain created
   // and close times for a legacy row recorded before durations
@@ -252,17 +264,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const durationOf = (row: Tier2MarketListing): number | null => {
     if (row.durationSecs) return row.durationSecs;
     const chain = chainMarkets[row.address];
-    if (chain && chain.closeTs > chain.createdTs) return chain.closeTs - chain.createdTs;
-    // Legacy row, ANSEM: creation time from the listing is
-    // enough to name the duration, no chain read needed.
+    if (chain) return tier2NominalDurationSecs(chain.createdTs, chain.closeTs);
+    if (row.createdTs) return tier2NominalDurationSecs(row.createdTs, closeTsOf(row));
     if (row.createdAt) {
       const created = Math.floor(Date.parse(row.createdAt) / 1000);
-      const raw = closeTsOf(row) - created;
-      if (Number.isFinite(raw) && raw > 0) {
-        const known = [1800, 3600, 14400, 86400];
-        const nearest = known.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
-        return Math.abs(nearest - raw) <= 900 ? nearest : raw;
-      }
+      if (Number.isFinite(created)) return tier2NominalDurationSecs(created, closeTsOf(row));
     }
     return null;
   };
@@ -410,11 +416,14 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     }
     // Read every leg back for its close time, then record the
     // series. A leg whose chain read has not landed falls back
-    // to its own prepared duration from now, and the server
-    // still verifies the exact close time on chain.
+    // to the expected aligned close from prepare, or the same
+    // UTC calendar boundary calculation from now, and the
+    // server still verifies the exact close time on chain.
     const legs = await Promise.all(
       ready.markets.map(async (leg) => {
-        let closeTs = Math.floor(Date.now() / 1000) + leg.durationSecs;
+        let closeTs =
+          leg.closeTs ??
+          tier2AlignedCloseTs(leg.durationSecs, Math.floor(Date.now() / 1000));
         try {
           const infos = await fetchTier2Accounts([new PublicKey(leg.address)]);
           const info = infos?.[0];
@@ -443,6 +452,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         image: ready.token.image,
         creator: publicKey.toBase58(),
         startPriceUsd: ready.startPriceUsd,
+        startPriceTs: ready.startPriceTs,
         createTx: signatures[0],
       });
       setNotice(`Series live for ${ready.token.symbol}: ${labels}.`);
@@ -515,12 +525,14 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     const status = statusOf(row);
     const closeTs = closeTsOf(row);
     const isLive = status === 0 && closeTs > nowSecs;
-    const yesPool = chain ? Number(chain.yesTotal) / 1_000_000 : null;
-    const noPool = chain ? Number(chain.noTotal) / 1_000_000 : null;
+    const yesPool = chain ? Number(chain.yesTotal) / 1_000_000 : row.yesPoolUsdc;
+    const noPool = chain ? Number(chain.noTotal) / 1_000_000 : row.noPoolUsdc;
     const pool = yesPool !== null && noPool !== null ? yesPool + noPool : null;
     const startPrice = chain
       ? Number(chain.startPriceMicroUsd) / 1_000_000
       : row.startPriceUsd;
+    const startPriceTs = chain?.startPriceTs ?? row.startPriceTs;
+    const closePriceTs = chain?.closePriceTs ?? row.closePriceTs;
     const live = livePrices[row.coingeckoId] ?? null;
     const liveAge = live ? Math.max(0, nowSecs - live.updatedAt) : null;
     const isCreator = publicKey !== null && row.creator === publicKey.toBase58();
@@ -557,13 +569,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           <p className="market-question">
             Will {row.symbol} go up or down
             {formatTier2DurationLabel(durationOf(row))
-              ? ` in ${formatTier2DurationLabel(durationOf(row))}`
+              ? ` at the ${formatTier2DurationLabel(durationOf(row))} close`
               : ''}
             ? Yes is up, No is down.{' '}
             {isLive
-              ? `Closes ${new Date(closeTs * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })}, ${formatTimeLeft(closeTs - nowSecs)}.`
+              ? `Closes ${formatTs(closeTs)} at the UTC calendar boundary, ${formatTimeLeft(closeTs - nowSecs)}.`
               : status === 1
-                ? `Closed. ${chain?.winningSide === TIER2_SIDE_YES || row.winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won.`
+                ? `Closed ${formatTs(closeTs)}. ${chain?.winningSide === TIER2_SIDE_YES || row.winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won.`
                 : status === 2
                   ? 'Void. Every bet is refunded in full.'
                   : 'Closed. Waiting for result.'}
@@ -580,7 +592,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             <span className={`price-age ${liveAge !== null && liveAge <= FRESH_PRICE_MAX_AGE_SECS ? 'fresh' : 'stale'}`}>
               {liveAge === null ? 'waiting for price update' : `updated ${formatPriceAge(liveAge)} ago`}
             </span>
-            <span className="t2-start">started {formatTokenPriceUsd(startPrice, live?.priceUsd)}</span>
+            <span className="t2-start">
+              started {formatTokenPriceUsd(startPrice, live?.priceUsd)}
+              {startPriceTs ? `, price stamped ${formatTs(startPriceTs)}` : ''}
+            </span>
           </div>
           <div className="t2-pools">
             <span>Yes pool {yesPool !== null ? `${formatUsdc(yesPool)} USDC${yesCents !== null ? `, ${yesCents}%` : ''}` : 'loading'}</span>
@@ -608,7 +623,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           ) : (
             <div className="t2-closed-note">
               {status === 1 && (chain?.closePriceMicroUsd || row.closePriceUsd)
-                ? `close ${formatTokenPriceUsd(chain && chain.closePriceMicroUsd > 0n ? Number(chain.closePriceMicroUsd) / 1_000_000 : row.closePriceUsd ?? 0, startPrice)}`
+                ? `close ${formatTokenPriceUsd(chain && chain.closePriceMicroUsd > 0n ? Number(chain.closePriceMicroUsd) / 1_000_000 : row.closePriceUsd ?? 0, startPrice)}${closePriceTs ? `, price stamped ${formatTs(closePriceTs)}` : ''}`
                 : ''}
             </div>
           )}
@@ -745,8 +760,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           {configLabels.length > 0
             ? ` with ${configLabels.join(', ')} markets`
             : ' with markets at different durations'}
-          , all from the same starting price. Each pool is seeded half Yes and half
-          No. You earn a share of each pool and cannot bet on your own markets.
+          , all from the same starting price. Each leg closes at the next UTC
+          calendar boundary for its duration, rolling to the following boundary
+          if under 5 minutes remains, so check the exact close time on each leg.
+          Each pool is seeded half Yes and half No. You earn a share of each
+          pool and cannot bet on your own markets. A series shows here for 24
+          hours from creation, then it leaves this list. Your profile keeps it
+          for claims and creator fees after that.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
         <input
@@ -811,9 +831,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         {check?.ok && check.token && !check.liveMarket && !prepared && (
           <div>
             <p>
-              The starting price is the live price when the series is prepared, about{' '}
-              {formatTokenPriceUsd(check.token.priceUsd)}. You earn a share of each pool
-              at settlement and cannot bet on these markets.
+              The starting price is a fresh live price fetched when the series is
+              prepared, about {formatTokenPriceUsd(check.token.priceUsd)} now, with
+              its exact timestamp stored on every leg. A price over 5 minutes old
+              is refused. You earn a share of each pool at settlement and cannot
+              bet on these markets.
             </p>
             <button type="button" className="btn green" disabled={!!busy} onClick={() => void onPrepareCreate()}>
               {publicKey ? 'Create series' : 'Connect wallet to create'}
@@ -829,7 +851,25 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 .map((leg) => formatTier2DurationLabel(leg.durationSecs))
                 .filter(Boolean)
                 .join(', ')}
-              . Starting price {formatTokenPriceUsd(prepared.startPriceUsd)}.
+              . Starting price {formatTokenPriceUsd(prepared.startPriceUsd)}
+              {prepared.startPriceTs
+                ? `, price stamped ${formatTs(prepared.startPriceTs)}`
+                : ''}
+              .
+            </p>
+            <p>
+              Expected closes at the UTC calendar boundaries:{' '}
+              {[...prepared.markets]
+                .sort((a, b) => a.durationSecs - b.durationSecs)
+                .map(
+                  (leg) =>
+                    `${formatTier2DurationLabel(leg.durationSecs)} closes ${
+                      leg.closeTs ? formatTs(leg.closeTs) : 'at its boundary'
+                    }`,
+                )
+                .join(', ')}
+              . Signing slowly across a boundary can move a close to the next
+              boundary, the exact close shows on the leg once it is live.
             </p>
             <p>
               Fee {prepared.creatorFeeSol} SOL once for the series. Seed{' '}
@@ -857,8 +897,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         <h2>Long Tail</h2>
         <p className="market-note">
           Each series has markets at different durations. Pick a duration: will the
-          price go up or down? Yes is up, No is down. Bets are{' '}
+          price go up or down by that close? Yes is up, No is down. Legs close at
+          UTC calendar boundaries, so the exact close time on the leg is what
+          counts, not the duration label alone. Bets are{' '}
           {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
+          A series is public here for 24 hours from creation, then it leaves this
+          list even if a leg is open or unclaimed. Claim from your profile after
+          that.
         </p>
         {loading && listings.length === 0 && (
           <>
@@ -887,6 +932,12 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       {closedGroups.length > 0 && (
         <section className="market-list" aria-label="Closed Long Tail markets">
           <h2>Closed Long Tail markets</h2>
+          <p className="market-note">
+            Closed legs inside the 24 hour public window. Settlement uses the
+            CoinGecko price stamped at the close, shown on each leg. After the
+            window the series leaves this list, and any claim stays in your
+            profile under My Long Tail bets.
+          </p>
           {closedGroups.map(renderGroup)}
         </section>
       )}

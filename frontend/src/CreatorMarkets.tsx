@@ -9,9 +9,10 @@
 // the chain in one batched read, same as the Long Tail rows,
 // so the fee shown is exact, never a cached listing number.
 //
-// History bound: the markets API returns live markets plus
-// markets closed in the last 7 days, so older created markets
-// drop out of this view for now. The API is unchanged.
+// History comes from the profile list: every recorded market,
+// limit 1000, with no 24 hour public visibility cut, so created
+// series and creator fees stay here after a series leaves the
+// public Long Tail list.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PublicKey } from '@solana/web3.js';
 import {
@@ -23,7 +24,8 @@ import {
   formatTier2DurationLabel,
   formatTokenPriceUsd,
   tier2CreatorFeeBaseUnits,
-  tier2FetchMarkets,
+  tier2FetchProfileMarkets,
+  tier2NominalDurationSecs,
   type Tier2MarketListing,
   type Tier2MarketState,
 } from './lib/tier2';
@@ -36,6 +38,17 @@ function formatTimeLeft(secs: number): string {
   const s = secs % 60;
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m left`;
   return `${m}m ${String(s).padStart(2, '0')}s left`;
+}
+
+function formatTs(ts: number | null | undefined): string {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
 }
 
 function formatUsdc(value: number): string {
@@ -73,7 +86,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
     if (loadInFlight.current) return;
     loadInFlight.current = true;
     try {
-      const rows = await tier2FetchMarkets();
+      const rows = await tier2FetchProfileMarkets();
       const mine = rows.filter((row) => row.creator === publicKey.toBase58());
       setListings(mine);
       setListError('');
@@ -135,7 +148,11 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
     statusOf(row) === 0 && closeTsOf(row) > nowSecs;
   const poolBaseOf = (row: Tier2MarketListing): bigint | null => {
     const chain = chainMarkets[row.address];
-    return chain ? chain.yesTotal + chain.noTotal : null;
+    if (chain) return chain.yesTotal + chain.noTotal;
+    if (row.yesPoolUsdc !== null && row.noPoolUsdc !== null) {
+      return BigInt(Math.round((row.yesPoolUsdc + row.noPoolUsdc) * 1_000_000));
+    }
+    return null;
   };
 
   const liveRows = listings.filter(isLive);
@@ -148,8 +165,15 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
   const durationLabelOf = (row: Tier2MarketListing): string => {
     if (row.durationSecs) return formatTier2DurationLabel(row.durationSecs);
     const chain = chainMarkets[row.address];
-    if (chain && chain.closeTs > chain.createdTs) {
-      return formatTier2DurationLabel(chain.closeTs - chain.createdTs);
+    if (chain) {
+      return formatTier2DurationLabel(
+        tier2NominalDurationSecs(chain.createdTs, chain.closeTs),
+      );
+    }
+    if (row.createdTs) {
+      return formatTier2DurationLabel(
+        tier2NominalDurationSecs(row.createdTs, closeTsOf(row)),
+      );
     }
     return '';
   };
@@ -182,6 +206,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
       ? Number(chain.closePriceMicroUsd) / 1_000_000
       : row.closePriceUsd;
     const winningSide = chain ? chain.winningSide : row.winningSide;
+    const startPriceTs = chain?.startPriceTs ?? row.startPriceTs;
+    const closePriceTs = chain?.closePriceTs ?? row.closePriceTs;
 
     return (
       <button
@@ -214,7 +240,10 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         <span className="creator-row-detail">
           Pool {poolUsdc !== null ? `${formatUsdc(poolUsdc)} USDC` : 'loading'}
           {' · '}started {formatTokenPriceUsd(startPrice, closePrice ?? undefined)}
+          {startPriceTs ? `, price stamped ${formatTs(startPriceTs)}` : ''}
+          {' · '}closes {formatTs(closeTs)} at the UTC calendar boundary
           {status === 1 && closePrice ? ` · closed ${formatTokenPriceUsd(closePrice, startPrice)}` : ''}
+          {closePriceTs ? `, settlement price stamped ${formatTs(closePriceTs)}` : ''}
         </span>
         <span className="creator-row-fee">
           {status === 2
@@ -241,6 +270,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
           {liveSeriesCount} of {TIER2_MAX_LIVE_CREATED} live series. Creator fees
           are {TIER2_CREATOR_FEE_BPS / 100} percent of the pool, paid to your wallet automatically when a market
           resolves, across every leg of your series. There is nothing to claim.
+          A series leaves the public Long Tail list 24 hours after creation,
+          your created series and fees stay here after that.
         </p>
       </div>
       {loading && listings.length === 0 && <p>Loading your created series...</p>}

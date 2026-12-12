@@ -29,8 +29,8 @@ const ENDPOINTS: Array<[string, string]> = [
   ['GET /api/v1/prices', 'Live prices, top 20 crypto and top 20 stocks from the daily lock.'],
   ['GET /api/v1/markets', 'Tier 1 markets with live odds. Filters: asset_class=stocks|crypto, asset=NVDA, duration=30m|1h|4h|1d.'],
   ['GET /api/v1/markets/{id}', 'One Tier 1 market, current, settled or older.'],
-  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and share cent prices. Filter: status=open|closed.'],
-  ['GET /api/v1/long-tail/{id}', 'One series by series id, or by any leg market id.'],
+  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and share cent prices, public for 24 hours from series creation. Legs carry createdTs, startPriceTs and closePriceTs. Filter: status=open|closed.'],
+  ['GET /api/v1/long-tail/{id}', 'One series by series id, or by any leg market id, inside the 24 hour public window.'],
   ['GET /api/v1/settled', 'Settled Tier 1 results, markets with bets first, stakes and bet counts.'],
   ['GET /api/v1/booking/{code}', 'A booking code slip: locked odds, live odds, finished legs marked with their result.'],
   ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks series creation runs.'],
@@ -271,6 +271,33 @@ export default function Docs() {
               Name, logo, live price, starting price and leg durations all come from Agora and the
               config, so a creator cannot rig their own series.
             </p>
+            <h3>Calendar closes and the 24 hour window</h3>
+            <p>
+              Each leg closes at the next UTC calendar boundary for its nominal
+              duration: 30m legs on the half hour, 1h legs on the hour, 4h legs
+              every four hours, 1d legs at UTC midnight. If under 5 minutes
+              remains to that boundary when the series is created, the leg rolls
+              to the following boundary instead. The duration label is the
+              boundary spacing, so a leg can run shorter than its label, or a
+              little longer after a roll. The exact close time on the leg is what
+              counts, and it is shown before you bet.
+            </p>
+            <p>
+              The starting price is a fresh CoinGecko price fetched when the
+              series is prepared, stored on every leg with its exact timestamp.
+              A price over 5 minutes old is refused, so a series never opens on a
+              stale start. Settlement is close stamped the same way: the result
+              uses the CoinGecko price stamped at the close, and that timestamp
+              is stored on the leg next to the close price.
+            </p>
+            <p>
+              A series is public in the Long Tail tab and the Market API for 24
+              hours from its earliest leg creation. After that it leaves the
+              public list completely, even if a leg is still open or a payout is
+              unclaimed. Nothing is lost: My Long Tail bets in your profile keeps
+              every position, so you can still sell before close and claim after
+              it, and My Long Tail keeps created series and creator fees.
+            </p>
             <h3>Safety checks</h3>
             <ul>
               <li>Listed on CoinGecko.</li>
@@ -338,11 +365,17 @@ export default function Docs() {
               close, and still uses the close price.
             </p>
             <p>
-              Long Tail legs settle the same way, each leg at its own close on the CoinGecko price at
-              that close, so a series resolves leg by leg. If a leg is still unresolved after its close
+              Long Tail legs settle the same way, each leg at its own UTC calendar
+              boundary close, on the CoinGecko price stamped at that close, so a
+              series resolves leg by leg. The start price and the settlement price
+              both carry their exact timestamps on chain, startPriceTs and
+              closePriceTs, so anyone can check which price opened the leg and
+              which price closed it. If a leg is still unresolved after its close
               plus the grace window in config, anyone can void that leg and every stake in it is
               refunded in full. If the token rugs, liquidity collapses or the price feed dies, the
               affected leg voids with full refunds while the other legs keep running.
+              A series leaves the public list 24 hours after creation, settlement
+              and claims carry on regardless, from the profile.
             </p>
             <p>
               If a Tier 1 close price cannot be fetched, the market stays open until the grace period
@@ -412,7 +445,7 @@ Time: <unix seconds>`}</pre>
 const { series } = await res.json();
 for (const s of series) {
   for (const leg of s.legs) {
-    console.log(s.symbol, leg.duration, leg.yesShareCents + 'c', leg.yesPoolUsdc, leg.noPoolUsdc);
+    console.log(s.symbol, leg.duration, leg.yesShareCents + 'c', leg.yesPoolUsdc, leg.noPoolUsdc, leg.closeTs, leg.startPriceTs);
   }
 }`}</pre>
             <p>Python, check a token before creating a series:</p>
@@ -428,6 +461,17 @@ print(res.json())`}</pre>
               Odds in <code>/markets</code> and <code>/booking</code> price from the posted on-chain price
               and the aggregate book, the same inputs the site slip reprices from, so API odds and site
               odds agree.
+            </p>
+            <p>
+              Long Tail in the API follows the public window: a series is returned
+              for 24 hours from its earliest leg creation, closed legs inside the
+              window included, then it is gone from <code>/long-tail</code> even if
+              a leg is open or unclaimed. Each leg carries <code>createdTs</code>,{' '}
+              <code>startPriceTs</code> and <code>closePriceTs</code> where the
+              market account has them, and each series carries{' '}
+              <code>visibleUntilTs</code>. Leg closes are UTC calendar boundaries
+              for the nominal duration, rolling one boundary when under 300
+              seconds remained at creation.
             </p>
           </section>
 
@@ -481,6 +525,23 @@ print(res.json())`}</pre>
               Finished legs are marked won or lost and drop out of the live total. The code shows the
               locked total odds from when it was booked and the live total for the legs still open,
               labelled separately. Copying a code fills your slip at the live odds.
+            </p>
+            <h3>Why did a Long Tail series disappear, and where is my claim?</h3>
+            <p>
+              A series is public for 24 hours from creation, then it leaves the
+              Long Tail tab and the Market API, even if a leg is still open or a
+              payout is unclaimed. Your money is not gone. My Long Tail bets in
+              your profile keeps every position with no time cut, so sell before
+              close and claim after the result from there. Creators see their
+              series and fees in My Long Tail the same way.
+            </p>
+            <h3>Why does a 1d leg close in under a day?</h3>
+            <p>
+              Long Tail legs close at UTC calendar boundaries, not a fixed run
+              time from creation. A 1d leg closes at the next UTC midnight, a 30m
+              leg at the next half hour, rolling to the following boundary only
+              when under 5 minutes remains. The exact close time is shown on the
+              leg, and settlement uses the price stamped at that close.
             </p>
             <h3>What does the price age mean?</h3>
             <p>

@@ -29,13 +29,22 @@
 // on chain and every stake in it refunds, so funds never
 // lock.
 //
-// Close price: the live CoinGecko price read at or after the
-// leg close, same pattern as the Tier 1 keeper. The program
-// compares it with the start price recorded at creation:
-// above means Yes wins, at or below means No wins. The pool
-// fee comes out of that leg pool inside Resolve, house share
-// and creator share alike, so the creator fee is earned per
-// leg and aggregates across the series.
+// Close price: the first CoinGecko market_chart/range point
+// in [close_ts, close_ts + 300], with that point time sent
+// to Resolve as price_ts. The program checks the time
+// against the same window and stores it in the market
+// reserved bytes, next to the start price time recorded at
+// creation. A live price is never substituted: when no chart
+// point in the window is available yet, the leg is skipped
+// and retried next pass, however late the keeper arrives.
+// Legs close on UTC epoch boundaries for their nominal
+// duration, so the boundary chart point is the close price.
+// The program compares it with the start price recorded at
+// creation: above means Yes wins, at or below means No
+// wins. The pool fee comes out of that leg pool inside
+// Resolve, house share and creator share alike, so the
+// creator fee is earned per leg and aggregates across the
+// series.
 //
 // Void thresholds, documented here because they are keeper
 // policy, not program rules. A rug or a dead feed voids the
@@ -46,10 +55,11 @@
 //   voids the leg. Creation required at least 50,000, so
 //   under 5,000 means the pool collapsed, the close price can
 //   be pushed by one wallet, and refunds are the fair outcome.
-// - Dead feed: no CoinGecko price for the token more than
-//   1 hour after the leg close voids the leg. Before that
-//   hour the pass skips with a logged reason and retries next
-//   pass, so a short CoinGecko outage never voids a live leg.
+// - Dead feed: no CoinGecko chart point in the close window
+//   more than 1 hour after the leg close voids the leg.
+//   Before that hour the pass skips with a logged reason and
+//   retries next pass, so a short CoinGecko outage never
+//   voids a live leg.
 // A void refunds every stake in that leg in full, house seed
 // included, and takes no fee from that leg. Bettors claim
 // their own refunds on the site; this keeper only claims the
@@ -119,6 +129,10 @@ const SITE_URL = process.env.AGORA_API_BASE || 'https://regcmnrlrohjnwquatgd.sup
 // Void policy thresholds. See the header comment.
 const RUG_LIQUIDITY_USD = 5000;
 const DEAD_FEED_SECS = 3600;
+// Close price window the program enforces on price_ts: the
+// first chart point at or after close, at most this many
+// seconds after it.
+const CLOSE_PRICE_WINDOW_SECS = 300;
 // House seed claims are swept for markets closed inside this
 // window, so a missed claim is retried for a week, not forever.
 const CLAIM_SWEEP_SECS = 7 * 24 * 3600;
@@ -286,11 +300,64 @@ async function coingeckoFetch(path) {
   return null;
 }
 
-async function fetchLivePriceUsd(coingeckoId) {
-  if (!coingeckoId) return null;
-  const data = await coingeckoFetch(`/simple/price?ids=${encodeURIComponent(coingeckoId)}&vs_currencies=usd`);
-  const price = data?.[coingeckoId]?.usd;
-  return typeof price === 'number' && price > 0 ? price : null;
+// First chart point inside [closeTs, closeTs + 300] from one
+// market_chart/range response, or null when the response has
+// none. Points are [millisecond time, price] pairs. The
+// earliest point in the window wins, whatever order the
+// response lists them in.
+function firstClosePoint(data, closeTs) {
+  const prices = Array.isArray(data?.prices) ? data.prices : [];
+  let best = null;
+  for (const point of prices) {
+    const tsMs = Number(point?.[0]);
+    const price = Number(point?.[1]);
+    if (!Number.isFinite(tsMs) || !Number.isFinite(price) || price <= 0) continue;
+    const priceTs = Math.floor(tsMs / 1000);
+    if (priceTs < closeTs || priceTs > closeTs + CLOSE_PRICE_WINDOW_SECS) continue;
+    if (!best || priceTs < best.priceTs) best = { priceUsd: price, priceTs };
+  }
+  return best;
+}
+
+// Close price from CoinGecko market_chart/range, narrow range
+// first, then wide, same pattern as the Tier 1 keeper. One
+// range alone is not trusted: a short span can return no
+// points at all for some coins right after close, while the
+// same close over a wider span returns the boundary point,
+// and the wide span has also been seen to lag behind the
+// narrow one. The narrow range runs from close, the wide
+// range from 30 minutes before close, both to close plus
+// 600 seconds so the endpoint returns points through the
+// window, and only points inside [close, close + 300] are
+// taken. When the narrow range already holds the boundary
+// point itself nothing earlier can exist, so the wide range
+// is skipped. Otherwise both answers are compared and the
+// earliest point in the window settles the leg. Null means
+// no point in the window is available yet: the caller skips
+// and retries, and never falls back to a live price.
+async function fetchClosePrice(coingeckoId, closeTs) {
+  if (!coingeckoId || !Number.isFinite(closeTs)) return null;
+  const id = encodeURIComponent(coingeckoId);
+  const to = closeTs + 600;
+  const narrow = await coingeckoFetch(
+    `/coins/${id}/market_chart/range?vs_currency=usd&from=${closeTs}&to=${to}`,
+  );
+  const narrowPoint = firstClosePoint(narrow, closeTs);
+  if (narrowPoint && narrowPoint.priceTs === closeTs) {
+    return { ...narrowPoint, source: 'narrow' };
+  }
+  const wide = await coingeckoFetch(
+    `/coins/${id}/market_chart/range?vs_currency=usd&from=${closeTs - 1800}&to=${to}`,
+  );
+  const widePoint = firstClosePoint(wide, closeTs);
+  if (narrowPoint && widePoint) {
+    return widePoint.priceTs < narrowPoint.priceTs
+      ? { ...widePoint, source: 'wide' }
+      : { ...narrowPoint, source: 'narrow' };
+  }
+  if (widePoint) return { ...widePoint, source: 'wide' };
+  if (narrowPoint) return { ...narrowPoint, source: 'narrow' };
+  return null;
 }
 
 // DEX liquidity for the rug check, from the CoinGecko onchain
@@ -412,9 +479,12 @@ async function syncSupabaseRow(keeper, market, chain) {
 
 // Tier 2 account decoding, offsets from program-tier2 state.rs.
 // Market 220 bytes: creator 8, token_mint 40, start price 104,
-// close price 112, close_ts 128, seed 136, yes_total 144,
-// no_total 152, distributable 160, resolved_ts 168,
-// market_id 176, status 184, winning_side 185.
+// close price 112, created_ts 120, close_ts 128, seed 136,
+// yes_total 144, no_total 152, distributable 160,
+// resolved_ts 168, market_id 176, status 184, winning_side
+// 185, reserved 188: start price ts at 188, close price ts at
+// 196, both zero on markets created or resolved before price
+// timestamps existed.
 function decodeMarket(data) {
   if (!data || data.length < 220) return null;
   if (data.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
@@ -424,6 +494,7 @@ function decodeMarket(data) {
     tokenMint: new PublicKey(data.subarray(40, 72)),
     startPriceMicroUsd: d.getBigUint64(104, true),
     closePriceMicroUsd: Number(d.getBigUint64(112, true)),
+    createdTs: Number(d.getBigInt64(120, true)),
     closeTs: Number(d.getBigInt64(128, true)),
     seedBase: d.getBigUint64(136, true),
     yesTotal: d.getBigUint64(144, true),
@@ -433,6 +504,8 @@ function decodeMarket(data) {
     marketId: Number(d.getBigUint64(176, true)),
     status: data[184],
     winningSide: data[185],
+    startPriceTs: Number(d.getBigInt64(188, true)),
+    closePriceTs: Number(d.getBigInt64(196, true)),
   };
 }
 
@@ -477,7 +550,13 @@ function u64le(value) {
   return b;
 }
 
-function resolveIx(keeper, marketAddress, creatorAta, closePriceMicroUsd) {
+function i64le(value) {
+  const b = Buffer.alloc(8);
+  b.writeBigInt64LE(BigInt(value));
+  return b;
+}
+
+function resolveIx(keeper, marketAddress, creatorAta, closePriceMicroUsd, priceTs) {
   return new TransactionInstruction({
     programId: PROGRAM_ID,
     keys: [
@@ -489,7 +568,10 @@ function resolveIx(keeper, marketAddress, creatorAta, closePriceMicroUsd) {
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
       { pubkey: configPda(), isSigner: false, isWritable: true },
     ],
-    data: Buffer.concat([Buffer.from([4]), u64le(closePriceMicroUsd)]),
+    // Discriminant 4, close price u64, then price_ts i64
+    // appended after the original arg, same layout as the
+    // program Resolve instruction.
+    data: Buffer.concat([Buffer.from([4]), u64le(closePriceMicroUsd), i64le(priceTs)]),
   });
 }
 
@@ -605,10 +687,20 @@ async function settleMarket(connection, keeper, market, now, counts) {
   if (chain.status === 1 || chain.status === 2) {
     const chainStatus = chain.status === 1 ? 'resolved' : 'void';
     if (market.status !== chainStatus) {
-      log({ action: 'already settled on chain, syncing row', marketId: market.marketId, chainStatus, rowStatus: market.status });
+      log({ action: 'already settled on chain, syncing row', marketId: market.marketId, chainStatus, rowStatus: market.status, closeTs: chain.closeTs, startPriceTs: chain.startPriceTs, closePriceTs: chain.closePriceTs });
       if (!DRY_RUN) await syncSupabaseRow(keeper, market, chain);
     }
     await claimHouseSeed(connection, keeper, market, address, chain, counts);
+    return;
+  }
+
+  // Open on chain. The row list is built from recorded close
+  // times, so a row that runs ahead of the chain close is
+  // skipped until the leg actually closes. Chain close_ts is
+  // the boundary every check below uses.
+  if (now < chain.closeTs) {
+    log({ action: 'settle skipped', marketId: market.marketId, reason: 'chain close time not reached yet', closeTs: chain.closeTs, startPriceTs: chain.startPriceTs });
+    counts.skipped += 1;
     return;
   }
 
@@ -622,16 +714,35 @@ async function settleMarket(connection, keeper, market, now, counts) {
     return;
   }
 
-  const priceUsd = await fetchLivePriceUsd(market.coingeckoId);
+  // Close price from the chart window only. No point in
+  // [close, close + 300] yet means skip and retry next pass,
+  // never settle on a live price read after the window. The
+  // dead feed void still waits until more than 1 hour after
+  // close, so a CoinGecko outage or slow chart indexing
+  // never voids a leg that can still settle on its boundary
+  // point.
+  const closePoint = await fetchClosePrice(market.coingeckoId, chain.closeTs);
+  const priceUsd = closePoint ? closePoint.priceUsd : null;
+  const priceTs = closePoint ? closePoint.priceTs : null;
   const closePriceMicroUsd = priceUsd === null ? 0 : Math.round(priceUsd * 1e6);
-  if (priceUsd === null || closePriceMicroUsd <= 0) {
-    if (now > market.closeTs + DEAD_FEED_SECS) {
-      log({ action: 'voiding, dead price feed', marketId: market.marketId, coingeckoId: market.coingeckoId, closeTs: market.closeTs });
+  if (!closePoint || closePriceMicroUsd <= 0) {
+    if (now > chain.closeTs + DEAD_FEED_SECS) {
+      log({ action: 'voiding, dead price feed', marketId: market.marketId, coingeckoId: market.coingeckoId, closeTs: chain.closeTs, startPriceTs: chain.startPriceTs, reason: 'no chart point in close window more than 1 hour after close' });
       await voidMarket(connection, keeper, market, address, 'dead price feed', counts);
     } else {
-      log({ action: 'settle skipped', marketId: market.marketId, reason: 'no CoinGecko price yet, retrying next pass', coingeckoId: market.coingeckoId });
+      log({ action: 'settle skipped', marketId: market.marketId, reason: 'no CoinGecko chart point in close window yet, retrying next pass', coingeckoId: market.coingeckoId, closeTs: chain.closeTs, windowEndTs: chain.closeTs + CLOSE_PRICE_WINDOW_SECS, startPriceTs: chain.startPriceTs });
       counts.skipped += 1;
     }
+    return;
+  }
+
+  // The program also refuses a price time more than 60
+  // seconds ahead of the chain clock. A chart bucket can
+  // print before its timestamp arrives, so wait for the
+  // next pass instead of sending a resolve that must fail.
+  if (priceTs > now + 60) {
+    log({ action: 'settle skipped', marketId: market.marketId, reason: 'chart point time is ahead of the clock allowance, retrying next pass', closeTs: chain.closeTs, priceTs, startPriceTs: chain.startPriceTs });
+    counts.skipped += 1;
     return;
   }
 
@@ -641,6 +752,10 @@ async function settleMarket(connection, keeper, market, now, counts) {
       marketId: market.marketId,
       priceUsd,
       closePriceMicroUsd,
+      priceTs,
+      priceSource: closePoint.source,
+      closeTs: chain.closeTs,
+      startPriceTs: chain.startPriceTs,
       startPriceMicroUsd: Number(chain.startPriceMicroUsd),
       winningSide: closePriceMicroUsd > Number(chain.startPriceMicroUsd) ? 1 : 2,
       liquidityUsd,
@@ -663,7 +778,7 @@ async function settleMarket(connection, keeper, market, now, counts) {
     if (!ataInfo) {
       tx.add(createAssociatedTokenAccountInstruction(keeper.publicKey, creatorAta, chain.creator, USDC_MINT));
     }
-    tx.add(resolveIx(keeper, address, creatorAta, closePriceMicroUsd));
+    tx.add(resolveIx(keeper, address, creatorAta, closePriceMicroUsd, priceTs));
     const sig = await sendAndConfirmHttps(connection, tx, [keeper], `tier2 resolve ${market.marketId}`);
     const after = await readMarket(connection, market);
     if (!after.chain || after.chain.status !== 1) {
@@ -676,6 +791,11 @@ async function settleMarket(connection, keeper, market, now, counts) {
       marketId: market.marketId,
       priceUsd,
       closePriceMicroUsd,
+      priceTs,
+      priceSource: closePoint.source,
+      closeTs: after.chain.closeTs,
+      startPriceTs: after.chain.startPriceTs,
+      closePriceTs: after.chain.closePriceTs,
       winningSide: after.chain.winningSide,
       poolUsdc: Number(after.chain.yesTotal + after.chain.noTotal) / 1e6,
       signature: sig,
@@ -693,7 +813,7 @@ async function settleMarket(connection, keeper, market, now, counts) {
       await claimHouseSeed(connection, keeper, market, address, after.chain, counts);
       return;
     }
-    log({ action: 'resolve failed', marketId: market.marketId, priceUsd, error: String(e && e.message ? e.message : e) });
+    log({ action: 'resolve failed', marketId: market.marketId, priceUsd, priceTs, closeTs: chain.closeTs, startPriceTs: chain.startPriceTs, error: String(e && e.message ? e.message : e) });
     counts.failed += 1;
   }
 }

@@ -679,8 +679,14 @@ async function settledListHandler(req: any, res: any): Promise<void> {
 //   GET  /api/v1/prices          top 20 crypto + top 20 stocks
 //   GET  /api/v1/markets         Tier 1 markets, live odds
 //   GET  /api/v1/markets/{id}    one Tier 1 market
-//   GET  /api/v1/long-tail       Long Tail series legs, pools
-//   GET  /api/v1/long-tail/{id}  one series, or one leg by id
+//   GET  /api/v1/long-tail       Long Tail series legs, pools.
+//        Public visibility only: a series shows for 24 hours
+//        from its earliest leg creation, then it is gone
+//        from this API even if a leg is open or unclaimed.
+//        Legs carry createdTs, startPriceTs and
+//        closePriceTs from the market account where set.
+//   GET  /api/v1/long-tail/{id}  one series, or one leg by id,
+//        inside the same 24 hour public window
 //   GET  /api/v1/settled         settled Tier 1 results
 //   GET  /api/v1/booking/{code}  booking code slip, live odds
 //   POST /api/v1/long-tail/check token safety checks
@@ -1234,6 +1240,11 @@ const V1_T2_SELECT =
   'series_id,duration_secs';
 const V1_T2_HIDDEN = new Set(['7bYqEERuskuZghFRkEX4uo8wk6a3fwLUSvNtmC74Kuzo']);
 
+// Market account 220 bytes. Reserved starts at 188:
+// reserved[0..8] is start_price_ts i64, the exact timestamp
+// of the starting price, and reserved[8..16] is
+// close_price_ts i64, the exact timestamp of the settlement
+// price stamped at close. Zero on legacy markets.
 function v1DecodeTier2(data: Buffer | null): any | null {
   if (!data || data.length < 220) return null;
   if (data.subarray(0, 7).toString('utf8') !== 'AGT2MKT') return null;
@@ -1243,6 +1254,8 @@ function v1DecodeTier2(data: Buffer | null): any | null {
     closePriceUsd: u64(112) / 1e6,
     createdTs: Number(data.readBigInt64LE(120)),
     closeTs: Number(data.readBigInt64LE(128)),
+    startPriceTs: Number(data.readBigInt64LE(188)),
+    closePriceTs: Number(data.readBigInt64LE(196)),
     yesPoolUsdc: u64(144) / 1e6,
     noPoolUsdc: u64(152) / 1e6,
     marketId: u64(176),
@@ -1256,15 +1269,55 @@ function v1DurationLabel(secs: number | null): string | null {
   return found ? found.label : null;
 }
 
+const V1_T2_PUBLIC_VISIBILITY_SECS = 24 * 3600;
+
 async function v1LongTailRows(): Promise<any[]> {
   const now = Math.floor(Date.now() / 1000);
-  const [live, recent] = await Promise.all([
+  const visibilityStartIso = new Date(
+    (now - V1_T2_PUBLIC_VISIBILITY_SECS) * 1000,
+  ).toISOString();
+  // Candidates are a superset of the public set: open legs,
+  // legs closed in the last 7 days, and anything recorded
+  // inside the visibility window (a leg voided early, before
+  // its close time). The 24 hour rule runs after shaping,
+  // on the earliest leg creation in each series.
+  const [live, recent, recorded] = await Promise.all([
     sb(`user_markets?status=eq.open&close_ts=gt.${now}&select=${V1_T2_SELECT}&order=close_ts.asc&limit=200`),
     sb(`user_markets?close_ts=lte.${now}&close_ts=gt.${now - 7 * 24 * 3600}&select=${V1_T2_SELECT}&order=close_ts.desc&limit=200`),
+    sb(`user_markets?created_at=gte.${encodeURIComponent(visibilityStartIso)}&select=${V1_T2_SELECT}&order=created_at.desc&limit=1000`),
   ]);
-  const rows = [...(Array.isArray(live) ? live : []), ...(Array.isArray(recent) ? recent : [])]
-    .filter((row: any) => !V1_T2_HIDDEN.has(row.market_address));
+  const seen = new Set<string>();
+  const rows: any[] = [];
+  for (const row of [
+    ...(Array.isArray(live) ? live : []),
+    ...(Array.isArray(recent) ? recent : []),
+    ...(Array.isArray(recorded) ? recorded : []),
+  ]) {
+    if (!row?.market_address || V1_T2_HIDDEN.has(row.market_address)) continue;
+    if (seen.has(row.market_address)) continue;
+    seen.add(row.market_address);
+    rows.push(row);
+  }
   return rows;
+}
+
+// Public visibility: a series shows only for 24 hours from
+// its earliest leg creation (chain createdTs, falling back
+// to the recorded created_at in the shaped leg). After that
+// every leg is gone from the public API, open or closed,
+// claimed or not. Closed legs inside the window stay.
+function v1VisibleLongTailLegs(legs: any[], now: number): any[] {
+  const earliestBySeries = new Map<string, number>();
+  for (const leg of legs) {
+    if (leg.createdTs === null || leg.createdTs === undefined) continue;
+    const key = leg.seriesId || `legacy:${leg.address}`;
+    const known = earliestBySeries.get(key);
+    if (known === undefined || leg.createdTs < known) earliestBySeries.set(key, leg.createdTs);
+  }
+  return legs.filter((leg) => {
+    const earliest = earliestBySeries.get(leg.seriesId || `legacy:${leg.address}`);
+    return earliest !== undefined && now < earliest + V1_T2_PUBLIC_VISIBILITY_SECS;
+  });
 }
 
 async function v1ShapeLongTail(rows: any[]): Promise<any[]> {
@@ -1308,8 +1361,15 @@ async function v1ShapeLongTail(rows: any[]): Promise<any[]> {
       startPriceUsd: row.threshold_usd === null ? null : Number(row.threshold_usd),
       priceUsd: typeof live?.usd === 'number' && live.usd > 0 ? live.usd : null,
       priceUpdatedAt: typeof live?.last_updated_at === 'number' ? live.last_updated_at : null,
-      closeTs: Number(row.close_ts),
+      closeTs: chain ? chain.closeTs : Number(row.close_ts),
       createdAt: row.created_at || null,
+      createdTs: chain && chain.createdTs > 0
+        ? chain.createdTs
+        : row.created_at
+          ? Math.floor(Date.parse(row.created_at) / 1000)
+          : null,
+      startPriceTs: chain && chain.startPriceTs > 0 ? chain.startPriceTs : null,
+      closePriceTs: chain && chain.closePriceTs > 0 ? chain.closePriceTs : null,
       status: chain ? v1StatusName(chain.status) : row.status,
       winningSide: chain && chain.status === 1
         ? (chain.winningSide === 1 ? 'yes' : 'no')
@@ -1343,6 +1403,10 @@ function v1GroupSeries(legs: any[]): any[] {
     const first = group[0];
     const order = (leg: any) => V1_DURATIONS.findIndex((d) => d.seconds === leg.durationSecs);
     const sorted = [...group].sort((a, b) => order(a) - order(b));
+    const createdValues = group
+      .map((leg) => leg.createdTs)
+      .filter((ts) => typeof ts === 'number' && ts > 0);
+    const createdTs = createdValues.length ? Math.min(...createdValues) : null;
     return {
       seriesId: first.seriesId,
       mint: first.mint,
@@ -1352,7 +1416,12 @@ function v1GroupSeries(legs: any[]): any[] {
       image: first.image,
       creator: first.creator,
       startPriceUsd: first.startPriceUsd,
+      startPriceTs: first.startPriceTs ?? null,
       priceUsd: first.priceUsd,
+      createdTs,
+      visibleUntilTs: createdTs === null
+        ? null
+        : createdTs + V1_T2_PUBLIC_VISIBILITY_SECS,
       legs: sorted,
       key,
     };
@@ -1458,7 +1527,7 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
         'GET /api/v1/prices',
         'GET /api/v1/markets?asset_class=stocks|crypto&asset=NVDA&duration=30m|1h|4h|1d',
         'GET /api/v1/markets/{id}',
-        'GET /api/v1/long-tail?status=open|closed',
+        'GET /api/v1/long-tail?status=open|closed (public for 24 hours from series creation, legs carry createdTs, startPriceTs, closePriceTs)',
         'GET /api/v1/long-tail/{seriesId or leg id}',
         'GET /api/v1/settled',
         'GET /api/v1/booking/{code}',
@@ -1624,8 +1693,11 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
       }
       const cacheKey = `v1:long-tail:${status || ''}`;
       if (v1Cached(res, cacheKey, 15_000)) return;
-      const legs = await v1ShapeLongTail(await v1LongTailRows());
       const now = Math.floor(Date.now() / 1000);
+      const legs = v1VisibleLongTailLegs(
+        await v1ShapeLongTail(await v1LongTailRows()),
+        now,
+      );
       const filtered = legs.filter((leg) =>
         !status || (status === 'open'
           ? leg.status === 'open' && leg.closeTs > now
@@ -1634,14 +1706,17 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
         ok: true,
         count: filtered.length,
         series: v1GroupSeries(filtered),
-        data: 'Data by CoinGecko API. Share cent prices move until each leg closes, the payout is never a fixed amount.',
+        data: 'Data by CoinGecko API. A series is public for 24 hours from its earliest leg creation, then it leaves this API even if a leg is open or unclaimed, claims stay in the profile. Legs close at UTC calendar boundaries for their nominal duration and carry createdTs, startPriceTs and closePriceTs. Share cent prices move until each leg closes, the payout is never a fixed amount.',
       });
       return;
     }
 
     if (segments[0] === 'long-tail' && segments.length === 2 && req.method === 'GET') {
       const wanted = segments[1];
-      const legs = await v1ShapeLongTail(await v1LongTailRows());
+      const legs = v1VisibleLongTailLegs(
+        await v1ShapeLongTail(await v1LongTailRows()),
+        Math.floor(Date.now() / 1000),
+      );
       const series = v1GroupSeries(legs).find((s) =>
         s.seriesId === wanted || s.legs.some((leg: any) => String(leg.id) === wanted));
       if (!series) {

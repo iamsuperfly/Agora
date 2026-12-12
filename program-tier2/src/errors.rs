@@ -1,6 +1,6 @@
 //! Error codes for the Agora Tier 2 pool market program.
 //!
-//! Numbered errors, codes 0-31. The numbering is kept stable so
+//! Numbered errors, codes 0-33. The numbering is kept stable so
 //! clients can match on the codes, same convention as the Tier 1
 //! program.
 
@@ -93,6 +93,14 @@ pub enum Tier2Error {
     /// Sell stake is more than the position holds on that
     /// side.
     InsufficientPosition = 31,
+    /// Start price time is outside the window around the
+    /// creation chain clock: more than 300 seconds old or
+    /// more than 60 seconds ahead.
+    InvalidStartPriceTs = 32,
+    /// Close price time is before close, more than 300
+    /// seconds after close, or more than 60 seconds ahead
+    /// of the chain clock.
+    InvalidClosePriceTs = 33,
 }
 
 impl From<Tier2Error> for ProgramError {
