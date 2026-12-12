@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { AGORA_LOGO_URL } from './lib/logo';
 
 // Agora docs, 12 Dec 2026. One clean page at /docs, Gloam style:
@@ -32,6 +32,64 @@ const ENDPOINTS: Array<[string, string]> = [
   ['GET /api/v1/booking/{code}', 'A booking code slip: locked odds, live odds, finished legs marked with their result.'],
   ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks series creation runs.'],
 ];
+
+// Public dev key, the same one published in the README for trying
+// the API straight away. It is read only and rate limited like any
+// other key, so embedding it here lets anyone test from the browser
+// with one tap. Personal keys stay in headers, never in a URL.
+const PUBLIC_DEV_KEY =
+  'agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM';
+
+const TRY_CALLS: Array<[string, string]> = [
+  ['Prices', '/api/v1/prices'],
+  ['Stock markets', '/api/v1/markets?asset_class=stocks&duration=30m'],
+  ['Long Tail', '/api/v1/long-tail?status=open'],
+  ['Settled', '/api/v1/settled'],
+];
+
+function TryIt() {
+  const [active, setActive] = useState('');
+  const [output, setOutput] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function run(label: string, path: string) {
+    setActive(label);
+    setLoading(true);
+    setOutput('');
+    try {
+      const res = await fetch(path, { headers: { 'X-Agora-Key': PUBLIC_DEV_KEY } });
+      const body = await res.json();
+      const text = JSON.stringify(body, null, 2);
+      setOutput(
+        `GET ${path}\nStatus ${res.status}\n\n` +
+          (text.length > 4000 ? text.slice(0, 4000) + '\n... trimmed, the full reply is longer' : text),
+      );
+    } catch {
+      setOutput(`GET ${path}\nThe call did not go through. Check your connection and tap again.`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="docs-try">
+      <div className="docs-try-buttons">
+        {TRY_CALLS.map(([label, path]) => (
+          <button
+            key={label}
+            type="button"
+            className={active === label ? 'active' : ''}
+            disabled={loading}
+            onClick={() => run(label, path)}
+          >
+            {loading && active === label ? 'Loading' : `Try ${label.toLowerCase()}`}
+          </button>
+        ))}
+      </div>
+      {output && <pre className="docs-try-output">{output}</pre>}
+    </div>
+  );
+}
 
 export default function Docs() {
   useEffect(() => {
@@ -246,6 +304,12 @@ Time: <unix seconds>`}</pre>
               The reply carries your <code>apiKey</code>. A public dev key is in the GitHub README for
               trying the API straight away, rate limited like any other key.
             </p>
+            <h3>Try it in your browser</h3>
+            <p>
+              These buttons call the live API with the public dev key sent in the header, the same way
+              your own code would. Tap one and the reply shows here.
+            </p>
+            <TryIt />
             <h3>Rate limits</h3>
             <p>
               120 requests a minute per key, and 10 a minute on <code>POST /api/v1/long-tail/check</code>{' '}
@@ -366,7 +430,7 @@ print(res.json())`}</pre>
               <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
             </div>
             <nav className="footer-dev" aria-label="Developers">
-              <a href="/docs">Agora for developers</a>
+              <a href="/docs">Agora docs</a>
               <a href="/docs#api">Get an API key</a>
             </nav>
           </div>

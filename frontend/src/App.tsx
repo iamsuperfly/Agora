@@ -4647,7 +4647,7 @@ export default function App() {
               <span>Built by <a href="https://x.com/iamsuperflly" target="_blank" rel="noopener">Superfly</a>.</span>
             </div>
             <nav className="footer-dev" aria-label="Developers">
-              <a href="/docs">Agora for developers</a>
+              <a href="/docs">Agora docs</a>
               <a href="/docs#api">Get an API key</a>
             </nav>
           </div>
