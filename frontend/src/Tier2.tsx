@@ -202,19 +202,41 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const liveRows = listings.filter(
     (row) => statusOf(row) === 0 && closeTsOf(row) > nowSecs,
   );
-  // Closed markets show for a day after close, then leave
-  // the list, unless the connected wallet still has an
-  // unclaimed claim on the market: then it stays for that
-  // wallet until they claim, so winnings are never stranded
-  // behind a hidden row. A market still waiting for
-  // settlement keeps showing to a bettor with an unclaimed
-  // position for the same reason. The API still returns 7
-  // days of closed markets, creator fee history reads that
-  // window, this filter is display only.
-  const CLOSED_SHOW_SECS = 24 * 3600;
+  // A series stays listed for 24 hours from creation, which
+  // is when its longest leg ends. Closed legs show inside
+  // that window, then the whole series leaves the closed
+  // list, unless the connected wallet still has an unclaimed
+  // claim on the market: then it stays for that wallet until
+  // they claim, so winnings are never stranded behind a
+  // hidden row. A market still waiting for settlement keeps
+  // showing to a bettor with an unclaimed position for the
+  // same reason. The API still returns 7 days of closed
+  // markets, My Long Tail creator fee history reads that
+  // window separately, this filter is display only.
+  const SERIES_SHOW_SECS = 24 * 3600;
+  const createdTsOf = (row: Tier2MarketListing): number => {
+    const chain = chainMarkets[row.address];
+    if (chain && chain.createdTs > 0) return chain.createdTs;
+    if (row.createdAt) {
+      const parsed = Math.floor(Date.parse(row.createdAt) / 1000);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    if (row.durationSecs) return closeTsOf(row) - row.durationSecs;
+    return closeTsOf(row);
+  };
+  // Series creation is the earliest leg creation in the
+  // group, a legacy market stands on its own creation.
+  const seriesCreatedTs = new Map<string, number>();
+  for (const row of listings) {
+    const key = row.seriesId || row.address;
+    const created = createdTsOf(row);
+    const known = seriesCreatedTs.get(key);
+    if (known === undefined || created < known) seriesCreatedTs.set(key, created);
+  }
   const closedRows = listings.filter((row) => {
     if (statusOf(row) === 0 && closeTsOf(row) > nowSecs) return false;
-    if (nowSecs - closeTsOf(row) <= CLOSED_SHOW_SECS) return true;
+    const seriesCreated = seriesCreatedTs.get(row.seriesId || row.address) ?? createdTsOf(row);
+    if (nowSecs <= seriesCreated + SERIES_SHOW_SECS) return true;
     if (!publicKey) return false;
     const chain = chainMarkets[row.address];
     const position = positions[row.address];

@@ -566,6 +566,7 @@ export interface Tier2MarketListing {
   status: number;
   winningSide: number;
   closePriceUsd: number | null;
+  createdAt: string | null;
   seriesId: string | null;
   durationSecs: number | null;
 }
@@ -599,6 +600,7 @@ export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
     status: normalizeStatus(row.status),
     winningSide: Number(row.winningSide ?? 0),
     closePriceUsd: typeof row.closePriceUsd === 'number' ? row.closePriceUsd : null,
+    createdAt: typeof row.createdAt === 'string' && row.createdAt ? row.createdAt : null,
     seriesId: typeof row.seriesId === 'string' && row.seriesId ? row.seriesId : null,
     durationSecs: typeof row.durationSecs === 'number' && row.durationSecs > 0
       ? row.durationSecs

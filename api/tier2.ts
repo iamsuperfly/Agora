@@ -34,8 +34,9 @@ import {
 // GET /api/tier2?action=markets: live markets (open, close in
 // the future) and recently closed ones (closed in the last 7
 // days) from Supabase user_markets, newest close first. The
-// site shows a closed market for a day after close, then
-// only to a wallet with an unclaimed claim on it, and creator
+// site shows a series for 24 hours from creation, then a
+// closed leg only to a wallet with an unclaimed claim on
+// it, and creator
 // fee history reads the same 7 day window, so the data stays
 // complete here and the display rule lives in the site. Pool
 // totals and live price are read from chain and CoinGecko by
