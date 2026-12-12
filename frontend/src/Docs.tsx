@@ -130,8 +130,7 @@ export default function Docs() {
             </p>
             <p>
               The twenty stocks and twenty crypto come straight from CoinGecko every day, ranked by
-              market cap, with no hardcoded list. If an asset drops out of the top 20, its market drops
-              with it, and the asset that replaces it gets a market. Markets open automatically at four
+              market cap, with no hardcoded list. If an asset drops out of the top 20, the asset that replaces it gets a market. A dropped asset rides along briefly so markets already open can settle cleanly. Markets open automatically at four
               durations, 30m, 1h, 4h and 1d: will the price close above the price it started at, Yes or No.
             </p>
             <p>
@@ -178,15 +177,13 @@ export default function Docs() {
             <ul>
               <li>Single max stake 20 USDC, multi max stake 50 USDC, payout cap 1000 USDC per slip.</li>
               <li>A slip holds at most 7 picks in the app, because 8 or more legs cannot fit in one Solana transaction.</li>
-              <li>Aggregate cap 1500 USDC per asset per side, summed across all four open durations. A side stops being pickable at 95 percent full.</li>
+              <li>Aggregate cap 1500 USDC of promised payout per asset per side, summed across all four open durations. It is a liability cap, not a stake cap. A side stops being pickable at 95 percent full.</li>
               <li>Global book cap: total promised payout across every open bet is capped at 70 percent of the house pool balance, read live from the pool account, with the percent held in config. A bet that would pass the cap is refused, so total promises can never outgrow the pool.</li>
             </ul>
-            <p>All limits live in the config account on chain and can change without a redeploy.</p>
+            <p>The stake, payout, aggregate and book cap limits live in the config account on chain and can change without a redeploy. The 7 pick slip limit is an app limit.</p>
             <h3>Cash out</h3>
             <p>
-              Cash out any open bet early, single or multi, for up to 0.95x your stake. The payout
-              follows the live price: you get the full 0.95x when the price has not moved against you,
-              and less when it has. The price must be fresh, and every market row shows the age of the
+              Cash out any open bet early. A single, or a multi with no leg won yet, pays up to 0.95x your stake. The payout follows the live price: you get the full 0.95x when the price has not moved against you, and less when it has. A multi with legs already won can pay more, up to 0.95x stake times the won legs combined odds. The price must be fresh, and every market row shows the age of the
               price behind it, green when fresh, red when stale.
             </p>
           </section>
@@ -366,7 +363,7 @@ print(res.json())`}</pre>
             </div>
             <h3>Caps</h3>
             <ul>
-              <li>Tier 1: payout cap 1000 USDC per slip, single 20 USDC, multi 50 USDC, aggregate 1500 USDC per asset per side, global book cap 70 percent of the live house pool balance.</li>
+              <li>Tier 1: payout cap 1000 USDC per slip, single 20 USDC, multi 50 USDC, aggregate promised payout 1500 USDC per asset per side, global book cap 70 percent of the live house pool balance.</li>
               <li>Long Tail: bets 1 to 50 USDC, outstanding house seed capped at a percent of seed capital in config, 2 percent pool fee split 1.5 percent Agora and 0.5 percent creator.</li>
               <li>Seed per leg and creation fee are read live from the Long Tail config, never hardcoded.</li>
             </ul>

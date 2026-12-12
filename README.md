@@ -49,7 +49,7 @@ Prediction markets today list what the platform chooses. Short crypto markets ex
 
 Agora is built differently. It is a betting slip for prices.
 
-Every day, the top 20 crypto and top 20 stocks come straight from CoinGecko. No hardcoded list. If a coin drops out, its market drops with it. Markets open automatically, 30 minutes to 1 day: will it close above the price it started at, Yes or No.
+Every day, the top 20 crypto and top 20 stocks come straight from CoinGecko. No hardcoded list. If a coin drops out, its replacement gets a market and the dropped asset rides along briefly so open markets settle cleanly. Markets open automatically, 30 minutes to 1 day: will it close above the price it started at, Yes or No.
 
 1. **Tap Yes or No.** The pick goes on your slip, odds fixed when you bet, payout is stake times odds, capped at 1000 USDC.
 2. **Place the slip.** One pick is a single, two or more is a multi. Build the slip without a wallet, connect one only to place. Cash out early if you change your mind.
@@ -94,7 +94,7 @@ If the close price cannot be fetched, the market stays open until the grace peri
 | **Chain** | Solana Devnet |
 | **Verified** | Not Explorer verified yet. A verification upload was done on chain 8 Dec 2026 for an earlier build, and the program has been upgraded since, so the upload does not cover the build now live. This README does not claim the Explorer Verified badge. |
 | **Config** | `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits live on chain, changeable without a redeploy |
-| **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, funded with 10,000 USDC on 10 Dec 2026 |
+| **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, topped up by 10,000 USDC on 11 Dec 2026 |
 | **Source** | `program/src/lib.rs` |
 | **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so Tier 1 stays untouched |
 | **Tests** | Tier 1 program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 22 passed, 0 failed |
@@ -104,10 +104,10 @@ If the close price cannot be fetched, the market stays open until the grace peri
 ## Market model
 
 - **40 assets**, the top 20 crypto by market cap plus the top 20 stocks by tokenized market cap, from CoinGecko. Stablecoins, wrapped tokens and staked tokens are filtered out of the crypto list.
-- **The list locks once a day**, per Lagos day, in Supabase. If a coin drops out and another comes in, the new one gets a market and the old one does not, no code change, no redeploy. The 24 hour period is only the list lock, not market duration.
+- **The list locks once a day**, per Lagos day, in Supabase. If a coin drops out and another comes in, the new one gets a market, no code change, no redeploy. The dropped asset rides along briefly so markets already open can settle cleanly. The 24 hour period is only the list lock, not market duration.
 - **4 durations per asset**, 30m, 1h, 4h and 1d. All 160 markets are live on chain.
 - **Question**, will the asset close above the live price it started at in this duration? Price strictly above the opening price means Yes wins, otherwise No wins.
-- **Limits**, from the config account on chain: payout cap 1000 USDC per slip, single max stake 20 USDC, multi max stake 50 USDC, multi up to 12 legs in the program. The frontend caps a slip at 7 picks, because 8 or more legs cannot fit in one Solana transaction. Aggregate cap 1500 USDC per asset per side, summed across all four open durations of that asset. On top of that, a global book cap: total promised payout across every open bet and slip is capped at 70 percent of the house pool balance, read live from the pool account, with the percent stored in the config account. A bet that would pass the cap is refused, so total promises can never outgrow the pool. The frontend makes a side unpickable once it is 95 percent full, 1425 USDC at the 1500 cap, with the plain text "Too many bets already on Yes for SOL". No owed or left USDC numbers are shown.
+- **Limits**, from the config account on chain: payout cap 1000 USDC per slip, single max stake 20 USDC, multi max stake 50 USDC, multi up to 12 legs in the program. The frontend caps a slip at 7 picks, because 8 or more legs cannot fit in one Solana transaction. Aggregate cap 1500 USDC of promised payout per asset per side, summed across all four open durations of that asset. It caps liability owed, not stakes taken. On top of that, a global book cap: total promised payout across every open bet and slip is capped at 70 percent of the house pool balance, read live from the pool account, with the percent stored in the config account. A bet that would pass the cap is refused, so total promises can never outgrow the pool. The frontend makes a side unpickable once it is 95 percent full, 1425 USDC at the 1500 cap, with the plain text "Too many bets already on Yes for SOL". No owed or left USDC numbers are shown.
 
 ---
 
@@ -136,7 +136,7 @@ Everything is a slip. There is no single vs multi split.
 
 ## Cash out
 
-Cash out any open bet early, single or multi, for up to 0.95x your stake. The payout is stake times locked odds divided by current odds times 0.95, capped at 0.95x stake, so you get the full 0.95x when the price has not moved against you, and less when it has.
+Cash out any open bet early. A single, or a multi with no leg won yet, pays up to 0.95x your stake: stake times locked odds divided by current odds times 0.95, capped at 0.95x stake, so you get the full 0.95x when the price has not moved against you, and less when it has. A multi with legs already won can pay more, up to 0.95x stake times the won legs combined odds.
 
 The price must be fresh. The program requires the price to be at most 300 seconds old. Before a cash out, the site refreshes the live price first, and if the price is older than 120 seconds it asks the keeper to post a fresh CoinGecko price, then proceeds. If the refresh fails, cash out says so in plain words and you try again.
 
@@ -369,7 +369,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
-| Demo video | Not recorded yet, maximum 3 minutes, to be added before submission |
+| Demo video | Recorded, 2 minutes 30 seconds, link to be added before submission |
 | Submission | Long Tail, Consumer Apps track, deadline 15 Dec 2026 23:59 UTC |
 
 ---
