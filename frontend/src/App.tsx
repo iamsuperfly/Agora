@@ -82,6 +82,7 @@ import { AGORA_LOGO_URL } from './lib/logo';
 import { pollWhileVisible } from './lib/polling';
 import Tier2 from './Tier2';
 import CreatorMarkets from './CreatorMarkets';
+import LongTailPositions from './LongTailPositions';
 import {
   fetchMyBets,
   fetchMyMultiBets,
@@ -4002,6 +4003,7 @@ export default function App() {
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         {profileSection}
+        <LongTailPositions connection={connection} publicKey={publicKey} sendTransaction={sendTransaction} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
         <CreatorMarkets publicKey={publicKey} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
         {myBetsSection}
         {bottomNav}
