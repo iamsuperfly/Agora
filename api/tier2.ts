@@ -1072,7 +1072,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
         keys: [
           { pubkey: creatorKey, isSigner: true, isWritable: true },
           { pubkey: houseKey, isSigner: false, isWritable: true },
-          { pubkey: config, isSigner: false, isWritable: false },
+          { pubkey: config, isSigner: false, isWritable: true },
           { pubkey: leg.market, isSigner: false, isWritable: true },
           { pubkey: vault, isSigner: false, isWritable: true },
           { pubkey: housePosition, isSigner: false, isWritable: true },
