@@ -22,7 +22,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without registration.
-import { apiUrl } from './api';
+import { apiFetch } from './api';
 import type { BetAuth, ServerAuth } from './mybets';
 
 export interface Profile {
@@ -114,11 +114,18 @@ export async function updateUsername(
 async function callAuth(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(apiUrl('/api/auth'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await apiFetch(
+      '/api/auth',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      12_000,
+      // Reading the profile is safe to retry once. Register
+      // and username writes only get the timeout.
+      { retry: body.action === 'profile' },
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -189,11 +196,15 @@ export async function signOut(session?: Session | null): Promise<void> {
   if (typeof window === 'undefined') return;
   if (session?.token) {
     try {
-      await fetch(apiUrl('/api/auth'), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'signout', wallet: session.wallet, token: session.token }),
-      });
+      await apiFetch(
+        '/api/auth',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'signout', wallet: session.wallet, token: session.token }),
+        },
+        8_000,
+      );
     } catch {
       // The token is cleared locally below either way.
     }

@@ -23,6 +23,7 @@ import {
   formatTier2DurationLabel,
   tier2ClaimIx,
   tier2ClaimableUsdc,
+  tier2CloseBoundaryPhrase,
   tier2EnsureUsdcAtaIx,
   tier2FetchProfileMarkets,
   tier2MarketStateFromListing,
@@ -289,10 +290,10 @@ export default function LongTailPositions({
     const noStake = Number(position.noAmount) / 1_000_000;
     const live = market.status === 0 && market.closeTs > nowSecs;
     const claimable = tier2ClaimableUsdc(market, position);
-    const duration = formatTier2DurationLabel(
+    const durationSecs =
       listing.durationSecs ??
-        tier2NominalDurationSecs(market.createdTs, market.closeTs),
-    );
+      tier2NominalDurationSecs(market.createdTs, market.closeTs);
+    const duration = formatTier2DurationLabel(durationSecs);
     const startPriceTs = market.startPriceTs ?? listing.startPriceTs;
     const closePriceTs = market.closePriceTs ?? listing.closePriceTs;
     const payoutIfClosedNow = (stake: number, sidePool: number) =>
@@ -328,7 +329,8 @@ export default function LongTailPositions({
             ? `${tier2SharesHeld(noStake, noPool, pool).toFixed(2)} No shares, ${formatUsdc(noStake)} USDC staked`
             : ''}
           {' · '}Yes pool {formatUsdc(yesPool)} USDC, No pool {formatUsdc(noPool)} USDC
-          {' · '}closes {formatTs(market.closeTs)} at the UTC calendar boundary
+          {' · '}{live ? 'closes' : 'closed'} {formatTs(market.closeTs)}
+          {tier2CloseBoundaryPhrase(market.closeTs, durationSecs)}
           {startPriceTs ? `, start price stamped ${formatTs(startPriceTs)}` : ''}
           {closePriceTs ? `, settlement price stamped ${formatTs(closePriceTs)}` : ''}
         </span>

@@ -197,12 +197,36 @@ type FoundBet = {
 // return the bets this wallet placed there. Market and position
 // reads run six at a time, so a full scan does not take a minute.
 // Agora has one keeper creator, so only that creator is checked.
+// Batched account reads in chunks of 100, the getMultipleAccounts
+// limit, chunks in parallel. A failed chunk reads as all null
+// instead of failing the whole scan, same contract the old
+// one-by-one reads had per account.
+async function fetchAccountsChunked(
+  addresses: import('@solana/web3.js').PublicKey[],
+): Promise<({ data: Uint8Array } | null)[]> {
+  const chunks: import('@solana/web3.js').PublicKey[][] = [];
+  for (let i = 0; i < addresses.length; i += 100) {
+    chunks.push(addresses.slice(i, i + 100));
+  }
+  const parts = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        return await fetchAccountsBatched(chunk);
+      } catch {
+        return chunk.map(() => null);
+      }
+    }),
+  );
+  return parts.flat();
+}
+
 async function scanSeriesBets(
   conn: ReturnType<typeof makeConnection>,
   wallet: import('@solana/web3.js').PublicKey,
   def: { label: string; seconds: number; baseId: number },
   count: number,
 ): Promise<FoundBet[]> {
+  void conn;
   const nowSecs = Math.floor(Date.now() / 1000);
   const epoch = Math.floor(nowSecs / def.seconds);
   const ids: { id: bigint; creator: import('@solana/web3.js').PublicKey }[] = [];
@@ -211,51 +235,77 @@ async function scanSeriesBets(
       ids.push({ id: BigInt(def.baseId + epoch - offset), creator });
     }
   }
+  // Batched reads, 12 Dec 2026. The old scan read every market
+  // and position one by one, six at a time, each read trying
+  // the proxy then the public RPC with an 8 second timeout per
+  // endpoint. The once-per-session repair scan walks about 900
+  // markets, so in a wallet in-app browser it ran for minutes,
+  // My bets sat on Loading, and every other profile read queued
+  // behind it. Markets now read in getMultipleAccounts chunks,
+  // and positions only for markets that exist.
+  const marketAddrs: (import('@solana/web3.js').PublicKey | null)[] = ids.map(
+    ({ id, creator }) => {
+      try {
+        return marketPda(creator, id)[0];
+      } catch {
+        return null;
+      }
+    },
+  );
+  const readable = marketAddrs.filter(
+    (a): a is import('@solana/web3.js').PublicKey => a !== null,
+  );
+  const marketInfos = await fetchAccountsChunked(readable);
+  const infoByAddr = new Map<string, { data: Uint8Array } | null>();
+  readable.forEach((addr, i) => infoByAddr.set(addr.toBase58(), marketInfos[i] ?? null));
+
+  const candidates: {
+    id: bigint;
+    addr: import('@solana/web3.js').PublicKey;
+    market: ReturnType<typeof decodeMarket>;
+    positionAddress: import('@solana/web3.js').PublicKey;
+  }[] = [];
+  ids.forEach(({ id }, i) => {
+    const addr = marketAddrs[i];
+    if (!addr) return;
+    const info = infoByAddr.get(addr.toBase58());
+    if (!info) return;
+    let decoded;
+    try {
+      decoded = decodeMarket(addr, info.data);
+    } catch {
+      return;
+    }
+    try {
+      const [positionAddress] = positionPda(addr, wallet);
+      candidates.push({ id, addr, market: decoded, positionAddress });
+    } catch {
+      // No position address, no bet to find here.
+    }
+  });
+
+  const positionInfos = await fetchAccountsChunked(
+    candidates.map((c) => c.positionAddress),
+  );
   const found: FoundBet[] = [];
-  for (let start = 0; start < ids.length; start += 6) {
-    const batch = await Promise.all(
-      ids.slice(start, start + 6).map(async ({ id, creator }) => {
-        let addr;
-        try {
-          [addr] = marketPda(creator, id);
-        } catch {
-          return null;
-        }
-        let info;
-        try {
-          info = await fetchAccountInfoWithRetry(conn, addr, 1);
-        } catch {
-          return null;
-        }
-        if (!info) return null;
-        let decoded;
-        try {
-          decoded = decodeMarket(addr, info.data);
-        } catch {
-          return null;
-        }
-        let posAddr;
-        let posInfo;
-        try {
-          [posAddr] = positionPda(addr, wallet);
-          posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
-        } catch {
-          return null;
-        }
-        if (!posInfo) return null;
-        const pos = decodePosition(posInfo.data);
-        if (pos.amountYes + pos.amountNo === 0n) return null;
-        return {
-          marketId: Number(id),
-          address: addr,
-          market: decoded,
-          position: pos,
-          positionAddress: posAddr,
-        };
-      }),
-    );
-    for (const item of batch) if (item) found.push(item);
-  }
+  candidates.forEach((candidate, i) => {
+    const posInfo = positionInfos[i];
+    if (!posInfo) return;
+    let pos;
+    try {
+      pos = decodePosition(posInfo.data);
+    } catch {
+      return;
+    }
+    if (pos.amountYes + pos.amountNo === 0n) return;
+    found.push({
+      marketId: Number(candidate.id),
+      address: candidate.addr,
+      market: candidate.market,
+      position: pos,
+      positionAddress: candidate.positionAddress,
+    });
+  });
   return found;
 }
 
@@ -1188,14 +1238,22 @@ export default function App() {
     }
     let cancelled = false;
     setWalletUsdcKnown(false);
-    void (async () => {
+    // Retry until a balance lands, then keep it fresh on the
+    // same 30 second rhythm as My bets. One read on connect
+    // used to decide the card forever: a stalled or failed
+    // read in a wallet in-app browser left a dash on a wallet
+    // holding real USDC, 12 Dec 2026.
+    const readBalance = async () => {
       const balance = await fetchWalletUsdcBalance(connection, publicKey);
       if (cancelled) return;
       if (balance !== null) setWalletUsdc(balance);
       setWalletUsdcKnown(true);
-    })();
+    };
+    void readBalance();
+    const t = pollWhileVisible(() => void readBalance(), 30_000);
     return () => {
       cancelled = true;
+      t();
     };
   }, [publicKey]);
 
@@ -1307,19 +1365,29 @@ export default function App() {
       // Enrich every saved row with the live market and position.
       // Settled and claimed rows need no chain read.
       const enriched: { row: BetRow; market: ReturnType<typeof decodeMarket>; position: ReturnType<typeof decodePosition> }[] = [];
-      for (const row of rowsToEnrich) {
-        const addr = new PublicKey(row.market_address);
+      // Markets and positions in batched reads, not two
+      // sequential reads per row: a wallet with many saved
+      // bets waited on every read in turn before My bets
+      // showed anything, 12 Dec 2026.
+      const rowAddrs = rowsToEnrich.map((row) => new PublicKey(row.market_address));
+      const rowPosAddrs = rowAddrs.map((addr) => positionPda(addr, publicKey)[0]);
+      const [marketInfos, positionInfos] = await Promise.all([
+        fetchAccountsChunked(rowAddrs),
+        fetchAccountsChunked(rowPosAddrs),
+      ]);
+      for (let rowIndex = 0; rowIndex < rowsToEnrich.length; rowIndex += 1) {
+        const row = rowsToEnrich[rowIndex];
+        const addr = rowAddrs[rowIndex];
         let decoded: ReturnType<typeof decodeMarket> | null = null;
         let pos: ReturnType<typeof decodePosition> | null = null;
         try {
-          const info = await fetchAccountInfoWithRetry(conn, addr, 1);
+          const info = marketInfos[rowIndex];
           if (info) decoded = decodeMarket(addr, info.data);
         } catch {
           decoded = null;
         }
         try {
-          const [posAddr] = positionPda(addr, publicKey);
-          const posInfo = await fetchAccountInfoWithRetry(conn, posAddr, 1);
+          const posInfo = positionInfos[rowIndex];
           if (posInfo) pos = decodePosition(posInfo.data);
         } catch {
           pos = null;
@@ -1373,6 +1441,10 @@ export default function App() {
         // in seconds instead of only once the scan finishes.
         const enriched = await enrichRows(rows);
         setMyBets(enriched);
+        // Saved bets are on screen. The repair scan below is
+        // background work, it must not keep the section on
+        // Loading while it runs.
+        setMyBetsLoading(false);
         // Refresh saved rows that are still open. Before this,
         // only a bet found missing by the backfill below was
         // ever refreshed, so a bet recorded as open stayed open
@@ -1727,7 +1799,6 @@ export default function App() {
     if (myMultisInFlight.current) return;
     myMultisInFlight.current = true;
     setMyMultisLoading(true);
-    const conn = makeConnection();
     try {
       const auth = await getAuth();
       let rows = auth ? await fetchMyMultiBets(auth) : null;
@@ -1749,22 +1820,37 @@ export default function App() {
       // leg markets are read for the list below anyway, so a
       // slip whose legs are all still running costs no extra
       // call and stays open, as it should.
-      const enriched: { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[] = [];
-      for (const row of rowsWithLegs) {
-        const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
-        for (const leg of row.legs) {
-          let decoded: ReturnType<typeof decodeMarket> | null = null;
-          try {
-            const addr = new PublicKey(leg.market_address);
-            const info = await fetchAccountInfoWithRetry(conn, addr, 1);
-            if (info) decoded = decodeMarket(addr, info.data);
-          } catch {
-            decoded = null;
-          }
-          legs.push({ leg, market: decoded });
-        }
-        enriched.push({ row, legs });
-      }
+      // Leg markets in one batched read across every slip,
+      // not one sequential read per leg, 12 Dec 2026.
+      const enrichMultis = async (
+        rowsToEnrich: MultiBetRow[],
+      ): Promise<{ row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[]> => {
+        const legAddrs = rowsToEnrich.flatMap((row) =>
+          row.legs.map((leg) => new PublicKey(leg.market_address)),
+        );
+        const legInfos = await fetchAccountsChunked(legAddrs);
+        let legIndex = 0;
+        return rowsToEnrich.map((row) => ({
+          row,
+          legs: row.legs.map((leg) => {
+            const addr = legAddrs[legIndex];
+            const info = legInfos[legIndex];
+            legIndex += 1;
+            let decoded: ReturnType<typeof decodeMarket> | null = null;
+            try {
+              if (info) decoded = decodeMarket(addr, info.data);
+            } catch {
+              decoded = null;
+            }
+            return { leg, market: decoded };
+          }),
+        }));
+      };
+      let enriched = await enrichMultis(rowsWithLegs);
+      // Slips are readable now, the refresh and sibling reads
+      // below are background work.
+      setMyMultis(enriched);
+      setMyMultisLoading(false);
       if (auth) {
         let refreshedAny = false;
         for (const item of enriched) {
@@ -1782,22 +1868,7 @@ export default function App() {
           const freshWithLegs = fresh ? fresh.filter((r) => r.legs && r.legs.length > 0) : null;
           if (freshWithLegs) {
             rowsWithLegs = freshWithLegs;
-            enriched.length = 0;
-            for (const row of rowsWithLegs) {
-              const legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] = [];
-              for (const leg of row.legs) {
-                let decoded: ReturnType<typeof decodeMarket> | null = null;
-                try {
-                  const addr = new PublicKey(leg.market_address);
-                  const info = await fetchAccountInfoWithRetry(conn, addr, 1);
-                  if (info) decoded = decodeMarket(addr, info.data);
-                } catch {
-                  decoded = null;
-                }
-                legs.push({ leg, market: decoded });
-              }
-              enriched.push({ row, legs });
-            }
+            enriched = await enrichMultis(rowsWithLegs);
           }
         }
       }
@@ -1816,37 +1887,46 @@ export default function App() {
         // leg's siblings undercounted the book on a slip
         // with two legs on one asset and skewed the preview.
         const sibByAsset = new Map<string, Map<string, { yesLiabilityUsdc: number; noLiabilityUsdc: number; status: number; closeTs: number }>>();
+        // Collect every sibling address first, then one batched
+        // read: the old loop read each sibling in turn.
+        const sibWanted = new Map<string, { addr: PublicKey; assetKeys: Set<string> }>();
         for (const item of enriched) {
           for (const { leg, market: legMarket } of item.legs) {
             if (!legMarket || legMarket.status !== 0) continue;
             const assetKey = leg.asset ?? 'SOL';
             if (!sibByAsset.has(assetKey)) sibByAsset.set(assetKey, new Map());
-            const entries = sibByAsset.get(assetKey)!;
             try {
               const sibAddrs = siblingMarketPdas(legMarket.creator, leg.market_id, Math.floor(Date.now() / 1000));
               for (const addr of sibAddrs) {
                 const key = addr.toBase58();
-                if (entries.has(key)) continue;
-                try {
-                  const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
-                  if (sibInfo) {
-                    const sib = decodeMarket(addr, sibInfo.data);
-                    entries.set(key, {
-                      yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
-                      noLiabilityUsdc: Number(sib.noLiability) / 1000000,
-                      status: sib.status,
-                      closeTs: Number(sib.closeTs),
-                    });
-                  }
-                } catch {
-                  // Missing sibling counts as zero.
-                }
+                const wanted = sibWanted.get(key) ?? { addr, assetKeys: new Set<string>() };
+                wanted.assetKeys.add(assetKey);
+                sibWanted.set(key, wanted);
               }
             } catch {
               // Sibling aggregate falls back to zero.
             }
           }
         }
+        const sibList = [...sibWanted.values()];
+        const sibInfos = await fetchAccountsChunked(sibList.map((w) => w.addr));
+        sibList.forEach((wanted, i) => {
+          const sibInfo = sibInfos[i];
+          if (!sibInfo) return;
+          try {
+            const sib = decodeMarket(wanted.addr, sibInfo.data);
+            for (const assetKey of wanted.assetKeys) {
+              sibByAsset.get(assetKey)?.set(wanted.addr.toBase58(), {
+                yesLiabilityUsdc: Number(sib.yesLiability) / 1000000,
+                noLiabilityUsdc: Number(sib.noLiability) / 1000000,
+                status: sib.status,
+                closeTs: Number(sib.closeTs),
+              });
+            }
+          } catch {
+            // Missing sibling counts as zero.
+          }
+        });
         for (const [assetKey, entries] of sibByAsset) {
           sibAgg[assetKey] = aggregateLiabilities([...entries.values()], Math.floor(Date.now() / 1000));
         }

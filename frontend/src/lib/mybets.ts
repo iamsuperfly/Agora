@@ -10,7 +10,7 @@
 // On localhost there is no Vercel function, so these calls return
 // null and the page falls back to reading the last markets from
 // the chain, the same stopgap it used before Supabase.
-import { apiUrl } from './api';
+import { apiFetch } from './api';
 import type { PublicKey } from '@solana/web3.js';
 
 export interface BetRow {
@@ -94,11 +94,18 @@ export async function signAuth(
 async function callBets(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(apiUrl('/api/bets'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await apiFetch(
+      '/api/bets',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      12_000,
+      // Listing bets is a read, safe to retry once. Recording
+      // is a write and only gets the timeout.
+      { retry: body.action === 'list' },
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -237,11 +244,16 @@ export interface MultiBetInput {
 async function callMulti(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(apiUrl('/api/multi'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await apiFetch(
+      '/api/multi',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      12_000,
+      { retry: body.action === 'list' },
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {

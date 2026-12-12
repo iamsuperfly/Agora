@@ -14,7 +14,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without share codes.
-import { apiUrl } from './api';
+import { apiFetch } from './api';
 import type { MultiBetInput, ServerAuth } from './mybets';
 
 export interface ShareRow {
@@ -58,11 +58,16 @@ export interface ShareRow {
 async function callShare(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(apiUrl('/api/share'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await apiFetch(
+      '/api/share',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      12_000,
+      { retry: body.action === 'resolve' || body.action === 'list' },
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -81,11 +86,16 @@ export async function callShareDetailed(
 ): Promise<{ data: any | null; error: string | null }> {
   if (typeof window === 'undefined') return { data: null, error: 'Share is not available here.' };
   try {
-    const res = await fetch(apiUrl('/api/share'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await apiFetch(
+      '/api/share',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      12_000,
+      { retry: body.action === 'resolve' || body.action === 'list' },
+    );
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       const reason = typeof data?.error === 'string' && data.error ? data.error : 'Share failed.';

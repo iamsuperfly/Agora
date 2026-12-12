@@ -9,7 +9,7 @@
 //   H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9
 // - Config account, seeds ["config"], holds the limits: payout cap
 //   1000 USDC per slip, single max stake 20 USDC, multi max 12 legs.
-import { apiUrl } from './api';
+import { apiFetch, apiUrl } from './api';
 import {
   Connection,
   PublicKey,
@@ -232,31 +232,55 @@ export function connection(url: string = RPC_URL): Connection {
 // A wallet's USDC balance on devnet, in USDC, for the profile
 // card. It reads the wallet's USDC token account only, never the
 // chain for bet stats: the stats come from Supabase, this is just
-// the balance. Returns null when the wallet has no USDC account
-// yet, or the read fails, so the profile shows a dash instead of
-// a wrong zero, and a failed balance never blocks the stats.
+// the balance. Returns null when the read fails on every
+// endpoint, so the profile shows a dash instead of a wrong
+// zero, and a failed balance never blocks the stats.
+//
+// Every try is time bounded and both RPC endpoints are tried,
+// 12 Dec 2026: this used the wallet adapter connection with no
+// timeout, once, on connect. In the Solflare in-app browser the
+// single read queued behind the profile scan reads, stalled or
+// failed, and the card showed a dash forever even though the
+// wallet held 1,313.15 USDC and the same RPC answered in about
+// a second from outside. The caller also retries on a poll
+// until a balance lands, see App.tsx.
 export async function fetchWalletUsdcBalance(
   conn: Connection,
   wallet: PublicKey,
 ): Promise<number | null> {
+  void conn;
+  let ata: PublicKey;
   try {
-    const ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, wallet);
-    const res = await conn.getTokenAccountBalance(ata);
-    const amount = Number(res.value.amount) / 1000000;
-    return Number.isFinite(amount) ? amount : null;
+    ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, wallet);
   } catch {
-    // A missing token account means a true zero: the wallet
-    // simply holds no USDC yet. Any other failure is unknown,
-    // so return null and let the profile show it could not be
-    // read, instead of a wrong zero.
+    return null;
+  }
+  const withTimeout = <T>(promise: Promise<T>, ms: number): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error('request timed out')), ms),
+      ),
+    ]);
+  for (const url of RPC_ENDPOINTS) {
+    const endpointConn = connectionFor(url);
     try {
-      const ata = await getAssociatedTokenAddress(USDC_MINT_DEVNET, wallet);
-      const info = await conn.getAccountInfo(ata);
-      return info ? null : 0;
+      const res = await withTimeout(endpointConn.getTokenAccountBalance(ata), 6_000);
+      const amount = Number(res.value.amount) / 1000000;
+      if (Number.isFinite(amount)) return amount;
     } catch {
-      return null;
+      // A missing token account means a true zero: the wallet
+      // simply holds no USDC yet. Any other failure is unknown
+      // on this endpoint, so try the next one before giving up.
+      try {
+        const info = await withTimeout(endpointConn.getAccountInfo(ata), 6_000);
+        if (!info) return 0;
+      } catch {
+        // Fall through to the next endpoint.
+      }
     }
   }
+  return null;
 }
 
 function connectionFor(url: string): Connection {
@@ -904,11 +928,15 @@ export function postPriceIx(
 // caller must not place the bet then. On localhost there is no
 // /api/price, so it does nothing, dev only.
 export async function refreshLivePrice(asset: string): Promise<void> {
-  const res = await fetch(apiUrl('/api/price'), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ asset: sourceIdForAsset(asset) }),
-  });
+  const res = await apiFetch(
+    '/api/price',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ asset: sourceIdForAsset(asset) }),
+    },
+    15_000,
+  );
   if (!res.ok) throw new Error('The live price could not be refreshed, try again.');
   const data = await res.json().catch(() => null);
   if (!data?.ok) throw new Error('The live price could not be refreshed, try again.');

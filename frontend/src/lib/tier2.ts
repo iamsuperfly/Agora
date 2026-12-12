@@ -37,7 +37,7 @@
 // Account layouts mirror
 // program-tier2/src/state.rs, offsets documented there and
 // repeated at each decoder below.
-import { apiFetch, apiUrl } from './api';
+import { apiFetch } from './api';
 import {
   Connection,
   PublicKey,
@@ -91,6 +91,33 @@ export function formatTier2DurationLabel(secs: number | null | undefined): strin
 export function tier2AlignedCloseTs(durationSecs: number, fromTs: number): number {
   const next = (Math.floor(fromTs / durationSecs) + 1) * durationSecs;
   return next - fromTs < 300 ? next + durationSecs : next;
+}
+
+// True only when a leg close really sits on the UTC calendar
+// boundary for its nominal duration. Legs created before the
+// aligned-close change ran the label length from creation, so
+// a legacy WIF 30m leg closed at 00:07 and a 1h leg at 00:37
+// Lagos time. The rows still claimed "at the UTC calendar
+// boundary" for those closes, which was false, 12 Dec 2026.
+// Wording must check the actual close, never assume it.
+export function tier2CloseIsAligned(
+  closeTs: number,
+  durationSecs: number | null | undefined,
+): boolean {
+  if (!(closeTs > 0)) return false;
+  if (durationSecs && durationSecs > 0) return closeTs % durationSecs === 0;
+  return [1800, 3600, 14400, 86400].some((d) => closeTs % d === 0);
+}
+
+// The boundary phrase for a close line, empty for a legacy
+// creation-anchored close so the row just states the time.
+export function tier2CloseBoundaryPhrase(
+  closeTs: number,
+  durationSecs: number | null | undefined,
+): string {
+  return tier2CloseIsAligned(closeTs, durationSecs)
+    ? ' at the UTC calendar boundary'
+    : '';
 }
 
 // Nominal leg duration from chain created and close times,
@@ -536,11 +563,11 @@ export async function tier2CheckToken(
   mint: string,
   creator?: string,
 ): Promise<Tier2CheckResult> {
-  const res = await fetch(apiUrl('/api/tier2?action=check'), {
+  const res = await apiFetch('/api/tier2?action=check', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(creator ? { mint, creator } : { mint }),
-  });
+  }, 15_000, { retry: true });
   if (!res.ok) throw new Error('The token check could not run, try again.');
   const data = await res.json();
   return {
@@ -594,7 +621,7 @@ export async function tier2PrepareCreate(
   mint: string,
   creator: string,
 ): Promise<Tier2PreparedCreate> {
-  const res = await fetch(apiUrl('/api/tier2?action=prepare-create'), {
+  const res = await apiFetch('/api/tier2?action=prepare-create', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ mint, creator }),
@@ -672,7 +699,7 @@ export async function tier2PrepareSell(args: {
   side: number;
   stakeBaseUnits: bigint;
 }): Promise<Tier2PreparedSell> {
-  const res = await fetch(apiUrl('/api/tier2?action=prepare-sell'), {
+  const res = await apiFetch('/api/tier2?action=prepare-sell', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -882,7 +909,7 @@ export async function tier2RecordMarket(record: {
   closeTs: number;
   signature: string;
 }): Promise<void> {
-  const res = await fetch(apiUrl('/api/tier2?action=markets'), {
+  const res = await apiFetch('/api/tier2?action=markets', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...record, createTx: record.signature }),
@@ -907,7 +934,7 @@ export async function tier2RecordSeries(record: {
   startPriceTs?: number | null;
   createTx: string;
 }): Promise<void> {
-  const res = await fetch(apiUrl('/api/tier2?action=markets'), {
+  const res = await apiFetch('/api/tier2?action=markets', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(record),

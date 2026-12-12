@@ -23,6 +23,7 @@ import {
   fetchTier2Accounts,
   formatTier2DurationLabel,
   formatTokenPriceUsd,
+  tier2CloseBoundaryPhrase,
   tier2CreatorFeeBaseUnits,
   tier2FetchProfileMarkets,
   tier2NominalDurationSecs,
@@ -162,21 +163,15 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
   const liveSeriesCount = new Set(
     liveRows.map((row) => row.seriesId || row.address),
   ).size;
-  const durationLabelOf = (row: Tier2MarketListing): string => {
-    if (row.durationSecs) return formatTier2DurationLabel(row.durationSecs);
+  const durationSecsOf = (row: Tier2MarketListing): number | null => {
+    if (row.durationSecs) return row.durationSecs;
     const chain = chainMarkets[row.address];
-    if (chain) {
-      return formatTier2DurationLabel(
-        tier2NominalDurationSecs(chain.createdTs, chain.closeTs),
-      );
-    }
-    if (row.createdTs) {
-      return formatTier2DurationLabel(
-        tier2NominalDurationSecs(row.createdTs, closeTsOf(row)),
-      );
-    }
-    return '';
+    if (chain) return tier2NominalDurationSecs(chain.createdTs, chain.closeTs);
+    if (row.createdTs) return tier2NominalDurationSecs(row.createdTs, closeTsOf(row));
+    return null;
   };
+  const durationLabelOf = (row: Tier2MarketListing): string =>
+    formatTier2DurationLabel(durationSecsOf(row));
 
   // Total fees earned: resolved markets only, exact from chain
   // pool totals. A resolved market whose chain read has not
@@ -241,7 +236,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
           Pool {poolUsdc !== null ? `${formatUsdc(poolUsdc)} USDC` : 'loading'}
           {' · '}started {formatTokenPriceUsd(startPrice, closePrice ?? undefined)}
           {startPriceTs ? `, price stamped ${formatTs(startPriceTs)}` : ''}
-          {' · '}closes {formatTs(closeTs)} at the UTC calendar boundary
+          {' · '}{live ? 'closes' : 'closed'} {formatTs(closeTs)}
+          {tier2CloseBoundaryPhrase(closeTs, durationSecsOf(row))}
           {status === 1 && closePrice ? ` · closed ${formatTokenPriceUsd(closePrice, startPrice)}` : ''}
           {closePriceTs ? `, settlement price stamped ${formatTs(closePriceTs)}` : ''}
         </span>

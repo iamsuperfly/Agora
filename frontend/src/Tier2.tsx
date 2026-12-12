@@ -35,6 +35,7 @@ import {
   tier2EnsureUsdcAtaIx,
   tier2FetchLivePrices,
   tier2FetchMarkets,
+  tier2CloseBoundaryPhrase,
   tier2NominalDurationSecs,
   tier2PayoutPreviewUsdc,
   tier2PlaceBetIx,
@@ -573,7 +574,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               : ''}
             ? Yes is up, No is down.{' '}
             {isLive
-              ? `Closes ${formatTs(closeTs)} at the UTC calendar boundary, ${formatTimeLeft(closeTs - nowSecs)}.`
+              ? `Closes ${formatTs(closeTs)}${tier2CloseBoundaryPhrase(closeTs, durationOf(row))}, ${formatTimeLeft(closeTs - nowSecs)}.`
               : status === 1
                 ? `Closed ${formatTs(closeTs)}. ${chain?.winningSide === TIER2_SIDE_YES || row.winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won.`
                 : status === 2
