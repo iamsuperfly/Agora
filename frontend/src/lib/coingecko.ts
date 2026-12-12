@@ -161,8 +161,15 @@ export async function fetchPostedPrice(
   connection: Connection,
 ): Promise<LivePrice | null> {
   try {
+    void connection;
+    // Batched reader, 12 Dec 2026: the raw getAccountInfo here
+    // had no timeout, no retry and no fallback endpoint, so one
+    // stalled read in a wallet in-app browser returned null and
+    // the slip reprice called a fresh price stale. The batched
+    // reader retries the proxy, falls back to public devnet and
+    // is time bounded, same as every other account read now.
     const [address] = postedPricePda(asset);
-    const info = await connection.getAccountInfo(address);
+    const [info] = await fetchAccountsBatched([address]);
     if (!info || info.data.length < 64) return null;
     const d = new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength);
     const priceMicro = d.getBigInt64(40, true);

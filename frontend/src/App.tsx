@@ -694,7 +694,7 @@ export default function App() {
   // program locks live odds at placement, so a slip that looked
   // placeable at add time can be over 1000x at confirm time.
   // Null means no reprice has run yet for this slip.
-  const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean; aggBlocked: boolean; aggBlockedText: string; siblings: string[] } | null>(null);
+  const [slipReprice, setSlipReprice] = useState<{ combined: number; maxStake: number; tooBig: boolean; stale: boolean; aggBlocked: boolean; aggBlockedText: string; staleText: string; siblings: string[] } | null>(null);
   // Max stake auto-adjust note, 7 Dec 2026: set when the reprice
   // brings the stake down because the odds moved.
   const [stakeAdjustedNote, setStakeAdjustedNote] = useState<string | null>(null);
@@ -2339,7 +2339,7 @@ export default function App() {
       const legAsset = leg.asset ?? 'SOL';
       const [postedPrice, info] = await Promise.all([
         fetchPostedPrice(legAsset, conn),
-        fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+        fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1).catch(() => null),
       ]);
       if (!postedPrice || postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) return null;
       const legMarket = decodeMarket(new PublicKey(leg.marketAddress), info.data);
@@ -2386,25 +2386,53 @@ export default function App() {
       // network calls one after another, and one slow or failed
       // call marked the whole slip stale. Parallel fetches cut
       // the reprice to the slowest single call.
-      const legResults = await Promise.all(
+      // Read every leg, and if any price is missing or older
+      // than the reprice limit, refresh those prices on chain
+      // and read once more before calling the slip stale,
+      // 12 Dec 2026. The place step already refreshed prices
+      // this way, the reprice did not, so a slip selected
+      // seconds earlier could block on one failed or lagging
+      // read with a plain price updating message and no way
+      // forward but tapping again. A failed market read is
+      // caught per leg too, it used to throw out of the whole
+      // reprice with no message at all.
+      const readLegs = () => Promise.all(
         liveSlipLegs.map(async (leg) => {
           const legAsset = leg.asset ?? 'SOL';
           const [postedPrice, info] = await Promise.all([
             fetchPostedPrice(legAsset, conn),
-            fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1),
+            fetchAccountInfoWithRetry(conn, new PublicKey(leg.marketAddress), 1).catch(() => null),
           ]);
           return { leg, legAsset, postedPrice, info };
         }),
       );
+      let legResults = await readLegs();
+      const needsRefresh = [...new Set(legResults
+        .filter((r) => !r.postedPrice || r.postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS)
+        .map((r) => r.legAsset))];
+      if (needsRefresh.length > 0) {
+        await Promise.all(needsRefresh.map((a) => refreshLivePrice(a).catch(() => undefined)));
+        legResults = await readLegs();
+      }
+      let staleText = '';
       for (const { leg, legAsset, postedPrice, info } of legResults) {
-        if (!postedPrice || postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS || !info) {
+        if (!info) {
           stale = true;
+          staleText = `The ${legAsset} market could not be read just now. Tap Place bet again.`;
+          break;
+        }
+        if (!postedPrice || postedPrice.ageSeconds > MULTI_REPRICE_MAX_PRICE_AGE_SECS) {
+          stale = true;
+          staleText = postedPrice
+            ? `The ${legAsset} price is ${formatPriceAge(postedPrice.ageSeconds)} old, too old to price this slip. Tap Place bet again in a moment.`
+            : `The ${legAsset} price could not be read just now. Tap Place bet again.`;
           break;
         }
         const legMarket = decodeMarket(new PublicKey(leg.marketAddress), info.data);
         const timeLeftLeg = Number(legMarket.closeTs) - now;
-        if (timeLeftLeg <= 0) {
+        if (timeLeftLeg <= 0 || legMarket.status !== 0) {
           stale = true;
+          staleText = `The ${legAsset} pick has closed. Remove it and place the rest.`;
           break;
         }
         if (!aggByAsset.has(legAsset)) {
@@ -2459,7 +2487,7 @@ export default function App() {
         odds.push(leg.side === SIDE_YES ? o.yesOdds : o.noOdds);
       }
       if (stale) {
-        setSlipReprice({ combined: 0, maxStake: 0, tooBig: false, stale: true, aggBlocked: false, aggBlockedText: '', siblings: [] });
+        setSlipReprice({ combined: 0, maxStake: 0, tooBig: false, stale: true, aggBlocked: false, aggBlockedText: '', staleText, siblings: [] });
         return;
       }
       const combined = combinedOdds(odds);
@@ -2503,8 +2531,10 @@ export default function App() {
         if (aggBlockedText) break;
       }
       const siblings = siblingMarketPdasForLegs(legMarketsForAgg, now).map((p) => p.toBase58());
-      setSlipReprice({ combined, maxStake, tooBig: maxStake < MULTI_MIN_STAKE_USDC, stale: false, aggBlocked: aggBlockedText !== '', aggBlockedText, siblings });
+      setSlipReprice({ combined, maxStake, tooBig: maxStake < MULTI_MIN_STAKE_USDC, stale: false, aggBlocked: aggBlockedText !== '', aggBlockedText, staleText: '', siblings });
       if (maxStake >= MULTI_MIN_STAKE_USDC && aggBlockedText === '') setMultiConfirm(true);
+    } catch {
+      setSlipReprice({ combined: 0, maxStake: 0, tooBig: false, stale: true, aggBlocked: false, aggBlockedText: '', staleText: 'The odds check could not finish just now. Tap Place bet again.', siblings: [] });
     } finally {
       setSlipRepriceBusy(false);
     }
@@ -4579,7 +4609,7 @@ export default function App() {
               {slipImageBusy === 'live-slip' ? 'Making image...' : 'Share slip image'}
             </button>
             {slipReprice?.stale && (
-              <p>Price is updating, try again in a moment.</p>
+              <p>{slipReprice.staleText || 'Price is updating, try again in a moment.'}</p>
             )}
             {slipReprice?.tooBig && (
               <p>These picks pay too much to place as one slip. Remove a pick to lower the total odds.</p>
