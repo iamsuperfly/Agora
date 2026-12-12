@@ -83,6 +83,22 @@ import {
 // so the browser cannot name its own sell price. No new route:
 // this is one more action on the existing tier2 endpoint.
 //
+// POST /api/tier2?action=record-sell { wallet, tx_signature,
+// quote? }: verifies a landed SellShares transaction on chain
+// and confirms its long_tail_sells row. prepare-sell writes
+// the quote row first, with exact shares and price, so a full
+// sell that leaves a zero position still shows in profile
+// history. The chain transaction is the authority for seller,
+// market, side, stake and payout, never the caller.
+//
+// GET /api/tier2?action=sell-history&wallet=...: confirmed
+// Long Tail sells for that wallet, newest first. Before
+// reading, recent wallet transactions are scanned for
+// SellShares instructions with no record yet and backfilled
+// from chain, so sells placed before this table existed, or
+// from another client, still land in history. Sells are
+// public chain data, same as the profile market list.
+//
 // POST /api/tier2?action=refresh: keeper only, signed with
 // the keeper wallet. Syncs the user_markets row from the
 // market account after the Tier 2 keeper settles or voids,
@@ -1674,6 +1690,393 @@ function sellQuoteBase(args: {
   return { payoutBase, winProbability: pSide, capped: payoutBase < uncapped };
 }
 
+
+// Long Tail sell history, 12 Dec 2026. A full sell leaves a
+// zero position, which the profile position list drops, so
+// the sell showed nowhere. long_tail_sells is the record:
+// prepare-sell writes the quote, record-sell confirms it from
+// the landed transaction, sell-history backfills any sell the
+// table missed by scanning recent wallet transactions.
+async function sellMarketMeta(marketAddress: string, chain: any): Promise<any> {
+  let row: any = null;
+  try {
+    const rows = await sb(
+      `user_markets?market_address=eq.${encodeURIComponent(marketAddress)}&select=${SELECT}&limit=1`,
+    );
+    row = Array.isArray(rows) ? rows[0] : null;
+  } catch {
+    row = null;
+  }
+  const nominal = [1800, 3600, 14400, 86400];
+  let durationSecs = row ? legacyDurationSecs(row) : null;
+  if (!durationSecs && chain && chain.closeTs > chain.createdTs) {
+    const raw = chain.closeTs - chain.createdTs;
+    const nearest = nominal.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+    durationSecs = Math.abs(nearest - raw) <= 900 ? nearest : raw;
+  }
+  return {
+    market_id: chain?.marketId ?? (row?.market_id === null || row?.market_id === undefined ? null : Number(row.market_id)),
+    series_id: row?.series_id === null || row?.series_id === undefined ? null : Number(row.series_id),
+    token_mint: chain?.tokenMint || row?.token_mint || null,
+    coingecko_id: chain?.coingeckoId || row?.coingecko_id || null,
+    token_symbol: row?.token_symbol || null,
+    token_name: row?.token_name || null,
+    token_image: row?.token_image || null,
+    duration_secs: durationSecs,
+  };
+}
+
+function shapeSell(row: any): any {
+  const num = (v: unknown): number | null =>
+    v === null || v === undefined || v === '' ? null : Number(v);
+  return {
+    id: row.id,
+    wallet: row.wallet_address,
+    marketAddress: row.market_address,
+    marketId: num(row.market_id),
+    seriesId: row.series_id === null || row.series_id === undefined ? null : String(row.series_id),
+    mint: row.token_mint,
+    coingeckoId: row.coingecko_id,
+    symbol: row.token_symbol,
+    name: row.token_name,
+    image: row.token_image,
+    durationSecs: num(row.duration_secs),
+    side: Number(row.side),
+    stakeUsdc: Number(row.stake_usdc),
+    sharesSold: num(row.shares_sold),
+    payoutUsdc: num(row.payout_usdc),
+    minPayoutUsdc: num(row.min_payout_usdc),
+    sellPriceCents: num(row.sell_price_cents),
+    poolSplitPercent: num(row.pool_split_percent),
+    winProbability: num(row.win_probability),
+    sellFeeBps: num(row.sell_fee_bps),
+    livePriceUsd: num(row.live_price_usd),
+    quoteTs: num(row.quote_ts),
+    txSignature: row.tx_signature,
+    soldAt: row.sold_at,
+  };
+}
+
+async function recordSellQuote(args: {
+  wallet: string;
+  marketAddress: string;
+  chain: any;
+  side: number;
+  stakeBase: number;
+  sharesSold: number;
+  payoutBase: number;
+  minPayoutBase: number;
+  sellPriceCents: number;
+  poolSplitPercent: number;
+  winProbability: number;
+  sellFeeBps: number;
+  livePriceUsd: number;
+  livePriceMicroUsd: number;
+  quoteTs: number;
+}): Promise<void> {
+  const meta = await sellMarketMeta(args.marketAddress, args.chain);
+  const row = {
+    wallet_address: args.wallet,
+    market_address: args.marketAddress,
+    ...meta,
+    side: args.side,
+    stake_usdc: args.stakeBase / 1_000_000,
+    shares_sold: args.sharesSold,
+    payout_usdc: args.payoutBase / 1_000_000,
+    min_payout_usdc: args.minPayoutBase / 1_000_000,
+    sell_price_cents: args.sellPriceCents,
+    pool_split_percent: args.poolSplitPercent,
+    win_probability: args.winProbability,
+    sell_fee_bps: args.sellFeeBps,
+    live_price_usd: args.livePriceUsd,
+    live_price_micro_usd: args.livePriceMicroUsd,
+    quote_ts: args.quoteTs,
+    status: 'quoted',
+    updated_at: new Date().toISOString(),
+  };
+  // Upsert on the exact quote key: a retried prepare for the
+  // same co-signed quote refreshes one row, never duplicates.
+  await sb(
+    'long_tail_sells?on_conflict=wallet_address,market_address,side,stake_usdc,quote_ts,live_price_micro_usd',
+    'POST',
+    row,
+    'resolution=merge-duplicates,return=minimal',
+  );
+}
+
+interface ChainSell {
+  wallet: string;
+  marketAddress: string;
+  side: number;
+  stakeBase: number;
+  livePriceMicroUsd: number;
+  quoteTs: number;
+  minPayoutBase: number;
+  payoutBase: number;
+  marketIdFromLog: number | null;
+  blockTime: number;
+}
+
+// Parse every SellShares instruction in one landed
+// transaction. The seller must be a signer, the market,
+// side, stake, live price and quote time come from the
+// instruction the recorder co-signed, and the payout comes
+// from the program log, so a caller cannot invent a sell.
+async function parseChainSells(signature: string): Promise<ChainSell[]> {
+  const connection = new Connection(DEVNET_RPC, 'confirmed');
+  const tx: any = await connection.getTransaction(signature, {
+    maxSupportedTransactionVersion: 0,
+  });
+  if (!tx || tx.meta?.err || !tx.blockTime) return [];
+  const message: any = tx.transaction.message;
+  const staticKeys: string[] = (message.staticAccountKeys || message.accountKeys || []).map(
+    (k: any) => (typeof k === 'string' ? k : k.toBase58()),
+  );
+  const loaded = tx.meta?.loadedAddresses;
+  const keys = [
+    ...staticKeys,
+    ...((loaded?.writable || []).map((k: any) => k.toBase58())),
+    ...((loaded?.readonly || []).map((k: any) => k.toBase58())),
+  ];
+  const isSigner = (index: number): boolean => {
+    if (typeof message.isAccountSigner === 'function') return message.isAccountSigner(index);
+    return index < Number(message.header?.numRequiredSignatures || 0);
+  };
+  const logs: string[] = Array.isArray(tx.meta?.logMessages) ? tx.meta.logMessages : [];
+  const logSells = logs
+    .map((line) => line.match(/Tier 2 sell: market (\d+) side (\d+) stake (\d+) payout (\d+) base units/))
+    .filter(Boolean)
+    .map((m: any) => ({
+      marketId: Number(m[1]),
+      side: Number(m[2]),
+      stakeBase: Number(m[3]),
+      payoutBase: Number(m[4]),
+    }));
+  const instructions: any[] = message.compiledInstructions || message.instructions || [];
+  const sells: ChainSell[] = [];
+  let logIndex = 0;
+  for (const ix of instructions) {
+    if (keys[ix.programIdIndex] !== TIER2_PROGRAM_ID) continue;
+    const data: Uint8Array = ix.data instanceof Uint8Array
+      ? ix.data
+      : typeof ix.data === 'string'
+        ? base58Decode(ix.data)
+        : new Uint8Array(ix.data || []);
+    if (data.length < 34 || data[0] !== 13) continue;
+    const accountIndexes: number[] = ix.accountKeyIndexes || ix.accounts || [];
+    if (accountIndexes.length < 2) continue;
+    const walletIndex = accountIndexes[0];
+    const wallet = keys[walletIndex];
+    const marketAddress = keys[accountIndexes[1]];
+    if (!wallet || !marketAddress || !isSigner(walletIndex)) continue;
+    const buf = Buffer.from(data);
+    const side = buf[1];
+    const stakeBase = Number(buf.readBigUInt64LE(2));
+    const livePriceMicroUsd = Number(buf.readBigUInt64LE(10));
+    const quoteTs = Number(buf.readBigInt64LE(18));
+    const minPayoutBase = Number(buf.readBigUInt64LE(26));
+    const log = logSells[logIndex] || null;
+    logIndex += 1;
+    if (!log || log.side !== side || log.stakeBase !== stakeBase) continue;
+    sells.push({
+      wallet,
+      marketAddress,
+      side,
+      stakeBase,
+      livePriceMicroUsd,
+      quoteTs,
+      minPayoutBase,
+      payoutBase: log.payoutBase,
+      marketIdFromLog: log.marketId,
+      blockTime: tx.blockTime,
+    });
+  }
+  return sells;
+}
+
+async function confirmChainSell(
+  signature: string,
+  sell: ChainSell,
+  quoteHint?: any,
+): Promise<any> {
+  const existing = await sb(
+    `long_tail_sells?tx_signature=eq.${encodeURIComponent(signature)}&select=*&limit=1`,
+  );
+  if (Array.isArray(existing) && existing[0]) return existing[0];
+
+  const chain = await readTier2Market(sell.marketAddress).catch(() => null);
+  const meta = await sellMarketMeta(sell.marketAddress, chain);
+  if (sell.marketIdFromLog && !meta.market_id) meta.market_id = sell.marketIdFromLog;
+
+  // Exact quote row written by prepare-sell, matched on every
+  // field the landed instruction carries.
+  const quoteRows = await sb(
+    `long_tail_sells?wallet_address=eq.${encodeURIComponent(sell.wallet)}` +
+      `&market_address=eq.${encodeURIComponent(sell.marketAddress)}` +
+      `&side=eq.${sell.side}&stake_usdc=eq.${sell.stakeBase / 1_000_000}` +
+      `&quote_ts=eq.${sell.quoteTs}&live_price_micro_usd=eq.${sell.livePriceMicroUsd}` +
+      `&status=eq.quoted&select=*&order=created_at.desc&limit=1`,
+  );
+  const quoteRow = Array.isArray(quoteRows) ? quoteRows[0] : null;
+
+  // Quote hint from the browser only fills display fields the
+  // chain does not carry, and only when it matches the landed
+  // instruction exactly. Seller, stake and payout stay chain.
+  const hint = quoteHint && typeof quoteHint === 'object' ? quoteHint : null;
+  const hintMatches = hint &&
+    Number(hint.side) === sell.side &&
+    Math.round(Number(hint.stakeUsdc) * 1_000_000) === sell.stakeBase &&
+    Number(hint.quoteTs) === sell.quoteTs &&
+    Math.round(Number(hint.livePriceUsd) * 1_000_000) === sell.livePriceMicroUsd;
+  const sharesSold = quoteRow?.shares_sold !== null && quoteRow?.shares_sold !== undefined
+    ? Number(quoteRow.shares_sold)
+    : hintMatches && Number(hint.sharesSold) > 0
+      ? Number(hint.sharesSold)
+      : null;
+  const payoutUsdc = sell.payoutBase / 1_000_000;
+  const patch = {
+    ...meta,
+    shares_sold: sharesSold,
+    payout_usdc: payoutUsdc,
+    min_payout_usdc: sell.minPayoutBase / 1_000_000,
+    sell_price_cents: sharesSold && sharesSold > 0 ? (payoutUsdc / sharesSold) * 100 : null,
+    pool_split_percent: quoteRow?.pool_split_percent ?? (hintMatches ? Number(hint.poolSplitPercent) : null),
+    win_probability: quoteRow?.win_probability ?? (hintMatches ? Number(hint.winProbability) : null),
+    sell_fee_bps: quoteRow?.sell_fee_bps ?? (hintMatches ? Number(hint.sellFeeBps) : null),
+    live_price_usd: sell.livePriceMicroUsd / 1_000_000,
+    live_price_micro_usd: sell.livePriceMicroUsd,
+    quote_ts: sell.quoteTs,
+    status: 'confirmed',
+    tx_signature: signature,
+    sold_at: new Date(sell.blockTime * 1000).toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  if (quoteRow) {
+    const updated = await sb(
+      `long_tail_sells?id=eq.${quoteRow.id}`,
+      'PATCH',
+      patch,
+      'return=representation',
+    );
+    return Array.isArray(updated) ? updated[0] : { ...quoteRow, ...patch };
+  }
+  const inserted = await sb(
+    'long_tail_sells?on_conflict=tx_signature',
+    'POST',
+    {
+      wallet_address: sell.wallet,
+      market_address: sell.marketAddress,
+      side: sell.side,
+      stake_usdc: sell.stakeBase / 1_000_000,
+      ...patch,
+    },
+    'resolution=merge-duplicates,return=representation',
+  );
+  return Array.isArray(inserted) ? inserted[0] : inserted;
+}
+
+const sellBackfillCache = new Map<string, { at: number; scanned: Set<string> }>();
+
+// Backfill sells the table missed: recent wallet transactions
+// are checked for SellShares instructions and any unrecorded
+// sell is confirmed from chain. Bounded to the latest 60
+// signatures and cached per wallet for a minute, with scanned
+// signatures remembered per instance, so the 15 second
+// profile poll does not reparse the same transactions.
+async function backfillWalletSells(wallet: string): Promise<void> {
+  const cached = sellBackfillCache.get(wallet);
+  if (cached && Date.now() - cached.at < 60_000) return;
+  const scanned = cached?.scanned || new Set<string>();
+  sellBackfillCache.set(wallet, { at: Date.now(), scanned });
+  const connection = new Connection(DEVNET_RPC, 'confirmed');
+  const signatures = await connection.getSignaturesForAddress(new PublicKey(wallet), {
+    limit: 60,
+  });
+  const recorded = await sb(
+    `long_tail_sells?wallet_address=eq.${encodeURIComponent(wallet)}&status=eq.confirmed&select=tx_signature&limit=1000`,
+  );
+  const recordedSigs = new Set(
+    (Array.isArray(recorded) ? recorded : []).map((r: any) => r.tx_signature),
+  );
+  const todo = signatures
+    .filter((s) => !s.err && !recordedSigs.has(s.signature) && !scanned.has(s.signature))
+    .map((s) => s.signature);
+  for (let start = 0; start < todo.length; start += 8) {
+    await Promise.all(todo.slice(start, start + 8).map(async (signature) => {
+      scanned.add(signature);
+      try {
+        const sells = await parseChainSells(signature);
+        for (const sell of sells) {
+          if (sell.wallet === wallet) await confirmChainSell(signature, sell);
+        }
+      } catch {
+        // One unreadable transaction never blocks history.
+        scanned.delete(signature);
+      }
+    }));
+  }
+  if (scanned.size > 500) {
+    sellBackfillCache.set(wallet, { at: Date.now(), scanned: new Set([...scanned].slice(-250)) });
+  }
+}
+
+async function handleRecordSell(req: any, res: any): Promise<void> {
+  if (req.method !== 'POST') {
+    json(res, 405, { error: 'POST only' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
+  } catch {
+    body = {};
+  }
+  const wallet = typeof body.wallet === 'string' ? body.wallet.trim() : '';
+  const signature = typeof body.tx_signature === 'string' ? body.tx_signature.trim() : '';
+  if (!isPubkey(wallet) || !/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(signature)) {
+    json(res, 400, { ok: false, error: 'Missing wallet or transaction.' });
+    return;
+  }
+  try {
+    const sells = await parseChainSells(signature);
+    const mine = sells.filter((sell) => sell.wallet === wallet);
+    if (mine.length === 0) {
+      json(res, 404, { ok: false, error: 'No Long Tail sell found in that transaction.' });
+      return;
+    }
+    const rows = [];
+    for (const sell of mine) rows.push(await confirmChainSell(signature, sell, body.quote));
+    json(res, 200, { ok: true, sells: rows.map(shapeSell) });
+  } catch {
+    json(res, 502, { ok: false, error: 'Could not record that sell yet. It will backfill from chain.' });
+  }
+}
+
+async function handleSellHistory(req: any, res: any): Promise<void> {
+  let wallet = '';
+  if (req.query && typeof req.query.wallet === 'string') wallet = req.query.wallet.trim();
+  if (!wallet && req.body && typeof req.body === 'object') {
+    wallet = typeof req.body.wallet === 'string' ? req.body.wallet.trim() : '';
+  }
+  if (!isPubkey(wallet)) {
+    json(res, 400, { ok: false, error: 'Missing wallet.' });
+    return;
+  }
+  try {
+    await backfillWalletSells(wallet).catch(() => undefined);
+    const rows = await sb(
+      `long_tail_sells?wallet_address=eq.${encodeURIComponent(wallet)}&status=eq.confirmed` +
+        `&select=*&order=sold_at.desc&limit=200`,
+    );
+    json(res, 200, {
+      ok: true,
+      sells: (Array.isArray(rows) ? rows : []).map(shapeSell),
+    });
+  } catch {
+    json(res, 502, { ok: false, error: 'Sell history is unavailable right now. Trying again.' });
+  }
+}
+
 async function handlePrepareSell(req: any, res: any): Promise<void> {
   if (req.method !== 'POST') {
     json(res, 405, { error: 'POST only' });
@@ -1861,6 +2264,28 @@ async function handlePrepareSell(req: any, res: any): Promise<void> {
     tx.feePayer = bettorKey;
     tx.partialSign(recorder);
     const sharesSold = (stakeBase / 1_000_000) / (sideTotalBase / poolBase);
+    // Document the quote in Supabase before the wallet signs,
+    // so the exact shares survive a full sell leaving a zero
+    // position. Best effort: a database failure must not block
+    // selling, record-sell and the history backfill rebuild
+    // the confirmed row from chain without it.
+    await recordSellQuote({
+      wallet: bettor,
+      marketAddress,
+      chain: market,
+      side,
+      stakeBase,
+      sharesSold,
+      payoutBase: quote.payoutBase,
+      minPayoutBase,
+      sellPriceCents: sharesSold > 0 ? (quote.payoutBase / 1_000_000 / sharesSold) * 100 : 0,
+      poolSplitPercent: Math.round((sideTotalBase / poolBase) * 100),
+      winProbability: quote.winProbability,
+      sellFeeBps,
+      livePriceUsd,
+      livePriceMicroUsd,
+      quoteTs: now,
+    }).catch(() => undefined);
     json(res, 200, {
       ok: true,
       transaction: tx.serialize({ requireAllSignatures: false }).toString('base64'),
@@ -1910,6 +2335,14 @@ export default async function handler(req: any, res: any): Promise<void> {
   }
   if (action === 'prepare-sell') {
     await handlePrepareSell(req, res);
+    return;
+  }
+  if (action === 'record-sell') {
+    await handleRecordSell(req, res);
+    return;
+  }
+  if (action === 'sell-history') {
+    await handleSellHistory(req, res);
     return;
   }
   if (action === 'markets') {

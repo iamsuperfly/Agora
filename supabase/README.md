@@ -6,7 +6,7 @@ Project ref: regcmnrlrohjnwquatgd
 Region: West EU (Ireland), eu-west-1
 Plan: Free, Nano
 Account: sendamailtosuperfly@gmail.com
-Status: project created 8 Dec 2026, schema NOT applied yet.
+Status: project created 8 Dec 2026, schema applied and live.
 Apply the migrations in date order before any bet, market,
 profile, or Top 20 lock is written, so there is no backfill
 later. The cashed out migration and the multi bets migration
@@ -72,6 +72,15 @@ Current migrations, apply in order:
   or shared live. Until then, placing a multi bet works on
   chain, but My bets will not save the slip and sharing it will
   fail server side.
+- `migrations/20261211_tier2_user_markets_columns.sql` and
+  `migrations/20261211_tier2_series_columns.sql`
+  Long Tail series columns on `user_markets`: series id,
+  duration, pool totals and visibility fields.
+- `migrations/20261212_long_tail_sells.sql`
+  Creates `long_tail_sells`, the Long Tail sell history
+  record. One row per sell quote, confirmed in place when the
+  SellShares transaction lands. RLS on, no policies, grants to
+  `service_role` only, in the same file. Applied 12 Dec 2026.
 - `migrations/20261208_add_profiles_top20_locks_user_markets.sql`
   Adds `tier` and `coingecko_id` to `bets`, `multi_bets`,
   `multi_legs`, and `share_codes`, and creates `profiles`,
@@ -133,6 +142,23 @@ Current migrations, apply in order:
   creator wallet, CoinGecko id, token mint, direction, threshold,
   close time, status, and pool totals per side. Winner takes all,
   pool splits pro rata among the winners.
+- `long_tail_sells`: one row per Long Tail sell. A full sell
+  leaves a zero position, which the profile position list
+  drops, so without this table the sell showed nowhere.
+  `prepare-sell` writes status `quoted` with the exact shares,
+  live price, win chance, pool split and sell fee from the
+  co-signed quote. `record-sell` verifies the landed
+  SellShares transaction on chain, seller signer, market,
+  side, stake, quote time, live price and the program payout
+  log, then flips the row to `confirmed` with the real payout,
+  sell price per share, transaction signature and sold time.
+  `sell-history` reads confirmed rows for a wallet, newest
+  first, and first backfills any unrecorded sell by scanning
+  recent wallet transactions, so sells placed before this
+  table existed still land in profile history. An abandoned
+  quote stays `quoted` and never shows as a sell. The chain
+  transaction is the authority for seller, stake and payout,
+  never the caller.
 
 What is NOT in this migration, on purpose:
 - ETH and BTC: a future migration only. Adding ETH and BTC needs
@@ -171,8 +197,10 @@ anything.
 
 The service role key, the anon key, and the database password
 are never in this repo, never in the SQL, and never in this
-README. The service role key lives server side only, in Vercel
-env vars.
+README. The service role key lives server side only, in Supabase Edge
+Function secrets. `long_tail_sells` follows the same rule: RLS
+on, no policies, `service_role` grant only, and the tier2 Edge
+Function route is the only reader and writer.
 
 ## Grants: why the tables need them, not just RLS
 

@@ -256,7 +256,9 @@ export default function Docs() {
             <p>The stake, payout, aggregate and book cap limits live in the config account on chain and can change without a redeploy. The 7 pick slip limit is an app limit.</p>
             <h3>Cash out</h3>
             <p>
-              Cash out any open bet early. A single, or a multi with no leg won yet, pays up to 0.95x your stake. The payout follows the live price: you get the full 0.95x when the price has not moved against you, and less when it has. A multi with legs already won can pay more, up to 0.95x stake times the won legs combined odds. The price must be fresh, and every market row shows the age of the
+              Cash out any open bet early. The Cash Out tab lists every open single and multi
+              slip, not just the featured market, each with its own cash out action. A single, or
+              a multi with no leg won yet, pays up to 0.95x your stake. The payout follows the live price: you get the full 0.95x when the price has not moved against you, and less when it has. A multi with legs already won can pay more, up to 0.95x stake times the won legs combined odds. The price must be fresh, and every market row shows the age of the
               price behind it, green when fresh, red when stale.
             </p>
           </section>
@@ -338,7 +340,9 @@ export default function Docs() {
               percent. The quote shows both, plus win chance and sell fee. Sell profit above
               stake is capped by the house seed buffer, so other bets stay refundable on a void.
               Resolve and void settle from the actual vault, so no sell money strands and claims
-              never race. The creator cannot sell and the house seed can never be sold.
+              never race. The creator cannot sell and the house seed can never be sold. Every
+              sell is saved in your profile sell history with shares sold, stake, payout and the
+              transaction, so selling your whole position does not make it disappear.
             </p>
             <p>
               The creation fee is charged once per series, not once per leg. Its amount is read live

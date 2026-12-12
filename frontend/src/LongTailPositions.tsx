@@ -33,12 +33,15 @@ import {
   tier2NominalDurationSecs,
   tier2PlainTxError,
   tier2PositionPda,
+  tier2FetchSellHistory,
   tier2PrepareSell,
+  tier2RecordSell,
   tier2SharesHeld,
   type Tier2MarketListing,
   type Tier2MarketState,
   type Tier2PositionState,
   type Tier2PreparedSell,
+  type Tier2SellRecord,
 } from './lib/tier2';
 import { pollWhileVisible } from './lib/polling';
 
@@ -89,6 +92,7 @@ export default function LongTailPositions({
   onOpenLongTail,
 }: LongTailPositionsProps) {
   const [rows, setRows] = useState<PositionRow[]>([]);
+  const [sells, setSells] = useState<Tier2SellRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState('');
   const [notice, setNotice] = useState('');
@@ -109,13 +113,22 @@ export default function LongTailPositions({
   const load = useCallback(async () => {
     if (!publicKey) {
       setRows([]);
+      setSells([]);
       setLoading(false);
       return;
     }
     if (loadInFlight.current) return;
     loadInFlight.current = true;
     try {
-      const listings = await tier2FetchProfileMarkets();
+      const [listings, sellHistory] = await Promise.all([
+        tier2FetchProfileMarkets(),
+        // Sell history is its own record: a full sell leaves a
+        // zero position below, so history must load even when
+        // no position rows remain. A history failure never
+        // blanks the positions.
+        tier2FetchSellHistory(publicKey.toBase58()).catch(() => null),
+      ]);
+      if (sellHistory) setSells(sellHistory);
       const marketAddresses: PublicKey[] = [];
       const validListings: Tier2MarketListing[] = [];
       for (const row of listings) {
@@ -266,8 +279,18 @@ export default function LongTailPositions({
         setNotice('Waiting for your wallet approval. Approve in your wallet to continue.'),
       );
       await confirmTransactionHttps(connection, sig);
+      // Document the sell in Supabase right away. The server
+      // verifies this transaction on chain and confirms the
+      // quote row, so the sell stays in profile history even
+      // when it sold the whole position. If this call fails,
+      // sell-history backfills it from chain on next load.
+      await tier2RecordSell({
+        wallet: publicKey.toBase58(),
+        txSignature: sig,
+        quote: sellQuote.prepared.quote,
+      }).catch(() => undefined);
       setNotice(
-        `Sold ${sellQuote.prepared.quote.sharesSold.toFixed(2)} ${side === TIER2_SIDE_YES ? 'Yes' : 'No'} shares for about ${formatUsdc(sellQuote.prepared.quote.payoutUsdc)} USDC.`,
+        `Sold ${sellQuote.prepared.quote.sharesSold.toFixed(2)} ${side === TIER2_SIDE_YES ? 'Yes' : 'No'} shares for about ${formatUsdc(sellQuote.prepared.quote.payoutUsdc)} USDC. Saved in your sell history below.`,
       );
       setSellQuote(null);
       void load();
@@ -448,7 +471,7 @@ export default function LongTailPositions({
       {notice && <p role="status">{notice}</p>}
       {loading && rows.length === 0 && <p>Loading your Long Tail bets...</p>}
       {listError && rows.length === 0 && <p>{listError}</p>}
-      {!loading && !listError && rows.length === 0 && (
+      {!loading && !listError && rows.length === 0 && sells.length === 0 && (
         <div>
           <p>No Long Tail bets yet.</p>
           <button type="button" className="btn green" onClick={onOpenLongTail}>
@@ -458,6 +481,65 @@ export default function LongTailPositions({
       )}
       {liveRows.length > 0 && <div className="creator-rows">{liveRows.map(renderRow)}</div>}
       {closedRows.length > 0 && <div className="creator-rows">{closedRows.map(renderRow)}</div>}
+      {sells.length > 0 && (
+        <>
+          <h3>Sell history</h3>
+          <div className="creator-rows">
+            {sells.map((sell) => (
+              <div key={sell.txSignature || sell.id} className="creator-row">
+                <span className="creator-row-main">
+                  {sell.image ? <img src={sell.image} alt="" width="28" height="28" /> : null}
+                  <span className="creator-row-name">
+                    <strong>
+                      {sell.symbol || 'Long Tail'}
+                      {sell.durationSecs ? (
+                        <span className="creator-row-duration">
+                          {formatTier2DurationLabel(sell.durationSecs)}
+                        </span>
+                      ) : null}
+                    </strong>
+                    <span>{sell.name || ''}</span>
+                  </span>
+                  <span className="creator-row-status">
+                    Sold {sell.side === TIER2_SIDE_YES ? 'Yes' : 'No'}
+                    {sell.soldAt
+                      ? `, ${new Date(sell.soldAt).toLocaleString(undefined, {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          timeZoneName: 'short',
+                        })}`
+                      : ''}
+                  </span>
+                </span>
+                <span className="creator-row-detail">
+                  {sell.sharesSold !== null
+                    ? `${sell.sharesSold.toFixed(2)} ${sell.side === TIER2_SIDE_YES ? 'Yes' : 'No'} shares sold`
+                    : `${formatUsdc(sell.stakeUsdc)} USDC stake sold`}
+                  {sell.sharesSold !== null ? `, ${formatUsdc(sell.stakeUsdc)} USDC stake` : ''}
+                  {sell.payoutUsdc !== null ? `, paid ${formatUsdc(sell.payoutUsdc)} USDC` : ''}
+                  {sell.sellPriceCents !== null
+                    ? ` at ${sell.sellPriceCents.toFixed(1)}c per share`
+                    : ''}
+                  {sell.txSignature ? (
+                    <>
+                      {' · '}
+                      <a
+                        href={`https://explorer.solana.com/tx/${sell.txSignature}?cluster=devnet`}
+                        target="_blank"
+                        rel="noopener"
+                      >
+                        Transaction
+                      </a>
+                    </>
+                  ) : null}
+                </span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
     </section>
   );
 }

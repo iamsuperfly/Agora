@@ -770,6 +770,75 @@ export async function tier2PrepareSell(args: {
   return { transaction: String(data.transaction), quote: data.quote as Tier2SellQuote };
 }
 
+
+export interface Tier2SellRecord {
+  id: number;
+  wallet: string;
+  marketAddress: string;
+  marketId: number | null;
+  seriesId: string | null;
+  mint: string | null;
+  coingeckoId: string | null;
+  symbol: string | null;
+  name: string | null;
+  image: string | null;
+  durationSecs: number | null;
+  side: number;
+  stakeUsdc: number;
+  sharesSold: number | null;
+  payoutUsdc: number | null;
+  minPayoutUsdc: number | null;
+  sellPriceCents: number | null;
+  poolSplitPercent: number | null;
+  winProbability: number | null;
+  sellFeeBps: number | null;
+  livePriceUsd: number | null;
+  quoteTs: number | null;
+  txSignature: string | null;
+  soldAt: string | null;
+}
+
+// Record a landed sell in Supabase. The server verifies the
+// transaction on chain and confirms the quote row prepare-sell
+// wrote, so a full sell that leaves a zero position still
+// shows in profile history. Best effort here: sell-history
+// backfills from chain on the next profile load either way.
+export async function tier2RecordSell(args: {
+  wallet: string;
+  txSignature: string;
+  quote: Tier2SellQuote;
+}): Promise<Tier2SellRecord[]> {
+  const res = await apiFetch('/api/tier2?action=record-sell', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      wallet: args.wallet,
+      tx_signature: args.txSignature,
+      quote: args.quote,
+    }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.ok !== true || !Array.isArray(data.sells)) {
+    throw new Error(data?.error || 'Could not record that sell yet.');
+  }
+  return data.sells as Tier2SellRecord[];
+}
+
+// Confirmed sell history for a wallet, newest first. The API
+// backfills any sell missing from Supabase by scanning recent
+// wallet transactions, so sells from before the table existed
+// show here too.
+export async function tier2FetchSellHistory(wallet: string): Promise<Tier2SellRecord[]> {
+  const res = await apiFetch(
+    `/api/tier2?action=sell-history&wallet=${encodeURIComponent(wallet)}`,
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.ok !== true || !Array.isArray(data.sells)) {
+    throw new Error(data?.error || 'Sell history is unavailable right now.');
+  }
+  return data.sells as Tier2SellRecord[];
+}
+
 export interface Tier2MarketListing {
   marketId: number;
   address: string;

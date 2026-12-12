@@ -706,9 +706,8 @@ export default function App() {
   // My multi bets, from Supabase through /api/multi, each with
   // its legs and the live leg markets from the chain, so the
   // slip shows each leg Won or Lost and Claim only when every
-  // leg has won. There is no chain backfill for multi bets: a
-  // multi account is found by its slip id, which only the
-  // bettor knows, so the save after placement is the record.
+  // leg has won. The save after placement is the fast record,
+  // and the list API backfills any slip it missed from chain.
   const [myMultis, setMyMultis] = useState<
     { row: MultiBetRow; legs: { leg: MultiBetRow['legs'][number]; market: ReturnType<typeof decodeMarket> | null }[] }[]
   >([]);
@@ -1343,6 +1342,12 @@ export default function App() {
       setMyBets([]);
       return;
     }
+    // Wait out a load already running instead of dropping this
+    // reload: the reload after placing a bet must read after
+    // the record save, not be skipped because a poll was first.
+    for (let waited = 0; myBetsInFlight.current && waited < 80; waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
     if (myBetsInFlight.current) return;
     myBetsInFlight.current = true;
     setMyBetsLoading(true);
@@ -1784,6 +1789,9 @@ export default function App() {
     if (!publicKey) {
       setMyMultis([]);
       return;
+    }
+    for (let waited = 0; myMultisInFlight.current && waited < 80; waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
     if (myMultisInFlight.current) return;
     myMultisInFlight.current = true;
@@ -3464,6 +3472,13 @@ export default function App() {
   // A multi slip with no picks is a broken save, never show
   // it in My bets, no Claim or Share for a 0-pick slip.
   const visibleMultis = myMultis.filter((m) => m.row.legs.length > 0);
+  // Every open bet, single or multi, for the Cash Out tab. The
+  // featured market card only covers one single market, so a
+  // just-placed multi used to read as no open bets there even
+  // with the slip recorded open in Supabase.
+  const openBetCount =
+    myBets.filter((b) => b.row.status === 'open').length +
+    visibleMultis.filter((m) => m.row.status === 'open').length;
 
   // Status filter for My bets. Active is a saved row still
   // open, Won is won or claimed, Lost is lost, Cashed out is
@@ -4693,7 +4708,7 @@ export default function App() {
         )}
       </section>
       <div className="tabs" id="slip-tabs" role="tablist" aria-label="Cash out and my bets">
-        <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => { setSlipTab('cashout'); setBottomChoice('home'); }}>Cash Out</button>
+        <button type="button" role="tab" aria-selected={slipTab === 'cashout'} className={`tab${slipTab === 'cashout' ? ' active' : ''}`} onClick={() => { setBetsFilter('all'); setStatusFilter('active'); setSlipTab('cashout'); setBottomChoice('home'); }}>Cash Out</button>
         <button type="button" role="tab" aria-selected={slipTab === 'mybets'} className={`tab${slipTab === 'mybets' ? ' active' : ''}`} onClick={() => { setSlipTab('mybets'); setBottomChoice('openbets'); }}>My Bets</button>
       </div>
       <div className="slip-panel">
@@ -4754,11 +4769,22 @@ export default function App() {
         </section>
       )}
 
-      {market !== null && !cashOutPaused && !canCashOut && !canClaim && (
+      {market !== null && !cashOutPaused && !canCashOut && !canClaim && openBetCount === 0 && (
         <section className="card" id="cashout">
           <h2>Cash out</h2>
           <p>No open bets to cash out right now.</p>
         </section>
+      )}
+      {openBetCount > 0 && (
+        <>
+          {!canCashOut && !cashOutPaused && (
+            <section className="card" id="cashout-open">
+              <h2>Cash out</h2>
+              <p>Your open bets are below. Cash out any of them there.</p>
+            </section>
+          )}
+          {publicKey ? myBetsSection : <p>Connect a wallet to see your bets.</p>}
+        </>
       )}
               </>
             )}
