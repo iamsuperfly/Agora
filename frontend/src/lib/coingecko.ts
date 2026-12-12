@@ -10,7 +10,7 @@
 // from any display price.
 import { apiUrl } from './api';
 import { Connection } from '@solana/web3.js';
-import { postedPricePda } from './solana';
+import { fetchAccountsBatched, postedPricePda } from './solana';
 
 export interface LivePrice {
   priceUsd: number;
@@ -26,7 +26,7 @@ const COINGECKO_IDS: Record<string, string> = {
   BTC: 'bitcoin',
 };
 
-async function fetchJson(url: string, timeoutMs = 8000): Promise<unknown> {
+async function fetchJson(url: string, timeoutMs = 6000): Promise<unknown> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -205,8 +205,9 @@ export async function fetchPostedPrices(
   const out: Record<string, { priceUsd: number; postedAt: number } | null> = {};
   if (assets.length === 0) return out;
   try {
+    void connection;
     const addresses = assets.map((a) => postedPricePda(a)[0]);
-    const infos = await connection.getMultipleAccountsInfo(addresses);
+    const infos = await fetchAccountsBatched(addresses);
     assets.forEach((asset, i) => {
       const info = infos[i];
       if (!info || info.data.length < 64) {

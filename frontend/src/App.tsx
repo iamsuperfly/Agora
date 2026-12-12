@@ -1618,7 +1618,7 @@ export default function App() {
     if (settledInFlight.current) return false;
     settledInFlight.current = true;
     const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 20_000);
+    const timeout = setTimeout(() => ctrl.abort(), 12_000);
     try {
       const r = await fetch(apiUrl('/api/settled'), {
         method: 'POST',
@@ -4092,24 +4092,7 @@ export default function App() {
     if (rowMarketsInFlight.current) return;
     rowMarketsInFlight.current = true;
     try {
-      let infos: ({ data: Uint8Array } | null)[] | null = null;
-      for (const url of RPC_ENDPOINTS) {
-        try {
-          const endpointConn = makeConnection(url);
-          const res = await Promise.race([
-            endpointConn.getMultipleAccountsInfo(rowMarketAddrs.map((a) => a.addr)),
-            new Promise<never>((_resolve, reject) =>
-              setTimeout(() => reject(new Error('request timed out')), 8_000),
-            ),
-          ]);
-          infos = res;
-          break;
-        } catch {
-          // Try the next endpoint.
-        }
-      }
-      if (!infos) return;
-      const fresh = infos;
+      const fresh = await fetchAccountsBatched(rowMarketAddrs.map((a) => a.addr));
       setRowMarkets((prev) => {
         const next: Record<string, ReturnType<typeof decodeMarket>> = {};
         for (const { addr } of rowMarketAddrs) {
@@ -4127,6 +4110,8 @@ export default function App() {
         });
         return next;
       });
+    } catch {
+      // Keep every last known market, next tick retries.
     } finally {
       rowMarketsInFlight.current = false;
     }

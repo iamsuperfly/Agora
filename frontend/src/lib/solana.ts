@@ -336,30 +336,61 @@ export async function fetchAccountInfoWithRetry(
 // cache is deliberately NOT consulted here: this is the
 // refresh path, it must read the chain, not a 15 second old
 // copy, or the board would lag a full extra tick.
+const batchedReadInFlight = new Map<
+  string,
+  Promise<({ data: Uint8Array } | null)[]>
+>();
+
 export async function fetchAccountsBatched(
   addresses: PublicKey[],
 ): Promise<({ data: Uint8Array } | null)[]> {
   if (addresses.length === 0) return [];
-  let lastError: unknown = null;
-  for (const url of RPC_ENDPOINTS) {
-    try {
-      const infos = await Promise.race([
-        connectionFor(url).getMultipleAccountsInfo(addresses),
-        new Promise<never>((_resolve, reject) =>
-          setTimeout(() => reject(new Error('request timed out')), 8_000),
-        ),
-      ]);
-      return infos.map((info, i) => {
-        if (!info) return null;
-        const data = new Uint8Array(info.data);
-        cacheSet(addresses[i], data);
-        return { data };
-      });
-    } catch (e) {
-      lastError = e;
+  // Hard refresh used to fire the same account batch from the
+  // featured market, every row, posted prices and profile at
+  // once. Each proxied read takes about a second alone and
+  // several seconds queued, so identical in-flight batches now
+  // share one request. The proxy gets one retry, the public
+  // fallback gets a short window only, and the whole read is
+  // bounded well inside the 10 second poll that drives it.
+  const key = addresses.map((a) => a.toBase58()).join(',');
+  const shared = batchedReadInFlight.get(key);
+  if (shared) return shared;
+  const read = (async () => {
+    let lastError: unknown = null;
+    for (let endpointIndex = 0; endpointIndex < RPC_ENDPOINTS.length; endpointIndex += 1) {
+      const url = RPC_ENDPOINTS[endpointIndex];
+      const attempts = endpointIndex === 0 ? 2 : 1;
+      const timeoutMs = endpointIndex === 0 ? 6_000 : 4_000;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+          const infos = await Promise.race([
+            connectionFor(url).getMultipleAccountsInfo(addresses),
+            new Promise<never>((_resolve, reject) =>
+              setTimeout(() => reject(new Error('request timed out')), timeoutMs),
+            ),
+          ]);
+          return infos.map((info, i) => {
+            if (!info) return null;
+            const data = new Uint8Array(info.data);
+            cacheSet(addresses[i], data);
+            return { data };
+          });
+        } catch (e) {
+          lastError = e;
+          if (attempt < attempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+        }
+      }
     }
+    throw lastError instanceof Error ? lastError : new Error('batched account read failed');
+  })();
+  batchedReadInFlight.set(key, read);
+  try {
+    return await read;
+  } finally {
+    batchedReadInFlight.delete(key);
   }
-  throw lastError instanceof Error ? lastError : new Error('batched account read failed');
 }
 
 // Confirm a transaction by polling over HTTPS, never a websocket.
