@@ -373,18 +373,9 @@ function betInputFor(found: FoundBet): BetInput {
   };
 }
 
-function formatTimeLeft(secs: number): string {
-  if (secs <= 0) return 'Closed';
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
-  return `${m}m ${String(s).padStart(2, '0')}s`;
-}
-
-// Price age for the trust UI, 11 Dec 2026: same compact shape
-// as formatTimeLeft, so "updated 12s ago" and "updated 4m 05s
-// ago" read like the rest of the site.
+// Price age for the trust UI, 11 Dec 2026: compact shape, so
+// "updated 12s ago" and "updated 4m 05s ago" read like the
+// rest of the site.
 function formatPriceAge(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
   if (s < 60) return `${s}s`;
@@ -770,9 +761,6 @@ export default function App() {
   const series = assetSeries[duration] ?? assetSeries[0] ?? SERIES[duration];
   const seriesClose = closeTsFor(series, nowSecs);
   const previewThreshold = livePrice ? roundThresholdUsd(livePrice.priceUsd, asset) : null;
-  const previewQuestion = previewThreshold !== null
-    ? questionFor(series, previewThreshold, livePrice?.priceUsd)
-    : `Will ${asset} close above the live price in ${series.label}?`;
 
   // marketId is a bigint that only changes when the epoch
   // rolls, so the market address below is stable for the whole epoch.
@@ -3228,14 +3216,7 @@ export default function App() {
     ? null
     : `${liveChange24h >= 0 ? '+' : '-'}${Math.abs(liveChange24h).toFixed(2)}%`;
   const pctClass = liveChange24h === null ? '' : liveChange24h >= 0 ? 'pct-up' : 'pct-down';
-  const displayQuestion = liveMarket && threshold !== null ? questionFor(series, threshold, livePrice?.priceUsd) : previewQuestion;
   const timeLeft = liveMarket ? Number(liveMarket.closeTs) - nowSecs : seriesClose - nowSecs;
-  // One close for the line under the list, 8 Dec 2026: the
-  // clock and the countdown come from the same timestamp.
-  // Before this the clock came from the selected series and
-  // the countdown from the loaded market, so the page said
-  // "Closes 20:30, in 4h 42m" for a market closing at 01:00.
-  const displayCloseTs = liveMarket ? Number(liveMarket.closeTs) : seriesClose;
   // Odds, v2, live. Winners are paid their stake times the
   // locked odds from the payout pool. The odds for a new bet move
   // with the live price, with time left, and with the inventory
@@ -4412,7 +4393,6 @@ export default function App() {
         <div className="markets">
       <section className="market-list" aria-label="Markets">
         <h2>{assetClass === 'crypto' ? 'Top 20 crypto' : 'Top 20 stocks'}</h2>
-        <p className="market-note">{displayQuestion} Closes {formatCloseTime(displayCloseTs)}, in {formatTimeLeft(timeLeft)}.</p>
         {tierLoading && tierRows.length === 0 && (
           <>
             <p className="market-note">Loading markets...</p>
