@@ -405,3 +405,9 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
   .footer-dev a { flex: 1; text-align: center; white-space: nowrap; }
 }
 .docs-table td:first-child { min-width: 132px; }
+.docs-try { margin: 12px 0; }
+.docs-try-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.docs-try-buttons button { background: #ffd400; color: #050505; border: 1px solid #050505; padding: 10px 14px; font-size: 14px; font-weight: 700; cursor: pointer; }
+.docs-try-buttons button:hover, .docs-try-buttons button.active { background: #050505; color: #ffd400; }
+.docs-try-buttons button:disabled { opacity: 0.6; cursor: wait; }
+.docs-try-output { max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

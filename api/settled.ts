@@ -1286,8 +1286,8 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
       ok: true,
       name: 'Agora Market API',
       version: 'v1',
-      docs: 'https://github.com/iamsuperfly/Agora#agora-market-api',
-      auth: 'Send X-Agora-Key on every route except this index and POST /api/v1/keys. Keys are free, sign a wallet message, see the README.',
+      docs: 'https://agora-alpha-nine.vercel.app/docs#api',
+      auth: 'Send X-Agora-Key on every route except this index and POST /api/v1/keys. Keys are free, sign a wallet message, see the docs.',
       endpoints: [
         'POST /api/v1/keys',
         'GET /api/v1/prices',
