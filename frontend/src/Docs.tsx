@@ -29,11 +29,11 @@ const ENDPOINTS: Array<[string, string]> = [
   ['GET /api/v1/prices', 'Live prices, top 20 crypto and top 20 stocks from the daily lock.'],
   ['GET /api/v1/markets', 'Tier 1 markets with live odds. Filters: asset_class=stocks|crypto, asset=NVDA, duration=30m|1h|4h|1d.'],
   ['GET /api/v1/markets/{id}', 'One Tier 1 market, current, settled or older.'],
-  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and pool split percents, public for 24 hours from series creation. Legs carry createdTs, startPriceTs and closePriceTs. Filter: status=open|closed.'],
-  ['GET /api/v1/long-tail/{id}', 'One series by series id, or by any leg market id, inside the 24 hour public window.'],
-  ['GET /api/v1/settled', 'Settled Tier 1 results, markets with bets first, stakes and bet counts.'],
+  ['GET /api/v1/long-tail', 'Long Tail markets with legs, pools and pool split percents, public for 24 hours from creation. Legs carry createdTs, startPriceTs and closePriceTs. Filter: status=open|closed.'],
+  ['GET /api/v1/long-tail/{id}', 'Markets for one token by id, or by any leg market id, inside the 24 hour public window.'],
+  ['GET /api/v1/settled', 'Settled Tier 1 results, newest close first, stakes and bet counts.'],
   ['GET /api/v1/booking/{code}', 'A booking code slip: locked odds, live odds, finished legs marked with their result.'],
-  ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks series creation runs.'],
+  ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks market creation runs.'],
 ];
 
 // Browser try buttons use fixed server side demo calls. No API key
@@ -209,7 +209,7 @@ export default function Docs() {
             <p>
               Agora takes the other side of every Tier 1 bet, so a market works with one bettor. No AMM,
               no order book, no waiting for a counterparty. Long Tail is the other half: anyone can open
-              a pool market series on a Solana memecoin by pasting its contract address, after safety
+              pool markets on a Solana memecoin by pasting its contract address, after safety
               checks run on CoinGecko onchain data.
             </p>
             <p>Data by CoinGecko API. Markets, pools and payouts live on Solana devnet.</p>
@@ -267,18 +267,18 @@ export default function Docs() {
             <h2>Long Tail</h2>
             <p>
               Long Tail is market infrastructure for the assets after the head. Paste a Solana memecoin
-              contract address, Agora checks it, you sign once, and a Yes or No pool market series goes
+              contract address, Agora checks it, you sign once, and Yes or No pool markets go
               live: one leg per duration held in the program config, shown under the 30m, 1h, 4h and 1d
               tabs. The creator picks the token only, never the duration, and chooses nothing else.
               Name, logo, live price, starting price and leg durations all come from Agora and the
-              config, so a creator cannot rig their own series.
+              config, so a creator cannot rig their own markets.
             </p>
             <h3>Calendar closes and the 24 hour window</h3>
             <p>
               Each leg closes at the next UTC calendar boundary for its nominal
               duration: 30m legs on the half hour, 1h legs on the hour, 4h legs
               every four hours, 1d legs at UTC midnight. If under 5 minutes
-              remains to that boundary when the series is created, the leg rolls
+              remains to that boundary when the markets are created, the leg rolls
               to the following boundary instead. The duration label is the
               boundary spacing, so a leg can run shorter than its label, or a
               little longer after a roll. The exact close time on the leg is what
@@ -286,19 +286,19 @@ export default function Docs() {
             </p>
             <p>
               The starting price is a fresh CoinGecko price fetched when the
-              series is prepared, stored on every leg with its exact timestamp.
-              A price over 5 minutes old is refused, so a series never opens on a
+              markets are prepared, stored on every leg with its exact timestamp.
+              A price over 5 minutes old is refused, so markets never open on a
               stale start. Settlement is close stamped the same way: the result
               uses the CoinGecko price stamped at the close, and that timestamp
               is stored on the leg next to the close price.
             </p>
             <p>
-              A series is public in the Long Tail tab and the Market API for 24
+              Markets are public in the Long Tail tab and the Market API for 24
               hours from its earliest leg creation. After that it leaves the
               public list completely, even if a leg is still open or a payout is
               unclaimed. Nothing is lost: My Long Tail bets in your profile keeps
               every position, so you can still sell before close and claim after
-              it, and My Long Tail keeps created series and creator fees.
+              it, and My Long Tail keeps created markets and creator fees.
             </p>
             <h3>Safety checks</h3>
             <ul>
@@ -306,11 +306,11 @@ export default function Docs() {
               <li>DEX liquidity at least 50,000 USD and 24 hour volume at least 10,000 USD.</li>
               <li>GT score at least 60.</li>
               <li>Mint and freeze authority revoked, read from the mint account on chain.</li>
-              <li>One live series per token, and at most 3 live series per wallet.</li>
+              <li>Live markets for one token at a time, and at most 3 live market groups per wallet.</li>
             </ul>
             <p>
               A token that fails gets plain reasons with the numbers. Creation also needs the Agora
-              recorder signature after the checks pass, so a series cannot be created by calling the
+              recorder signature after the checks pass, so markets cannot be created by calling the
               program directly and skipping the checks.
             </p>
             <h3>Shares and pools</h3>
@@ -330,7 +330,7 @@ export default function Docs() {
               Bets are 1 to 50 USDC, repeat bets and both sides allowed, no multi. Winners
               split the leg pool after a 2 percent pool fee: 1.5 percent to Agora, 0.5 percent to the
               creator, paid automatically to the creator wallet as each leg resolves. There is nothing
-              for a creator to claim, and the creator cannot bet on any leg of their own series, blocked
+              for a creator to claim, and the creator cannot bet on any leg of their own markets, blocked
               on chain.
             </p>
             <h3>Sell shares</h3>
@@ -345,10 +345,10 @@ export default function Docs() {
               transaction, so selling your whole position does not make it disappear.
             </p>
             <p>
-              The creation fee is charged once per series, not once per leg. Its amount is read live
+              The creation fee is charged once for the markets, not once per leg. Its amount is read live
               from the program config, and the exact amount is shown at the check step before you sign.
               Creators risk nothing beyond that fee. My Long Tail in your profile shows total creator
-              fees earned across every leg and series.
+              fees earned across every leg and market group.
             </p>
           </section>
 
@@ -365,14 +365,14 @@ export default function Docs() {
             <p>
               Long Tail legs settle the same way, each leg at its own UTC calendar
               boundary close, on the CoinGecko price stamped at that close, so a
-              series resolves leg by leg. The start price and the settlement price
+              markets resolve leg by leg. The start price and the settlement price
               both carry their exact timestamps on chain, startPriceTs and
               closePriceTs, so anyone can check which price opened the leg and
               which price closed it. If a leg is still unresolved after its close
               plus the grace window in config, anyone can void that leg and every stake in it is
               refunded in full. If the token rugs, liquidity collapses or the price feed dies, the
               affected leg voids with full refunds while the other legs keep running.
-              A series leaves the public list 24 hours after creation, settlement
+              Markets leave the public list 24 hours after creation, settlement
               and claims carry on regardless, from the profile.
             </p>
             <p>
@@ -386,7 +386,7 @@ export default function Docs() {
             <p>
               Agora is market infrastructure, so the markets are readable by other builders, not only by
               this site. The Agora Market API is a free, read only REST API over the same markets, pools
-              and prices the site shows. Nothing in it moves money: betting and series creation still
+              and prices the site shows. Nothing in it moves money: betting and market creation still
               happen with a wallet signature, and Long Tail creation still needs the Agora recorder
               signature after the safety checks pass.
             </p>
@@ -436,17 +436,17 @@ Time: <unix seconds>`}</pre>
             <p>curl, stock markets settling every half hour:</p>
             <pre>{`curl -H "X-Agora-Key: $AGORA_API_KEY" \\
   'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/markets?asset_class=stocks&duration=30m'`}</pre>
-            <p>JavaScript, Long Tail series and pools:</p>
+            <p>JavaScript, Long Tail markets and pools:</p>
             <pre>{`const res = await fetch('https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/long-tail?status=open', {
   headers: { 'X-Agora-Key': process.env.AGORA_API_KEY },
 });
-const { series } = await res.json();
-for (const s of series) {
+const { markets } = await res.json();
+for (const s of markets) {
   for (const leg of s.legs) {
     console.log(s.symbol, leg.duration, leg.yesPoolPercent + '%', leg.yesPoolUsdc, leg.noPoolUsdc, leg.closeTs, leg.startPriceTs);
   }
 }`}</pre>
-            <p>Python, check a token before creating a series:</p>
+            <p>Python, check a token before creating markets:</p>
             <pre>{`import os, requests
 
 res = requests.post(
@@ -461,12 +461,12 @@ print(res.json())`}</pre>
               odds agree.
             </p>
             <p>
-              Long Tail in the API follows the public window: a series is returned
+              Long Tail in the API follows the public window: markets are returned
               for 24 hours from its earliest leg creation, closed legs inside the
               window included, then it is gone from <code>/long-tail</code> even if
               a leg is open or unclaimed. Each leg carries <code>createdTs</code>,{' '}
               <code>startPriceTs</code> and <code>closePriceTs</code> where the
-              market account has them, and each series carries{' '}
+              market account has them, and each market group carries{' '}
               <code>visibleUntilTs</code>. Leg closes are UTC calendar boundaries
               for the nominal duration, rolling one boundary when under 300
               seconds remained at creation.
@@ -524,14 +524,14 @@ print(res.json())`}</pre>
               locked total odds from when it was booked and the live total for the legs still open,
               labelled separately. Copying a code fills your slip at the live odds.
             </p>
-            <h3>Why did a Long Tail series disappear, and where is my claim?</h3>
+            <h3>Why did Long Tail markets disappear, and where is my claim?</h3>
             <p>
-              A series is public for 24 hours from creation, then it leaves the
+              Markets are public for 24 hours from creation, then they leave the
               Long Tail tab and the Market API, even if a leg is still open or a
               payout is unclaimed. Your money is not gone. My Long Tail bets in
               your profile keeps every position with no time cut, so sell before
               close and claim after the result from there. Creators see their
-              series and fees in My Long Tail the same way.
+              markets and fees in My Long Tail the same way.
             </p>
             <h3>Why does a 1d leg close in under a day?</h3>
             <p>

@@ -369,7 +369,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       onNeedWallet();
       return;
     }
-    setBusy('Get series ready');
+    setBusy('Get markets ready');
     setNotice('');
     try {
       const ready = await tier2PrepareCreate(check.token.mint, publicKey.toBase58());
@@ -378,7 +378,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       setNotice(
         err instanceof Error && err.message
           ? err.message
-          : 'Could not get the series ready, try again.',
+          : 'Could not get the markets ready, try again.',
       );
     } finally {
       setBusy('');
@@ -397,8 +397,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       for (let i = 0; i < ready.transactions.length; i += 1) {
         setBusy(
           ready.transactions.length > 1
-            ? `Create series, step ${i + 1} of ${ready.transactions.length}`
-            : 'Create series',
+            ? `Create markets, step ${i + 1} of ${ready.transactions.length}`
+            : 'Create markets',
         );
         const tx = Transaction.from(Buffer.from(ready.transactions[i], 'base64'));
         const sig = await sendWalletTransaction(tx, connection, publicKey, sendTransaction, () =>
@@ -412,10 +412,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       setPrepared(null);
       setNotice(
         signatures.length > 0
-          ? `Only part of the series was created, ${signatures.length} of ${ready.transactions.length} steps done. Check the list below before trying again.${plain ? ` ${plain}` : ''}`
+          ? `Only part of the markets were created, ${signatures.length} of ${ready.transactions.length} steps done. Check the list below before trying again.${plain ? ` ${plain}` : ''}`
           : plain
-            ? `Create series failed. ${plain}`
-            : 'Create series failed, try again.',
+            ? `Creating markets failed. ${plain}`
+            : 'Creating markets failed, try again.',
       );
       void load();
       return;
@@ -463,10 +463,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         startPriceTs: ready.startPriceTs,
         createTx: signatures[0],
       });
-      setNotice(`Series live for ${ready.token.symbol}: ${labels}.`);
+      setNotice(`Markets live for ${ready.token.symbol}: ${labels}.`);
     } catch {
       setNotice(
-        'Your series was created, but it is not showing in the list yet. Check back in a moment.',
+        'Your markets were created, but they are not showing in the list yet. Check back in a moment.',
       );
     }
     setPrepared(null);
@@ -767,8 +767,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       <section className="card" id="t2-create">
         <h2>Create a Market</h2>
         <p>
-          Any asset CoinGecko knows becomes a series. Paste a Solana token contract
-          address, Agora checks it, you sign once, and the series opens
+          Any asset CoinGecko knows can get markets. Paste a Solana token contract
+          address, Agora checks it, you sign once, and the markets open
           {configLabels.length > 0
             ? ` with ${configLabels.join(', ')} markets`
             : ' with markets at different durations'}
@@ -776,8 +776,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           calendar boundary for its duration, rolling to the following boundary
           if under 5 minutes remains, so check the exact close time on each leg.
           Each pool is seeded half Yes and half No. You earn a share of each
-          pool and cannot bet on your own markets. A series shows here for 24
-          hours from creation, then it leaves this list. Your profile keeps it
+          pool and cannot bet on your own markets. Markets show here for 24
+          hours from creation, then they leave this list. Your profile keeps them
           for claims and creator fees after that.
         </p>
         <label htmlFor="t2-mint">Token contract address</label>
@@ -816,11 +816,11 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               {check.token.freezeAuthorityRevoked ? 'wallets cannot be frozen' : 'wallets can still be frozen'}
             </p>
             {check.creatorLiveCount !== null && publicKey && (
-              <p>You have {check.creatorLiveCount} live series.</p>
+              <p>You have {check.creatorLiveCount} live market groups.</p>
             )}
             {config && configLabels.length > 0 && configSeedTotal !== null && (
               <p>
-                Series: {configLabels.join(', ')}. Fee {config.creatorFeeSol} SOL once.
+                Markets: {configLabels.join(', ')}. Fee {config.creatorFeeSol} SOL once.
                 Seed {config.seedUsdc} USDC per market, {configSeedTotal} USDC in total.
               </p>
             )}
@@ -828,13 +828,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         )}
         {check && check.liveMarket && (
           <p>
-            This token already has a live series.{' '}
-            <a href={`#t2-${check.liveMarket.address}`}>Go to that series and bet there.</a>
+            This token already has a live market groups.{' '}
+            <a href={`#t2-${check.liveMarket.address}`}>Go to those markets and bet there.</a>
           </p>
         )}
         {check && !check.ok && check.reasons.length > 0 && (
           <div>
-            <p>This series cannot be created:</p>
+            <p>These markets cannot be created:</p>
             {check.reasons.map((reason) => (
               <p key={reason}>{reason}</p>
             ))}
@@ -843,21 +843,21 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         {check?.ok && check.token && !check.liveMarket && !prepared && (
           <div>
             <p>
-              The starting price is a fresh live price fetched when the series is
+              The starting price is a fresh live price fetched when the markets are
               prepared, about {formatTokenPriceUsd(check.token.priceUsd)} now, with
               its exact timestamp stored on every leg. A price over 5 minutes old
               is refused. You earn a share of each pool at settlement and cannot
               bet on these markets.
             </p>
             <button type="button" className="btn green" disabled={!!busy} onClick={() => void onPrepareCreate()}>
-              {publicKey ? 'Create series' : 'Connect wallet to create'}
+              {publicKey ? 'Create markets' : 'Connect wallet to create'}
             </button>
           </div>
         )}
         {prepared && (
           <div className="info-panel">
             <p>
-              <strong>{prepared.token.symbol}</strong> series ready:{' '}
+              <strong>{prepared.token.symbol}</strong> markets ready:{' '}
               {[...prepared.markets]
                 .sort((a, b) => a.durationSecs - b.durationSecs)
                 .map((leg) => formatTier2DurationLabel(leg.durationSecs))
@@ -884,14 +884,14 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               boundary, the exact close shows on the leg once it is live.
             </p>
             <p>
-              Fee {prepared.creatorFeeSol} SOL once for the series. Seed{' '}
+              Fee {prepared.creatorFeeSol} SOL once for the markets. Seed{' '}
               {prepared.seedUsdcPerMarket} USDC per market, {prepared.seriesSeedUsdc} USDC
               in total, half Yes and half No in each market.
             </p>
             <p>
               {prepared.transactions.length === 1
-                ? 'You sign once in your wallet and the series goes live.'
-                : `Sign each step in your wallet, in order, and the series goes live.`}
+                ? 'You sign once in your wallet and the markets go live.'
+                : `Sign each step in your wallet, in order, and the markets go live.`}
             </p>
             <button type="button" className="btn green" disabled={!!busy} onClick={() => void onSignPrepared()}>
               {prepared.transactions.length === 1
@@ -908,12 +908,12 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       <section className="market-list" aria-label="Long Tail">
         <h2>Long Tail</h2>
         <p className="market-note">
-          Each series has markets at different durations. Pick a duration: will the
+          Each token has markets at different durations. Pick a duration: will the
           price go up or down by that close? Yes is up, No is down. Legs close at
           UTC calendar boundaries, so the exact close time on the leg is what
           counts, not the duration label alone. Bets are{' '}
           {TIER2_MIN_BET_USDC} to {TIER2_MAX_BET_USDC} USDC, winners split the pool.
-          A series is public here for 24 hours from creation, then it leaves this
+          Markets are public here for 24 hours from creation, then they leave this
           list even if a leg is open or unclaimed. Claim from your profile after
           that.
         </p>
@@ -936,7 +936,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
         )}
         {listError && listings.length === 0 && <p className="market-note">{listError}</p>}
         {!loading && !listError && liveGroups.length === 0 && (
-          <p className="market-note">No live series yet. Create the first one above.</p>
+          <p className="market-note">No live Long Tail markets yet. Create the first ones above.</p>
         )}
         {liveGroups.map(renderGroup)}
       </section>
@@ -947,7 +947,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
           <p className="market-note">
             Closed legs inside the 24 hour public window. Settlement uses the
             CoinGecko price stamped at the close, shown on each leg. After the
-            window the series leaves this list, and any claim stays in your
+            window the markets leave this list, and any claim stays in your
             profile under My Long Tail bets.
           </p>
           {closedGroups.map(renderGroup)}

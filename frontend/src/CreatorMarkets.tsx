@@ -120,7 +120,7 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         });
       }
     } catch {
-      setListError('Your created series are unavailable right now. Trying again.');
+      setListError('Your created markets are unavailable right now. Trying again.');
     } finally {
       setLoading(false);
       loadInFlight.current = false;
@@ -263,20 +263,20 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
         <div className="creator-total-big">{formatUsdc(totalFeesUsdc)} USDC</div>
         <div className="creator-total-lbl">Total earned from creator fees</div>
         <p>
-          {liveSeriesCount} of {TIER2_MAX_LIVE_CREATED} live series. Creator fees
+          {liveSeriesCount} of {TIER2_MAX_LIVE_CREATED} live market groups. Creator fees
           are {TIER2_CREATOR_FEE_BPS / 100} percent of the pool, paid to your wallet automatically when a market
-          resolves, across every leg of your series. There is nothing to claim.
-          A series leaves the public Long Tail list 24 hours after creation,
-          your created series and fees stay here after that.
+          resolves, across every leg of your markets. There is nothing to claim.
+          Markets leave the public Long Tail list 24 hours after creation,
+          your created markets and fees stay here after that.
         </p>
       </div>
-      {loading && listings.length === 0 && <p>Loading your created series...</p>}
+      {loading && listings.length === 0 && <p>Loading your created markets...</p>}
       {listError && listings.length === 0 && <p>{listError}</p>}
       {!loading && !listError && listings.length === 0 && (
         <div>
-          <p>You have not created a series yet.</p>
+          <p>You have not created markets yet.</p>
           <button type="button" className="btn green" onClick={onOpenLongTail}>
-            Create a series on Long Tail
+            Create markets on Long Tail
           </button>
         </div>
       )}

@@ -525,10 +525,11 @@ async function settledListHandler(req: any, res: any): Promise<void> {
     });
   }
   settled.sort((a, b) => b.closeTs - a.closeTs || b.marketId - a.marketId);
-  // Prefer settled markets with bets, Superfly 12 Dec 2026:
-  // bet counts are worked out for every settled candidate in
-  // the scan, then markets with bets list first, newest close
-  // first inside each group, and the list still caps at ten.
+  // Last ten settled means newest close first, fixed 12 Dec
+  // 2026. Bet counts are worked out for every settled
+  // candidate in the scan and only break ties inside the
+  // same close time, so an older market with bets can never
+  // outrank a fresher close. The list still caps at ten.
   const top = settled;
   // Odds offered: earliest recorded bet per side, singles in bets
   // and multi slip legs in multi_legs. A failure here leaves the
@@ -654,8 +655,9 @@ async function settledListHandler(req: any, res: any): Promise<void> {
     console.error('[Agora] settled odds failed', reason);
   }
   markets.sort((a, b) =>
-    Number((b.betCount ?? 0) > 0) - Number((a.betCount ?? 0) > 0) ||
     b.closeTs - a.closeTs ||
+    Number((b.betCount ?? 0) > 0) - Number((a.betCount ?? 0) > 0) ||
+    (b.stakedUsdc ?? 0) - (a.stakedUsdc ?? 0) ||
     b.marketId - a.marketId);
   const shown = markets.slice(0, 10);
   await Promise.all(shown.map(async (entry) => {
@@ -1538,8 +1540,8 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
         'GET /api/v1/prices',
         'GET /api/v1/markets?asset_class=stocks|crypto&asset=NVDA&duration=30m|1h|4h|1d',
         'GET /api/v1/markets/{id}',
-        'GET /api/v1/long-tail?status=open|closed (public for 24 hours from series creation, legs carry createdTs, startPriceTs, closePriceTs)',
-        'GET /api/v1/long-tail/{seriesId or leg id}',
+        'GET /api/v1/long-tail?status=open|closed (public for 24 hours from creation, legs carry createdTs, startPriceTs, closePriceTs)',
+        'GET /api/v1/long-tail/{id or leg id}',
         'GET /api/v1/settled',
         'GET /api/v1/booking/{code}',
         'POST /api/v1/long-tail/check { mint, creator? }',
@@ -1713,11 +1715,15 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
         !status || (status === 'open'
           ? leg.status === 'open' && leg.closeTs > now
           : leg.closeTs <= now));
+      const grouped = v1GroupSeries(filtered);
       v1SendCached(res, cacheKey, 200, {
         ok: true,
         count: filtered.length,
-        series: v1GroupSeries(filtered),
-        data: 'Data by CoinGecko API. A series is public for 24 hours from its earliest leg creation, then it leaves this API even if a leg is open or unclaimed, claims stay in the profile. Legs close at UTC calendar boundaries for their nominal duration and carry createdTs, startPriceTs and closePriceTs. Share cent prices move until each leg closes, the payout is never a fixed amount.',
+        // markets is the current label, series stays as a
+        // compatibility alias with the same value.
+        markets: grouped,
+        series: grouped,
+        data: 'Data by CoinGecko API. Markets are public for 24 hours from the earliest leg creation, then they leave this API even if a leg is open or unclaimed, claims stay in the profile. Legs close at UTC calendar boundaries for their nominal duration and carry createdTs, startPriceTs and closePriceTs. Share cent prices move until each leg closes, the payout is never a fixed amount.',
       });
       return;
     }
@@ -1731,10 +1737,10 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
       const series = v1GroupSeries(legs).find((s) =>
         s.seriesId === wanted || s.legs.some((leg: any) => String(leg.id) === wanted));
       if (!series) {
-        v1Error(res, 404, 'not_found', 'That Long Tail series was not found.');
+        v1Error(res, 404, 'not_found', 'Those Long Tail markets were not found.');
         return;
       }
-      json(res, 200, { ok: true, series });
+      json(res, 200, { ok: true, markets: series, series });
       return;
     }
 

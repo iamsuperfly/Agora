@@ -676,7 +676,7 @@ export async function tier2PrepareCreate(
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || data.ok !== true) {
     const reasons = Array.isArray(data?.reasons) ? data.reasons.map(String) : [];
-    throw new Error(reasons[0] || data?.error || 'Could not get the series ready, try again.');
+    throw new Error(reasons[0] || data?.error || 'Could not get the markets ready, try again.');
   }
   const transactions = Array.isArray(data.transactions)
     ? data.transactions.map(String).filter(Boolean)
@@ -690,7 +690,7 @@ export async function tier2PrepareCreate(
       }))
     : [];
   if (transactions.length === 0 || markets.length === 0 || !data.seriesId) {
-    throw new Error('Could not get the series ready, try again.');
+    throw new Error('Could not get the markets ready, try again.');
   }
   return {
     transactions,
@@ -1140,10 +1140,10 @@ export function tier2PlainTxError(err: unknown): string {
     return 'This market cannot be cancelled yet.';
   }
   if (/Custom: 22|0x16\b|RecorderNotSet/i.test(text)) {
-    return 'Series creation is unavailable right now. Try again in a moment.';
+    return 'Market creation is unavailable right now. Try again in a moment.';
   }
   if (/Custom: 23|0x17\b|NotRecorder/i.test(text)) {
-    return 'This series was not approved by Agora checks, so it cannot be created.';
+    return 'These markets were not approved by Agora checks, so they cannot be created.';
   }
   if (/Custom: 26|0x1a\b|SeedCapExceeded/i.test(text)) {
     return 'Long Tail is full for now. Try again after some markets close.';

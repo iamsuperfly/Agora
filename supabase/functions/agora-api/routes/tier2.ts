@@ -624,7 +624,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
     return;
   }
   if (legs.length !== 4) {
-    json(res, 400, { ok: false, error: 'A series has four markets' });
+    json(res, 400, { ok: false, error: 'These markets have four legs' });
     return;
   }
   if (!isPubkey(mint) || !isPubkey(creator)) {
@@ -660,7 +660,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
       !Number.isInteger(leg.durationSecs) || leg.durationSecs <= 0 ||
       !Number.isInteger(leg.closeTs) || leg.closeTs <= 0
     ) {
-      json(res, 400, { ok: false, error: 'Each series market needs a marketId, address, durationSecs and closeTs' });
+      json(res, 400, { ok: false, error: 'Each market needs a marketId, address, durationSecs and closeTs' });
       return;
     }
   }
@@ -669,7 +669,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
     new Set(parsedLegs.map((leg: any) => leg.marketId)).size !== parsedLegs.length ||
     new Set(parsedLegs.map((leg: any) => leg.durationSecs)).size !== parsedLegs.length
   ) {
-    json(res, 400, { ok: false, error: 'Series markets must not repeat an address, marketId or duration' });
+    json(res, 400, { ok: false, error: 'Markets must not repeat an address, marketId or duration' });
     return;
   }
 
@@ -677,14 +677,14 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   try {
     onChainLegs = await Promise.all(parsedLegs.map((leg: any) => readTier2Market(leg.address)));
   } catch {
-    json(res, 502, { ok: false, error: 'Could not check the series. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Could not check the markets. Try again in a moment.' });
     return;
   }
   for (let i = 0; i < parsedLegs.length; i += 1) {
     const leg = parsedLegs[i];
     const onChain = onChainLegs[i];
     if (!onChain) {
-      json(res, 400, { ok: false, error: 'That series was not found' });
+      json(res, 400, { ok: false, error: 'Those markets were not found' });
       return;
     }
     if (
@@ -698,7 +698,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
         onChain.startPriceTs > 0 &&
         onChain.startPriceTs !== startPriceTs)
     ) {
-      json(res, 400, { ok: false, error: 'Series details do not match' });
+      json(res, 400, { ok: false, error: 'Market details do not match' });
       return;
     }
   }
@@ -706,7 +706,7 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
   // timestamp. A mix means the legs did not come from one
   // prepared series. Legacy legs all read zero and pass.
   if (new Set(onChainLegs.map((leg: any) => leg.startPriceTs)).size !== 1) {
-    json(res, 400, { ok: false, error: 'Series details do not match' });
+    json(res, 400, { ok: false, error: 'Market details do not match' });
     return;
   }
 
@@ -724,18 +724,18 @@ async function handleSeriesPost(body: any, res: any): Promise<void> {
     ),
   ]);
   if (Array.isArray(dup) && dup.length > 0) {
-    json(res, 409, { ok: false, error: 'This series is already live' });
+    json(res, 409, { ok: false, error: 'These markets are already live' });
     return;
   }
   const otherLiveForToken = (Array.isArray(liveForToken) ? liveForToken : []).filter(
     (row: any) => String(row.series_id || '') !== seriesId,
   );
   if (otherLiveForToken.length > 0) {
-    json(res, 409, { ok: false, error: 'This token already has a live series' });
+    json(res, 409, { ok: false, error: 'This token already has live markets' });
     return;
   }
   if (liveSeriesCount(creatorLive, seriesId) >= MAX_LIVE_SERIES_PER_CREATOR) {
-    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
+    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live market groups` });
     return;
   }
 
@@ -890,11 +890,11 @@ async function handlePost(req: any, res: any): Promise<void> {
     return;
   }
   if (Array.isArray(liveForToken) && liveForToken.length > 0) {
-    json(res, 409, { ok: false, error: 'This token already has a live series' });
+    json(res, 409, { ok: false, error: 'This token already has live markets' });
     return;
   }
   if (liveSeriesCount(creatorLive) >= MAX_LIVE_SERIES_PER_CREATOR) {
-    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live series` });
+    json(res, 409, { ok: false, error: `You already have ${MAX_LIVE_SERIES_PER_CREATOR} live market groups` });
     return;
   }
 
@@ -1165,7 +1165,7 @@ async function checkToken(mint: string, creator: string): Promise<any> {
   // CoinGecko token: listing, liquidity, volume, price.
   const attrs = cgToken.data?.data?.attributes;
   if (cgToken.status === 404) {
-    reasons.push('This token is not listed on CoinGecko, so it cannot have a series yet.');
+    reasons.push('This token is not listed on CoinGecko, so it cannot have markets yet.');
   } else if (cgToken.status !== 200 || !attrs) {
     reasons.push('Could not check this token on CoinGecko right now. Try again in a moment.');
   } else {
@@ -1187,7 +1187,7 @@ async function checkToken(mint: string, creator: string): Promise<any> {
       freezeAuthorityRevoked: auth.kind === 'ok' ? auth.freezeRevoked : null,
     };
     if (!token.coingeckoId) {
-      reasons.push('This token is not listed on CoinGecko, so it cannot have a series yet.');
+      reasons.push('This token is not listed on CoinGecko, so it cannot have markets yet.');
     }
     if (token.liquidityUsd === null || token.liquidityUsd < MIN_LIQUIDITY_USD) {
       reasons.push(
@@ -1218,18 +1218,18 @@ async function checkToken(mint: string, creator: string): Promise<any> {
     reasons.push('Could not check this token right now. Try again in a moment.');
   } else {
     if (!auth.mintRevoked) {
-      reasons.push('More of this token can still be created, so the supply is not fixed. It cannot have a series.');
+      reasons.push('More of this token can still be created, so the supply is not fixed. It cannot have markets.');
     }
     if (!auth.freezeRevoked) {
-      reasons.push('Wallets holding this token can still be frozen. It cannot have a series.');
+      reasons.push('Wallets holding this token can still be frozen. It cannot have markets.');
     }
   }
 
   // One live series per token, max 3 live series per creator.
   // Any open leg blocks a new series for the token, and the
-  // link points at the earliest closing leg of the live series.
+  // link points at the earliest closing leg of the live market groups.
   if (liveRows === null) {
-    reasons.push('Could not check for an existing series right now. Try again in a moment.');
+    reasons.push('Could not check for existing markets right now. Try again in a moment.');
   } else if (Array.isArray(liveRows) && liveRows.length > 0) {
     const row = liveRows[0];
     liveMarket = {
@@ -1242,16 +1242,16 @@ async function checkToken(mint: string, creator: string): Promise<any> {
           ? null
           : Number(row.duration_secs),
     };
-    reasons.push('This token already has a live series. Bet on that one instead.');
+    reasons.push('This token already has a live market groups. Bet on that one instead.');
   }
   if (creator) {
     if (creatorRows === null) {
-      reasons.push('Could not check your live series right now. Try again in a moment.');
+      reasons.push('Could not check your live markets right now. Try again in a moment.');
     } else if (Array.isArray(creatorRows)) {
       creatorLiveCount = liveSeriesCount(creatorRows);
       if (creatorLiveCount >= MAX_LIVE_SERIES_PER_CREATOR) {
         reasons.push(
-          `You already have ${creatorLiveCount} live series. The limit is ${MAX_LIVE_SERIES_PER_CREATOR} at a time, wait for one to close.`,
+          `You already have ${creatorLiveCount} live market groups. The limit is ${MAX_LIVE_SERIES_PER_CREATOR} at a time, wait for one to close.`,
         );
       }
     }
@@ -1411,7 +1411,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
   const mint = typeof body.mint === 'string' ? body.mint.trim() : '';
   const creator = typeof body.creator === 'string' ? body.creator.trim() : '';
   if (!isPubkey(creator)) {
-    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then create the series.'] });
+    json(res, 200, { ok: false, reasons: ['Connect your wallet first, then create the markets.'] });
     return;
   }
   // Every check runs again here. A check result from the
@@ -1431,25 +1431,25 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
   }
   const startPriceMicroUsd = Math.round(fresh.priceUsd * 1_000_000);
   if (!(startPriceMicroUsd > 0)) {
-    json(res, 200, { ok: false, reasons: ['This token price is too small to start a series.'] });
+    json(res, 200, { ok: false, reasons: ['This token price is too small to start markets.'] });
     return;
   }
   const startPriceUsd = startPriceMicroUsd / 1_000_000;
   const startPriceTs = fresh.startPriceTs;
   const walletSecret = process.env.DEPLOY_WALLET_SECRET;
   if (!walletSecret) {
-    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
     return;
   }
   let recorder: Keypair;
   try {
     recorder = Keypair.fromSecretKey(base58Decode(walletSecret.trim()));
   } catch {
-    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
     return;
   }
   if (recorder.publicKey.toBase58() !== KEEPER_WALLET) {
-    json(res, 500, { ok: false, error: 'Series creation is unavailable right now. Try again in a moment.' });
+    json(res, 500, { ok: false, error: 'Market creation is unavailable right now. Try again in a moment.' });
     return;
   }
   try {
@@ -1468,7 +1468,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
     if (!chainConfig) {
       json(res, 200, {
         ok: false,
-        reasons: ['Series creation is not switched on yet. Try again in a moment.'],
+        reasons: ['Market creation is not switched on yet. Try again in a moment.'],
       });
       return;
     }
@@ -1603,7 +1603,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
       if (first && second) txs = [first, second];
     }
     if (!txs) {
-      json(res, 502, { ok: false, error: 'Could not get the series ready. Try again in a moment.' });
+      json(res, 502, { ok: false, error: 'Could not get the markets ready. Try again in a moment.' });
       return;
     }
     json(res, 200, {
@@ -1627,7 +1627,7 @@ async function handlePrepareCreate(req: any, res: any): Promise<void> {
       seriesSeedUsdc: chainConfig.seedUsdcPerMarket * legs.length,
     });
   } catch {
-    json(res, 502, { ok: false, error: 'Could not get the series ready. Try again in a moment.' });
+    json(res, 502, { ok: false, error: 'Could not get the markets ready. Try again in a moment.' });
   }
 }
 
