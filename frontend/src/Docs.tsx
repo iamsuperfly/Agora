@@ -39,7 +39,11 @@ export default function Docs() {
     const id = window.location.hash.replace('#', '');
     if (id) {
       const el = document.getElementById(id);
-      if (el) window.setTimeout(() => el.scrollIntoView({ block: 'start' }), 50);
+      if (el) {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 64));
+        }));
+      }
     }
   }, []);
 
