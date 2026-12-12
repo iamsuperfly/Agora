@@ -28,6 +28,7 @@ Data by CoinGecko API.
 - Cash out
 - Long Tail, user-created markets
 - How CoinGecko API is used
+- Agora Market API
 - Tech stack
 - Quick start
 - Environment variables
@@ -208,11 +209,7 @@ curl -X POST https://agora-alpha-nine.vercel.app/api/v1/keys \
   -d '{"wallet":"<wallet>","message":"Agora API key\nWallet: <wallet>\nTime: <unix seconds>","signature":"<base64 signature>"}'
 ```
 
-The reply carries your `apiKey`. A public dev key is provided for trying the API straight away, rate limited like any other key:
-
-```
-agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM
-```
+The reply carries your personal `apiKey`. Keep it in your own code as the `AGORA_API_KEY` environment variable, never in a public page or repo. An early public test key was used while the API was being tested, it is now retired and stale, and it no longer works: calls with it return `401`. The docs page try buttons run fixed demo calls through the server, so browser testing needs no key in the page.
 
 Rate limit is 120 requests a minute per key, 10 a minute on `POST /api/v1/long-tail/check` because each check spends CoinGecko quota. Responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. Live prices are cached 60 seconds and market lists 15 seconds server side, so callers share upstream calls instead of burning quota. Errors are plain JSON: `{ "ok": false, "code": "missing_or_bad_key", "error": "..." }`.
 
@@ -221,7 +218,7 @@ Rate limit is 120 requests a minute per key, 10 a minute on `POST /api/v1/long-t
 curl, stock markets settling every half hour:
 
 ```
-curl -H 'X-Agora-Key: agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM' \
+curl -H "X-Agora-Key: $AGORA_API_KEY" \
   'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'
 ```
 

@@ -535,9 +535,11 @@ export default async function handler(req: any, res: any): Promise<void> {
 //   GET  /api/v1/settled         settled Tier 1 results
 //   GET  /api/v1/booking/{code}  booking code slip, live odds
 //   POST /api/v1/long-tail/check token safety checks
+//   GET  /api/v1/demo/{prices,markets,long-tail,settled}
+//        fixed docs demo calls, no key, rate limited by caller
 //
-// Every route except the index and key issuance needs the
-// X-Agora-Key header. A key is free: sign the message
+// Every route except the index, key issuance and the fixed docs
+// demo calls needs the X-Agora-Key header. A key is free: sign the message
 // "Agora API key\nWallet: <wallet>\nTime: <unix seconds>" with
 // the wallet and POST it to /api/v1/keys. The key is
 // agora_<wallet>.<hmac>, the hmac keyed with a server secret
@@ -623,10 +625,19 @@ async function v1KeyForWallet(wallet: string): Promise<string> {
   return `agora_${wallet}.${mac}`;
 }
 
+// Retired public test key. It was published for early API testing,
+// is now stale, and must never authenticate again. Blocking by the
+// wallet inside the key kills that one key only: personal keys for
+// every other wallet keep working, and key issuance for this wallet
+// is refused below so the same key cannot simply be minted again.
+const V1_RETIRED_KEY_WALLETS = new Set([
+  'BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac',
+]);
+
 async function v1VerifyKey(header: unknown): Promise<string | null> {
   if (typeof header !== 'string') return null;
   const m = /^agora_([1-9A-HJ-NP-Za-km-z]{32,44})\.([A-Za-z0-9_-]{16,64})$/.exec(header.trim());
-  if (!m || !v1IsWallet(m[1])) return null;
+  if (!m || !v1IsWallet(m[1]) || V1_RETIRED_KEY_WALLETS.has(m[1])) return null;
   const expected = await v1KeyForWallet(m[1]);
   if (expected.length !== header.trim().length) return null;
   let diff = 0;
@@ -1244,6 +1255,11 @@ async function v1HandleKeys(req: any, res: any): Promise<void> {
       'Message must be exactly "Agora API key\\nWallet: <wallet>\\nTime: <unix seconds>".');
     return;
   }
+  if (V1_RETIRED_KEY_WALLETS.has(wallet)) {
+    v1Error(res, 401, 'key_retired',
+      'That public test key has been retired and no longer works. Sign with your own wallet to get a personal key.');
+    return;
+  }
   if (Math.abs(Math.floor(Date.now() / 1000) - timeSecs) > 600) {
     v1Error(res, 400, 'message_expired', 'That signed message is too old. Sign a fresh one.');
     return;
@@ -1273,7 +1289,7 @@ async function v1HandleKeys(req: any, res: any): Promise<void> {
 
 async function handleV1(req: any, res: any, path: string, params: URLSearchParams): Promise<void> {
   const segments = path.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
-  const route = segments.join('/');
+  let route = segments.join('/');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'content-type, x-agora-key');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -1287,7 +1303,7 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
       name: 'Agora Market API',
       version: 'v1',
       docs: 'https://agora-alpha-nine.vercel.app/docs#api',
-      auth: 'Send X-Agora-Key on every route except this index and POST /api/v1/keys. Keys are free, sign a wallet message, see the docs.',
+      auth: 'Send X-Agora-Key on every route except this index, POST /api/v1/keys and the fixed docs demo calls. Keys are free and personal: sign a wallet message, see the docs. The old public test key is retired and no longer works.',
       endpoints: [
         'POST /api/v1/keys',
         'GET /api/v1/prices',
@@ -1307,14 +1323,38 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
     await v1HandleKeys(req, res);
     return;
   }
-  const wallet = await v1VerifyKey(req.headers?.['x-agora-key']);
-  if (!wallet) {
-    v1Error(res, 401, 'missing_or_bad_key',
-      'Send a valid X-Agora-Key header. Keys are free: POST /api/v1/keys with a signed wallet message, see the README.');
-    return;
+  // Docs demo proxy: four fixed read calls so the browser try
+  // buttons work without embedding any API key in the page. The
+  // route and its filters are fixed here, caller supplied query
+  // values are ignored, and the bucket is the caller address.
+  const demoRoutes: Record<string, string> = {
+    'demo/prices': 'prices',
+    'demo/markets': 'markets',
+    'demo/long-tail': 'long-tail',
+    'demo/settled': 'settled',
+  };
+  const isDemo = req.method === 'GET' && route in demoRoutes;
+  let wallet: string | null = null;
+  if (isDemo) {
+    if (!v1RateLimit(res, `demo:${req.headers?.['x-forwarded-for'] || 'anon'}`, 30)) return;
+    route = demoRoutes[route];
+    params.delete('asset_class'); params.delete('asset'); params.delete('duration');
+    params.delete('status');
+    if (route === 'markets') {
+      params.set('asset_class', 'stocks'); params.set('duration', '30m');
+    }
+    if (route === 'long-tail') params.set('status', 'open');
+    wallet = 'docs-demo';
+  } else {
+    wallet = await v1VerifyKey(req.headers?.['x-agora-key']);
+    if (!wallet) {
+      v1Error(res, 401, 'missing_or_bad_key',
+        'Send a valid X-Agora-Key header. Keys are free: POST /api/v1/keys with a signed wallet message, see the docs. The old public test key is retired and no longer works.');
+      return;
+    }
+    const isCheck = route === 'long-tail/check';
+    if (!v1RateLimit(res, `${isCheck ? 'check' : 'v1'}:${wallet}`, isCheck ? 10 : 120)) return;
   }
-  const isCheck = route === 'long-tail/check';
-  if (!v1RateLimit(res, `${isCheck ? 'check' : 'v1'}:${wallet}`, isCheck ? 10 : 120)) return;
 
   try {
     if (route === 'prices' && req.method === 'GET') {

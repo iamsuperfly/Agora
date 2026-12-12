@@ -33,18 +33,14 @@ const ENDPOINTS: Array<[string, string]> = [
   ['POST /api/v1/long-tail/check', 'Token safety checks for { mint, creator? }, the same checks series creation runs.'],
 ];
 
-// Public dev key, the same one published in the README for trying
-// the API straight away. It is read only and rate limited like any
-// other key, so embedding it here lets anyone test from the browser
-// with one tap. Personal keys stay in headers, never in a URL.
-const PUBLIC_DEV_KEY =
-  'agora_BwWe3Awj3PF8wWmcrcbvCmnLxHpoVtPjKcDcivpbcPac.2PkLiK9XJ_9F7wmKMHKEw_1VxOHoVfSM';
-
-const TRY_CALLS: Array<[string, string]> = [
-  ['Prices', '/api/v1/prices'],
-  ['Stock markets', '/api/v1/markets?asset_class=stocks&duration=30m'],
-  ['Long Tail', '/api/v1/long-tail?status=open'],
-  ['Settled', '/api/v1/settled'],
+// Browser try buttons use fixed server side demo calls. No API key
+// is embedded in this page: the old public test key was retired and
+// blocked, and personal keys belong in your own code headers only.
+const TRY_CALLS: Array<[string, string, string]> = [
+  ['Prices', '/api/v1/demo/prices', 'GET /api/v1/prices'],
+  ['Stock markets', '/api/v1/demo/markets', 'GET /api/v1/markets?asset_class=stocks&duration=30m'],
+  ['Long Tail', '/api/v1/demo/long-tail', 'GET /api/v1/long-tail?status=open'],
+  ['Settled', '/api/v1/demo/settled', 'GET /api/v1/settled'],
 ];
 
 function TryIt() {
@@ -52,20 +48,20 @@ function TryIt() {
   const [output, setOutput] = useState('');
   const [loading, setLoading] = useState(false);
 
-  async function run(label: string, path: string) {
+  async function run(label: string, path: string, shownPath: string) {
     setActive(label);
     setLoading(true);
     setOutput('');
     try {
-      const res = await fetch(path, { headers: { 'X-Agora-Key': PUBLIC_DEV_KEY } });
+      const res = await fetch(path);
       const body = await res.json();
       const text = JSON.stringify(body, null, 2);
       setOutput(
-        `GET ${path}\nStatus ${res.status}\n\n` +
+        `${shownPath}\nStatus ${res.status}\n\n` +
           (text.length > 4000 ? text.slice(0, 4000) + '\n... trimmed, the full reply is longer' : text),
       );
     } catch {
-      setOutput(`GET ${path}\nThe call did not go through. Check your connection and tap again.`);
+      setOutput(`${shownPath}\nThe call did not go through. Check your connection and tap again.`);
     } finally {
       setLoading(false);
     }
@@ -74,13 +70,13 @@ function TryIt() {
   return (
     <div className="docs-try">
       <div className="docs-try-buttons">
-        {TRY_CALLS.map(([label, path]) => (
+        {TRY_CALLS.map(([label, path, shownPath]) => (
           <button
             key={label}
             type="button"
             className={active === label ? 'active' : ''}
             disabled={loading}
-            onClick={() => run(label, path)}
+            onClick={() => run(label, path, shownPath)}
           >
             {loading && active === label ? 'Loading' : `Try ${label.toLowerCase()}`}
           </button>
@@ -301,13 +297,16 @@ export default function Docs() {
 Wallet: <your wallet address>
 Time: <unix seconds>`}</pre>
             <p>
-              The reply carries your <code>apiKey</code>. A public dev key is in the GitHub README for
-              trying the API straight away, rate limited like any other key.
+              The reply carries your personal <code>apiKey</code>. Keep it in your own code as the{' '}
+              <code>AGORA_API_KEY</code> environment variable, never in a public page or repo. An early
+              public test key was used while the API was being tested, it is now retired and stale, and
+              it no longer works.
             </p>
             <h3>Try it in your browser</h3>
             <p>
-              These buttons call the live API with the public dev key sent in the header, the same way
-              your own code would. Tap one and the reply shows here.
+              These buttons run fixed demo calls through the server, so no key sits in this page. Tap
+              one and the live reply shows here. Your own code calls the same endpoints with your
+              personal key in the <code>X-Agora-Key</code> header.
             </p>
             <TryIt />
             <h3>Rate limits</h3>
@@ -321,7 +320,7 @@ Time: <unix seconds>`}</pre>
             </p>
             <h3>Examples</h3>
             <p>curl, stock markets settling every half hour:</p>
-            <pre>{`curl -H 'X-Agora-Key: <your key>' \\
+            <pre>{`curl -H "X-Agora-Key: $AGORA_API_KEY" \\
   'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'`}</pre>
             <p>JavaScript, Long Tail series and pools:</p>
             <pre>{`const res = await fetch('https://agora-alpha-nine.vercel.app/api/v1/long-tail?status=open', {
