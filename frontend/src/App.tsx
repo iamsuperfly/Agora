@@ -20,8 +20,10 @@ import {
   decodeMarket,
   decodeMultiBet,
   decodePosition,
+  configPda,
+  decodeConfig,
   fetchAccountInfoWithRetry,
-  fetchConfig,
+  fetchAccountsBatched,
   fetchWalletUsdcBalance,
   marketPda,
   microUsdToUsd,
@@ -76,6 +78,7 @@ import {
   type SentimentSample,
 } from './lib/sentiment';
 import { AGORA_LOGO_URL } from './lib/logo';
+import { pollWhileVisible } from './lib/polling';
 import Tier2 from './Tier2';
 import CreatorMarkets from './CreatorMarkets';
 import {
@@ -753,11 +756,31 @@ export default function App() {
     if (loadInFlightAddr.current === addr.toBase58()) return;
     loadInFlightAddr.current = addr.toBase58();
     const stillCurrent = () => loadInFlightAddr.current === addr.toBase58();
-    const conn = makeConnection();
     try {
-      let info: { data: Uint8Array } | null;
+      // One batched read for the whole refresh, 12 Dec 2026,
+      // Vercel CPU cut: market, config, the sibling durations
+      // and the wallet position in a single getMultipleAccounts
+      // call through /api/rpc. This used to be up to six
+      // separate calls every 10 seconds, about 2,160 an hour
+      // from one open tab, and /api/rpc was the top CPU
+      // consumer on Vercel. Sibling PDAs derive under the
+      // keeper creator, the same creator this market address
+      // itself derives under, so they are known before the
+      // market is decoded. A Tier market has no siblings, the
+      // list is simply shorter. Nothing on screen changes:
+      // same accounts, same decode, same guards below.
+      const nowSecsLoad = Math.floor(Date.now() / 1000);
+      const sibAddrs = siblingMarketPdas(KEEPER_CREATOR, Number(marketId), nowSecsLoad);
+      const posAddr = publicKey ? positionPda(marketAddress, publicKey)[0] : null;
+      const batchAddrs = [
+        marketAddress,
+        configPda()[0],
+        ...sibAddrs,
+        ...(posAddr ? [posAddr] : []),
+      ];
+      let batch: ({ data: Uint8Array } | null)[];
       try {
-        info = await fetchAccountInfoWithRetry(conn, marketAddress);
+        batch = await fetchAccountsBatched(batchAddrs);
       } catch (e) {
         if (!stillCurrent()) return;
         const reason = e instanceof Error ? e.message : 'unknown error';
@@ -766,6 +789,7 @@ export default function App() {
         setMarketError(`Could not load this market. Trying again.`);
         return;
       }
+      const info = batch[0] ?? null;
       if (!info) {
         if (!stillCurrent()) return;
         setMarket(null);
@@ -798,52 +822,41 @@ export default function App() {
       }
       setMarketError('');
       setMarket(decoded);
-      // Live limits from the config account, best effort:
-      // a failed read keeps the last config, or null, and
-      // the caps below fall back to the defaults.
-      try {
-        const cfg = await fetchConfig(conn);
+      // Live limits from the config account, read in the same
+      // batch above. Best effort: a missing or unreadable
+      // config keeps the last config, or null, and the caps
+      // below fall back to the defaults.
+      const cfgInfo = batch[1] ?? null;
+      if (cfgInfo) {
+        const cfg = decodeConfig(cfgInfo.data);
         if (cfg) setConfigLimits(cfg);
-      } catch {
-        // Keep the last config, the next load retries.
       }
       // Sibling markets for the aggregate book, fix 3, 5 Dec
       // 2026: the other three durations of this asset, same
       // creator as this market. A sibling that does not exist
       // yet is skipped here and counts as zero, the program
-      // still takes its PDA. Best effort, a failed read leaves
-      // the last siblings in place rather than blocking the
-      // market, and the next load retries. Program exact,
-      // 12 Dec 2026: the program has no Tier siblings, so a
-      // Tier bet passes no sibling accounts on chain and its
-      // aggregate book is the leg markets only. This UI book
-      // used to sum all four durations of a Tier asset, which
-      // skewed odds and cash out previews away from what the
-      // program locks and pays. Same siblings as the
-      // transaction now, nothing more.
-      try {
-        const nowMs = Math.floor(Date.now() / 1000);
-        const sibAddrs = siblingMarketPdas(decoded.creator, Number(marketId), nowMs);
-        const sibs: ReturnType<typeof decodeMarket>[] = [];
-        for (const addr of sibAddrs) {
-          try {
-            const sibInfo = await fetchAccountInfoWithRetry(conn, addr, 1);
-            if (sibInfo) sibs.push(decodeMarket(addr, sibInfo.data));
-          } catch {
-            // Missing or unreadable sibling counts as zero.
-          }
-        }
-        if (!stillCurrent()) return;
-        setSiblingMarkets(sibs);
-      } catch {
-        // Keep the last siblings, the next load retries.
-      }
-      setCashOutConfirm(false);
-      if (publicKey) {
+      // still takes its PDA. Program exact, 12 Dec 2026: the
+      // program has no Tier siblings, so a Tier bet passes no
+      // sibling accounts on chain and its aggregate book is
+      // the leg markets only. Same siblings as the
+      // transaction now, nothing more. They arrive in the
+      // same batched read as the market itself.
+      const sibs: ReturnType<typeof decodeMarket>[] = [];
+      sibAddrs.forEach((sibAddr, i) => {
+        const sibInfo = batch[2 + i] ?? null;
+        if (!sibInfo) return;
         try {
-          const [pos] = positionPda(marketAddress, publicKey);
-          const posInfo = await fetchAccountInfoWithRetry(conn, pos, 1);
-          if (!stillCurrent()) return;
+          sibs.push(decodeMarket(sibAddr, sibInfo.data));
+        } catch {
+          // Unreadable sibling counts as zero.
+        }
+      });
+      if (!stillCurrent()) return;
+      setSiblingMarkets(sibs);
+      setCashOutConfirm(false);
+      if (posAddr) {
+        const posInfo = batch[2 + sibAddrs.length] ?? null;
+        try {
           setPosition(posInfo ? decodePosition(posInfo.data) : null);
         } catch {
           if (stillCurrent()) setPosition(null);
@@ -852,7 +865,7 @@ export default function App() {
     } finally {
       if (loadInFlightAddr.current === addr.toBase58()) loadInFlightAddr.current = null;
     }
-  }, [marketAddress, publicKey, series.asset]);
+  }, [marketAddress, marketId, publicKey, series.asset]);
 
   useEffect(() => {
     let stop = false;
@@ -877,10 +890,10 @@ export default function App() {
       }
     };
     tick();
-    const t = setInterval(tick, 10_000);
+    const t = pollWhileVisible(tick, 10_000);
     return () => {
       stop = true;
-      clearInterval(t);
+      t();
     };
   }, [connection]);
   // Tier 1 list, 8 Dec 2026: top 20 crypto and top 20 stocks
@@ -925,10 +938,10 @@ export default function App() {
       }
     };
     void load();
-    const timer = setInterval(load, 10_000);
+    const timer = pollWhileVisible(load, 10_000);
     return () => {
       stop = true;
-      clearInterval(timer);
+      timer();
     };
   }, [assetClass]);
 
@@ -979,10 +992,10 @@ export default function App() {
       setPriceAge(Object.fromEntries(entries));
     };
     tick();
-    const t = setInterval(tick, 10_000);
+    const t = pollWhileVisible(tick, 10_000);
     return () => {
       stop = true;
-      clearInterval(t);
+      t();
     };
   }, [connection, position, market, myMultis]);
 
@@ -1029,10 +1042,10 @@ export default function App() {
       }
     };
     tick();
-    const t = setInterval(tick, 30_000);
+    const t = pollWhileVisible(tick, 30_000);
     return () => {
       stop = true;
-      clearInterval(t);
+      t();
     };
   }, [tierCrypto, tierStocks, myMultis, myBets]);
 
@@ -1092,20 +1105,20 @@ export default function App() {
         if (!stop) setSentimentSamples(seeded);
       })
       .catch(() => {});
-    const tFearGreed = setInterval(tickFearGreed, 2 * 60 * 60_000);
-    const tGlobal = setInterval(tickGlobal, 60 * 60_000);
-    const tTrending = setInterval(tickTrending, 30 * 60_000);
+    const tFearGreed = pollWhileVisible(tickFearGreed, 2 * 60 * 60_000);
+    const tGlobal = pollWhileVisible(tickGlobal, 60 * 60_000);
+    const tTrending = pollWhileVisible(tickTrending, 30 * 60_000);
     return () => {
       stop = true;
-      clearInterval(tFearGreed);
-      clearInterval(tGlobal);
-      clearInterval(tTrending);
+      tFearGreed();
+      tGlobal();
+      tTrending();
     };
   }, []);
 
   useEffect(() => {
-    const t = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => t();
   }, []);
 
   // The session token first, a fresh signature only when there
@@ -1568,8 +1581,8 @@ export default function App() {
 
   useEffect(() => {
     loadMarket();
-    const t = setInterval(loadMarket, 10_000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(loadMarket, 10_000);
+    return () => t();
   }, [loadMarket]);
 
   // Last ten settled markets, fix 4, 5 Dec 2026, server side
@@ -1648,14 +1661,14 @@ export default function App() {
 
   useEffect(() => {
     loadSettledMarkets();
-    const t = setInterval(loadSettledMarkets, 60_000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(loadSettledMarkets, 60_000);
+    return () => t();
   }, [loadSettledMarkets]);
 
   useEffect(() => {
     loadMyBets();
-    const t = setInterval(loadMyBets, 30_000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(loadMyBets, 30_000);
+    return () => t();
   }, [loadMyBets]);
 
   // Load My multi bets from Supabase, then enrich each leg with
@@ -1807,8 +1820,8 @@ export default function App() {
 
   useEffect(() => {
     loadMyMultis();
-    const t = setInterval(loadMyMultis, 30_000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(loadMyMultis, 30_000);
+    return () => t();
   }, [loadMyMultis]);
 
   // Reload My bets once the sign-in is restored, so a first
@@ -1910,8 +1923,8 @@ export default function App() {
       if (!stop) setSharedLive(out);
     }
     void loadLive();
-    const t = setInterval(() => { void loadLive(); }, 30000);
-    return () => { stop = true; clearInterval(t); };
+    const t = pollWhileVisible(() => { void loadLive(); }, 30000);
+    return () => { stop = true; t(); };
   }, [sharedBet]);
 
   // Live slip odds updater: price every open slip leg the
@@ -1955,8 +1968,8 @@ export default function App() {
       if (!stop && Object.keys(out).length > 0) setSlipLiveOdds((prev) => ({ ...prev, ...out }));
     }
     void loadSlipLive();
-    const t = setInterval(() => { void loadSlipLive(); }, 15000);
-    return () => { stop = true; clearInterval(t); };
+    const t = pollWhileVisible(() => { void loadSlipLive(); }, 15000);
+    return () => { stop = true; t(); };
     // slipLegsKey stands in for slipLegs identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slipLegsKey, configLimits]);
@@ -4077,8 +4090,8 @@ export default function App() {
 
   useEffect(() => {
     loadRowMarkets();
-    const t = setInterval(loadRowMarkets, 10_000);
-    return () => clearInterval(t);
+    const t = pollWhileVisible(loadRowMarkets, 10_000);
+    return () => t();
   }, [loadRowMarkets]);
 
   // Tier 1 rows for the market list, and real odds for every

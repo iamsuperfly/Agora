@@ -250,7 +250,80 @@ async function sb(path: string): Promise<any> {
   return JSON.parse(text);
 }
 
+// Shared settled answer, 12 Dec 2026, Vercel CPU cut. The
+// scan below reads up to 516 market accounts plus Supabase bet
+// records, and every open tab asked for it every 60 seconds,
+// each request paying the full scan on Vercel. Settled
+// results only move at a close, so one answer is now shared
+// by every visitor for 90 seconds: the first request in the
+// window runs the scan, the rest replay it. A settled row
+// can lag up to 90 seconds behind the close, nothing else
+// changes. Concurrent requests in the same window share the
+// one scan already running instead of starting their own.
+// Only a successful answer is shared; a failure is never
+// cached, the next request retries the scan. The cache lives
+// in this function instance, so across instances it is
+// approximate, the same honesty as the v1 cache below.
+const SETTLED_CACHE_MS = 90_000;
+let settledCache: { at: number; body: string } | null = null;
+let settledInFlight: Promise<{ status: number; body: string }> | null = null;
+
+async function runSettledScan(req: any): Promise<{ status: number; body: string }> {
+  // Capture the scan handler output instead of sending it,
+  // so the same answer can be replayed to every visitor in
+  // the cache window.
+  let status = 500;
+  let body = JSON.stringify({ ok: false, error: 'Settled results are unavailable right now' });
+  const capture: any = {
+    setHeader: () => capture,
+    status: (code: number) => {
+      status = code;
+      return capture;
+    },
+    json: (value: unknown) => {
+      body = JSON.stringify(value);
+      return capture;
+    },
+    send: (value: unknown) => {
+      body = typeof value === 'string' ? value : JSON.stringify(value);
+      return capture;
+    },
+  };
+  await settledListHandler(req, capture);
+  return { status, body };
+}
+
 export default async function handler(req: any, res: any): Promise<void> {
+  const rawUrl = typeof req.url === 'string' ? req.url : '';
+  const qIndex = rawUrl.indexOf('?');
+  const params = new URLSearchParams(qIndex >= 0 ? rawUrl.slice(qIndex + 1) : '');
+  // The Market API v1 routes and anything that is not the
+  // site settled POST keep their exact behaviour, no cache.
+  if (params.has('v1') || req.method !== 'POST') {
+    await settledListHandler(req, res);
+    return;
+  }
+  if (settledCache && Date.now() - settledCache.at < SETTLED_CACHE_MS) {
+    res.setHeader('X-Agora-Cache', 'HIT');
+    res.setHeader('content-type', 'application/json');
+    res.status(200).send(settledCache.body);
+    return;
+  }
+  if (!settledInFlight) {
+    settledInFlight = runSettledScan(req).finally(() => {
+      settledInFlight = null;
+    });
+  }
+  const result = await settledInFlight;
+  if (result.status === 200) {
+    settledCache = { at: Date.now(), body: result.body };
+  }
+  res.setHeader('X-Agora-Cache', 'MISS');
+  res.setHeader('content-type', 'application/json');
+  res.status(result.status).send(result.body);
+}
+
+async function settledListHandler(req: any, res: any): Promise<void> {
   // Agora Market API v1 rides in this function, see the v1
   // section at the bottom of this file. vercel.json rewrites
   // /api/v1/:path* here with ?v1=:path*, the site settled

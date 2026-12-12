@@ -44,6 +44,7 @@ import {
   type Tier2PreparedCreate,
   type Tier2PositionState,
 } from './lib/tier2';
+import { pollWhileVisible } from './lib/polling';
 
 const FRESH_PRICE_MAX_AGE_SECS = 120;
 
@@ -109,8 +110,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const loadInFlight = useRef(false);
 
   useEffect(() => {
-    const timer = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(timer);
+    const timer = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => timer();
   }, []);
 
   const load = useCallback(async () => {
@@ -183,8 +184,8 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   useEffect(() => {
     void fetchTier2Config().then((c) => { if (c) setConfig(c); });
     void load();
-    const timer = setInterval(() => void load(), 15_000);
-    return () => clearInterval(timer);
+    const timer = pollWhileVisible(() => void load(), 15_000);
+    return () => timer();
   }, [load]);
 
   // A market counts as live when the chain says open and the

@@ -326,6 +326,50 @@ export async function fetchAccountInfoWithRetry(
   throw lastError instanceof Error ? lastError : new Error('account read failed');
 }
 
+// Batched account read, 12 Dec 2026, Vercel CPU cut: many
+// accounts in ONE getMultipleAccounts call through /api/rpc,
+// instead of one getAccountInfo call per account. The open
+// market refresh used to make up to six separate calls every
+// 10 seconds (market, config, three siblings, position), about
+// 2,160 calls an hour from one open tab, and /api/rpc was the
+// top Vercel CPU consumer. Now the whole refresh is one call.
+//
+// Returns one entry per address, in order: the account data,
+// or null when the account does not exist. Throws only when
+// every endpoint fails, so the caller can show its plain error
+// and retry on the next tick, same contract as
+// fetchAccountInfoWithRetry. Successful reads also fill the
+// short lived account cache above, so other readers of the
+// same account in the same window cost nothing extra. The
+// cache is deliberately NOT consulted here: this is the
+// refresh path, it must read the chain, not a 15 second old
+// copy, or the board would lag a full extra tick.
+export async function fetchAccountsBatched(
+  addresses: PublicKey[],
+): Promise<({ data: Uint8Array } | null)[]> {
+  if (addresses.length === 0) return [];
+  let lastError: unknown = null;
+  for (const url of RPC_ENDPOINTS) {
+    try {
+      const infos = await Promise.race([
+        connectionFor(url).getMultipleAccountsInfo(addresses),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('request timed out')), 8_000),
+        ),
+      ]);
+      return infos.map((info, i) => {
+        if (!info) return null;
+        const data = new Uint8Array(info.data);
+        cacheSet(addresses[i], data);
+        return { data };
+      });
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('batched account read failed');
+}
+
 // Confirm a transaction by polling over HTTPS, never a websocket.
 // Websocket confirmation fails in this VM and can fail in browsers
 // behind proxies, and the old code then reported a timeout even

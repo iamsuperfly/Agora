@@ -27,6 +27,7 @@ import {
   type Tier2MarketListing,
   type Tier2MarketState,
 } from './lib/tier2';
+import { pollWhileVisible } from './lib/polling';
 
 function formatTimeLeft(secs: number): string {
   if (secs <= 0) return 'Closed';
@@ -58,8 +59,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
   const loadInFlight = useRef(false);
 
   useEffect(() => {
-    const timer = setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(timer);
+    const timer = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
+    return () => timer();
   }, []);
 
   const load = useCallback(async () => {
@@ -114,8 +115,8 @@ export default function CreatorMarkets({ publicKey, onOpenLongTail }: CreatorMar
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 15_000);
-    return () => clearInterval(timer);
+    const timer = pollWhileVisible(() => void load(), 15_000);
+    return () => timer();
   }, [load]);
 
   if (!publicKey) return null;
