@@ -114,7 +114,7 @@ const USDC_MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
 const HOUSE_WALLET = new PublicKey('H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9');
 const HOUSE_USDC_ATA = new PublicKey('A15fANPqjDWWEaKDqBU5eRGaFHrv4cYC92GdVuxGeDhA');
 const KEYPAIR_PATH = path.join(__dirname, '..', 'hidden_files', 'agora-wallet.json');
-const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
+const SITE_URL = process.env.AGORA_API_BASE || 'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api';
 
 // Void policy thresholds. See the header comment.
 const RUG_LIQUIDITY_USD = 5000;

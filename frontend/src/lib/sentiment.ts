@@ -1,3 +1,5 @@
+import { apiUrl } from './api';
+
 // Market sentiment from CoinMarketCap, through the same-site
 // Vercel proxy /api/cmc on a real host, which adds the CMC key
 // server side from the CMC_API_KEY env var, so the key never lands
@@ -20,16 +22,7 @@
 // The shift moves the frontend house odds preview, weight 0.10
 // in houseOdds.ts. The on chain program does not take sentiment
 // yet, so the program is still the authority on locked odds.
-function isRealHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  const host = window.location.hostname;
-  return host !== 'localhost' && host !== '127.0.0.1' && host !== '';
-}
-
-const CMC_PROXY_URL =
-  isRealHost() && typeof window !== 'undefined'
-    ? `${window.location.origin}/api/cmc`
-    : null;
+const CMC_PROXY_URL = apiUrl('/api/cmc');
 
 const FEAR_GREED_PATH = '/v3/fear-and-greed/latest';
 const FEAR_GREED_HIST_PATH = '/v3/fear-and-greed/historical';

@@ -10,6 +10,7 @@
 // On localhost there is no Vercel function, so these calls return
 // null and the page falls back to reading the last markets from
 // the chain, the same stopgap it used before Supabase.
+import { apiUrl } from './api';
 import type { PublicKey } from '@solana/web3.js';
 
 export interface BetRow {
@@ -93,7 +94,7 @@ export async function signAuth(
 async function callBets(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(`${window.location.origin}/api/bets`, {
+    const res = await fetch(apiUrl('/api/bets'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -236,7 +237,7 @@ export interface MultiBetInput {
 async function callMulti(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(`${window.location.origin}/api/multi`, {
+    const res = await fetch(apiUrl('/api/multi'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),

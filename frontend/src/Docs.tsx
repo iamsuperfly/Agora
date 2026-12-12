@@ -1,3 +1,4 @@
+import { apiUrl } from './lib/api';
 import { useEffect, useState } from 'react';
 import { AGORA_LOGO_URL } from './lib/logo';
 import { useWallet } from '@solana/wallet-adapter-react';
@@ -55,7 +56,7 @@ function TryIt() {
     setLoading(true);
     setOutput('');
     try {
-      const res = await fetch(path);
+      const res = await fetch(apiUrl(path));
       const body = await res.json();
       const text = JSON.stringify(body, null, 2);
       setOutput(
@@ -115,7 +116,7 @@ function GetApiKey() {
       const message = `Agora API key\nWallet: ${wallet}\nTime: ${Math.floor(Date.now() / 1000)}`;
       const signed = await signMessage(new TextEncoder().encode(message));
       const signature = btoa(String.fromCharCode(...signed));
-      const res = await fetch('/api/v1/keys', {
+      const res = await fetch(apiUrl('/api/v1/keys'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ wallet, message, signature }),
@@ -345,7 +346,7 @@ export default function Docs() {
               happen with a wallet signature, and Long Tail creation still needs the Agora recorder
               signature after the safety checks pass.
             </p>
-            <p>Base URL: <code>https://agora-alpha-nine.vercel.app/api/v1</code></p>
+            <p>Base URL: <code>https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1</code></p>
             <div className="docs-table-wrap">
               <table className="docs-table">
                 <thead><tr><th>Endpoint</th><th>What it returns</th></tr></thead>
@@ -390,9 +391,9 @@ Time: <unix seconds>`}</pre>
             <h3>Examples</h3>
             <p>curl, stock markets settling every half hour:</p>
             <pre>{`curl -H "X-Agora-Key: $AGORA_API_KEY" \\
-  'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'`}</pre>
+  'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/markets?asset_class=stocks&duration=30m'`}</pre>
             <p>JavaScript, Long Tail series and pools:</p>
-            <pre>{`const res = await fetch('https://agora-alpha-nine.vercel.app/api/v1/long-tail?status=open', {
+            <pre>{`const res = await fetch('https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/long-tail?status=open', {
   headers: { 'X-Agora-Key': process.env.AGORA_API_KEY },
 });
 const { series } = await res.json();
@@ -405,7 +406,7 @@ for (const s of series) {
             <pre>{`import os, requests
 
 res = requests.post(
-    'https://agora-alpha-nine.vercel.app/api/v1/long-tail/check',
+    'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/long-tail/check',
     headers={'X-Agora-Key': os.environ['AGORA_API_KEY']},
     json={'mint': '<token contract address>'},
 )

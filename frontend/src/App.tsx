@@ -1,3 +1,4 @@
+import { apiUrl } from './lib/api';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
@@ -1601,7 +1602,7 @@ export default function App() {
     if (settledInFlight.current) return;
     settledInFlight.current = true;
     try {
-      const r = await fetch('/api/settled', {
+      const r = await fetch(apiUrl('/api/settled'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',

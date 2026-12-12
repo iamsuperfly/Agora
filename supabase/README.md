@@ -13,6 +13,21 @@ later. The cashed out migration and the multi bets migration
 are corrected for Agora before first apply: cap 1000 USDC
 per slip, multi up to 12 legs, not Gerda's 100 USDC and 6 legs.
 
+## Edge Function API
+
+`functions/agora-api/` serves every Agora `/api` route from
+Supabase Edge Functions. The public base is
+`https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api`,
+so the Market API base is that URL plus `/api/v1`. The Vercel
+site is static only. JWT verification is off for this function
+because each route runs its own wallet, API key or cron secret
+checks. Server secrets live in Edge Function secrets, never in
+GitHub: `HELIUS_API_KEY`, `COINGECKO_API_KEY`,
+`DEPLOY_WALLET_SECRET`, `CRON_SECRET`, `AGORA_API_BASE` and
+`AGORA_SERVICE_ROLE_KEY`. The last one holds the legacy
+service role key so Market API keys issued before the move
+keep working.
+
 ## What lives here
 
 `migrations/` holds the schema, one SQL file per change, in date

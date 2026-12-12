@@ -9,6 +9,7 @@
 //   H9WXQz3gKVg2SPWRvyHYtwogVSRRh3tVvFkvLDey78J9
 // - Config account, seeds ["config"], holds the limits: payout cap
 //   1000 USDC per slip, single max stake 20 USDC, multi max 12 legs.
+import { apiUrl } from './api';
 import {
   Connection,
   PublicKey,
@@ -22,21 +23,12 @@ import {
 } from '@solana/spl-token';
 import { formatPriceUsd } from './priceFormat';
 
-function isRealHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  const host = window.location.hostname;
-  return host !== 'localhost' && host !== '127.0.0.1' && host !== '';
-}
-
 // RPC URL for the browser. On a real host the browser talks to the
 // same-site proxy /api/rpc, which adds the Helius key server side,
 // so the key never lands in the browser bundle and never sits in
 // this repo. On localhost there is no Vercel function to call, so
 // the browser goes straight to the public devnet RPC.
-export const RPC_URL =
-  isRealHost() && typeof window !== 'undefined'
-    ? `${window.location.origin}/api/rpc`
-    : 'https://api.devnet.solana.com';
+export const RPC_URL = apiUrl('/api/rpc');
 export const RPC_URL_FALLBACK = 'https://api.devnet.solana.com';
 // RPC fallback chain. The proxy is first, free plan, 1,000,000
 // credits a month, project Spearpuzzle, created 4 Dec 2026 for
@@ -881,8 +873,7 @@ export function postPriceIx(
 // caller must not place the bet then. On localhost there is no
 // /api/price, so it does nothing, dev only.
 export async function refreshLivePrice(asset: string): Promise<void> {
-  if (!isRealHost()) return;
-  const res = await fetch('/api/price', {
+  const res = await fetch(apiUrl('/api/price'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ asset: sourceIdForAsset(asset) }),

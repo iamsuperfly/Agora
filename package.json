@@ -2,7 +2,7 @@
   "name": "agora",
   "version": "0.1.0",
   "private": true,
-  "description": "Agora, Solana devnet prediction market. Root package for Vercel serverless functions in api/, which need @solana/web3.js. The frontend builds from frontend/package.json, the keeper script from keeper/package.json.",
+  "description": "Agora, Solana devnet prediction market. Root package for the Supabase Edge Function routes in supabase/functions/agora-api/routes/, which need @solana/web3.js. The frontend builds from frontend/package.json, the keeper script from keeper/package.json.",
   "dependencies": {
     "@noble/curves": "1.9.7",
     "@solana/spl-token": "0.4.8",

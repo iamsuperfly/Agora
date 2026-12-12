@@ -165,7 +165,7 @@ const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || (() => {
 })();
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
-const SITE_URL = process.env.AGORA_SITE_URL || 'https://agora-alpha-nine.vercel.app';
+const SITE_URL = process.env.AGORA_API_BASE || 'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api';
 const SETTLE_WAIT_POLLS = 10;
 const SETTLE_WAIT_MS = 2000;
 // Parallel settle and create: how many transactions may be in

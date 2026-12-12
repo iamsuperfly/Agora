@@ -176,7 +176,7 @@ Data by CoinGecko API, on every screen that shows CoinGecko data.
 
 Agora is market infrastructure, so the markets are readable by other builders, not only by this site. The Agora Market API is a free, read only REST API over the same markets, pools and prices the site shows. Nothing in it moves money: betting and series creation still happen with a wallet signature, and Long Tail creation still needs the Agora recorder signature after the safety checks pass.
 
-Base URL: `https://agora-alpha-nine.vercel.app/api/v1`
+Base URL: `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1`
 
 | Endpoint | What it returns |
 | --- | --- |
@@ -204,7 +204,7 @@ Time: <unix seconds>
 ```
 
 ```
-curl -X POST https://agora-alpha-nine.vercel.app/api/v1/keys \
+curl -X POST https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/keys \
   -H 'content-type: application/json' \
   -d '{"wallet":"<wallet>","message":"Agora API key\nWallet: <wallet>\nTime: <unix seconds>","signature":"<base64 signature>"}'
 ```
@@ -219,13 +219,13 @@ curl, stock markets settling every half hour:
 
 ```
 curl -H "X-Agora-Key: $AGORA_API_KEY" \
-  'https://agora-alpha-nine.vercel.app/api/v1/markets?asset_class=stocks&duration=30m'
+  'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/markets?asset_class=stocks&duration=30m'
 ```
 
 JavaScript, Long Tail series and pools:
 
 ```js
-const res = await fetch('https://agora-alpha-nine.vercel.app/api/v1/long-tail?status=open', {
+const res = await fetch('https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/long-tail?status=open', {
   headers: { 'X-Agora-Key': process.env.AGORA_API_KEY },
 });
 const { series } = await res.json();
@@ -242,14 +242,14 @@ Python, check a token before creating a series on the site:
 import os, requests
 
 res = requests.post(
-    'https://agora-alpha-nine.vercel.app/api/v1/long-tail/check',
+    'https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1/long-tail/check',
     headers={'X-Agora-Key': os.environ['AGORA_API_KEY']},
     json={'mint': 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm'},
 )
 print(res.json())
 ```
 
-The API rides inside `api/settled.ts` behind rewrites in `vercel.json`, because the Hobby plan allows 12 serverless functions and `api/` already has 12. No new function was created for it.
+Every API route runs in one Supabase Edge Function, `agora-api`, from `supabase/functions/agora-api/`. The site stays on Vercel as static files, so Vercel serves no API calls. The full API base is `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api`, and Market API paths sit under `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v1`.
 
 ---
 
@@ -259,10 +259,10 @@ The API rides inside `api/settled.ts` behind rewrites in `vercel.json`, because 
 - **Frontend**, React 19 + Vite + TypeScript
 - **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
 - **Oracle**, CoinGecko API, keeper posted close price, snapshot settlement with a 6 hour late window
-- **Keeper**, Node, creates markets, posts live prices, settles closes, and settles recorded Long Tail markets. The Tier 2 API endpoints live in `api/tier2.ts`, routed by an `action` parameter
+- **Keeper**, Node, creates markets, posts live prices, settles closes, and settles recorded Long Tail markets. The Tier 2 API endpoints live in `supabase/functions/agora-api/routes/tier2.ts`, routed by an `action` parameter
 - **Storage**, Supabase, Top 20 locks, profiles, bets, share codes, user-created markets
 - **Mobile**, bottom navigation with Home, Long Tail, Open Bets and Profile, slip count badge on the floating slip button, wallet button top right beside the logo
-- **Deploy**, Vercel
+- **Deploy**, Vercel for the static site, Supabase Edge Functions for every API route
 
 ---
 
@@ -290,9 +290,9 @@ You need in your wallet:
 Copy `.env.example` to `.env` and fill in your own values. Never commit `.env`, never commit a real key.
 
 ```
-AGORA_SITE_URL=https://agora-alpha-nine.vercel.app
+AGORA_API_BASE=https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api
 SUPABASE_URL=https://YOUR_AGORA_SUPABASE_PROJECT.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
+AGORA_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
 HELIUS_API_KEY=YOUR_HELIUS_API_KEY
 COINGECKO_API_KEY=YOUR_COINGECKO_API_KEY
 CRON_SECRET=YOUR_CRON_SECRET
@@ -306,7 +306,7 @@ VITE_RPC_URL=https://api.devnet.solana.com
 VITE_PROGRAM_ID=8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2
 ```
 
-For Vercel: **Project Settings, Environment Variables**, add the server side keys. Import the repo and deploy.
+For the API: add the server side keys as Supabase Edge Function secrets, then deploy `supabase/functions/agora-api`. Vercel only serves the static frontend and needs no API secrets.
 
 Other verified constants, hardcoded in code, not env:
 
@@ -327,7 +327,7 @@ npm start
 
 It signs with `hidden_files/agora-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Market creation costs about 0.00197 SOL rent per market, which is never reclaimed, because the program has no close instruction. Posting a live price costs 5000 lamports per asset.
 
-The keeper runs as separate passes: create-only, prices-only, and settle-only in shards. A second keeper, `keeper/tier2-keeper.mjs`, settles recorded Long Tail markets at close, voids markets whose token rugged or whose price feed died, and claims the house seed share back. The Vercel keeper at `/api/keeper` runs the same Tier 1 passes, with `CRON_SECRET` in the Authorization header.
+The keeper runs as separate passes: create-only, prices-only, and settle-only in shards. A second keeper, `keeper/tier2-keeper.mjs`, settles recorded Long Tail markets at close, voids markets whose token rugged or whose price feed died, and claims the house seed share back. The Edge keeper route at `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/keeper` runs the same Tier 1 passes, with `CRON_SECRET` in the Authorization header. The local keeper stays primary.
 
 ---
 

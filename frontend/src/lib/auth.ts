@@ -22,6 +22,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without registration.
+import { apiUrl } from './api';
 import type { BetAuth, ServerAuth } from './mybets';
 
 export interface Profile {
@@ -113,7 +114,7 @@ export async function updateUsername(
 async function callAuth(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(`${window.location.origin}/api/auth`, {
+    const res = await fetch(apiUrl('/api/auth'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -188,7 +189,7 @@ export async function signOut(session?: Session | null): Promise<void> {
   if (typeof window === 'undefined') return;
   if (session?.token) {
     try {
-      await fetch(`${window.location.origin}/api/auth`, {
+      await fetch(apiUrl('/api/auth'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'signout', wallet: session.wallet, token: session.token }),

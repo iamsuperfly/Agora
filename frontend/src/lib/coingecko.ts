@@ -8,6 +8,7 @@
 // last resort for display and the first source for the cash out
 // age check, because the program prices from that account, not
 // from any display price.
+import { apiUrl } from './api';
 import { Connection } from '@solana/web3.js';
 import { postedPricePda } from './solana';
 
@@ -41,7 +42,7 @@ async function fetchJson(url: string, timeoutMs = 8000): Promise<unknown> {
 
 async function fetchViaProxy(asset: 'SOL' | 'ETH' | 'BTC'): Promise<LivePrice | null> {
   const id = COINGECKO_IDS[asset];
-  const data = await fetchJson(`/api/coingecko?ids=${id}&vs_currencies=usd`) as { [k: string]: { usd?: number } } | null;
+  const data = await fetchJson(apiUrl(`/api/coingecko?ids=${id}&vs_currencies=usd`)) as { [k: string]: { usd?: number } } | null;
   const price = data?.[id]?.usd;
   if (typeof price !== 'number' || price <= 0) return null;
   return {
@@ -458,7 +459,7 @@ function isExcludedCrypto(id: string, symbol: string, name: string): boolean {
 
 async function fetchTierJson(path: string): Promise<unknown> {
   const [endpoint, qs] = path.split('?');
-  const viaProxy = await fetchJson(`/api/coingecko?endpoint=${encodeURIComponent(endpoint)}${qs ? `&${qs}` : ''}`);
+  const viaProxy = await fetchJson(apiUrl(`/api/coingecko?endpoint=${encodeURIComponent(endpoint)}${qs ? `&${qs}` : ''}`));
   if (viaProxy !== null) return viaProxy;
   return fetchJson(`https://api.coingecko.com/api/v3${path}`);
 }
@@ -526,7 +527,7 @@ const sharedLockCache: Partial<Record<TierKind, { date: string; lock: TierLock }
 async function fetchSharedLock(kind: TierKind): Promise<TierLock | null> {
   const cached = sharedLockCache[kind];
   if (cached && cached.date === lockToday()) return cached.lock;
-  const data = await fetchJson(`/api/top20?asset_class=${kind}`) as {
+  const data = await fetchJson(apiUrl(`/api/top20?asset_class=${kind}`)) as {
     lock_date?: unknown;
     members?: unknown;
     prices?: unknown;

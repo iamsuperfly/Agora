@@ -1,0 +1,1 @@
+{"imports":{"@noble/curves/ed25519":"npm:@noble/curves@1.9.7/ed25519","@solana/spl-token":"npm:@solana/spl-token@0.4.8","@solana/web3.js":"npm:@solana/web3.js@1.99.0"}}

@@ -14,6 +14,7 @@
 //
 // On localhost there is no Vercel function, so these calls return
 // null and the page carries on without share codes.
+import { apiUrl } from './api';
 import type { MultiBetInput, ServerAuth } from './mybets';
 
 export interface ShareRow {
@@ -57,7 +58,7 @@ export interface ShareRow {
 async function callShare(body: Record<string, unknown>): Promise<any | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const res = await fetch(`${window.location.origin}/api/share`, {
+    const res = await fetch(apiUrl('/api/share'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -80,7 +81,7 @@ export async function callShareDetailed(
 ): Promise<{ data: any | null; error: string | null }> {
   if (typeof window === 'undefined') return { data: null, error: 'Share is not available here.' };
   try {
-    const res = await fetch(`${window.location.origin}/api/share`, {
+    const res = await fetch(apiUrl('/api/share'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),

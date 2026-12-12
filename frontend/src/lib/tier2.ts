@@ -21,6 +21,7 @@
 // PlaceBet 3, Claim 5. Account layouts mirror
 // program-tier2/src/state.rs, offsets documented there and
 // repeated at each decoder below.
+import { apiUrl } from './api';
 import {
   Connection,
   PublicKey,
@@ -470,7 +471,7 @@ export async function tier2CheckToken(
   mint: string,
   creator?: string,
 ): Promise<Tier2CheckResult> {
-  const res = await fetch('/api/tier2?action=check', {
+  const res = await fetch(apiUrl('/api/tier2?action=check'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(creator ? { mint, creator } : { mint }),
@@ -517,7 +518,7 @@ export async function tier2PrepareCreate(
   mint: string,
   creator: string,
 ): Promise<Tier2PreparedCreate> {
-  const res = await fetch('/api/tier2?action=prepare-create', {
+  const res = await fetch(apiUrl('/api/tier2?action=prepare-create'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ mint, creator }),
@@ -580,7 +581,7 @@ function normalizeStatus(value: unknown): number {
 }
 
 export async function tier2FetchMarkets(): Promise<Tier2MarketListing[]> {
-  const res = await fetch('/api/tier2?action=markets');
+  const res = await fetch(apiUrl('/api/tier2?action=markets'));
   if (!res.ok) throw new Error('Long Tail markets are unavailable right now. Trying again.');
   const data = await res.json();
   const rows = Array.isArray(data)
@@ -625,7 +626,7 @@ export async function tier2RecordMarket(record: {
   closeTs: number;
   signature: string;
 }): Promise<void> {
-  const res = await fetch('/api/tier2?action=markets', {
+  const res = await fetch(apiUrl('/api/tier2?action=markets'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...record, createTx: record.signature }),
@@ -649,7 +650,7 @@ export async function tier2RecordSeries(record: {
   startPriceUsd: number;
   createTx: string;
 }): Promise<void> {
-  const res = await fetch('/api/tier2?action=markets', {
+  const res = await fetch(apiUrl('/api/tier2?action=markets'), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(record),
@@ -671,7 +672,7 @@ export async function tier2FetchLivePrices(
   if (ids.length === 0) return out;
   try {
     const res = await fetch(
-      `/api/coingecko?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`,
+      apiUrl(`/api/coingecko?ids=${encodeURIComponent(ids.join(','))}&vs_currencies=usd&include_last_updated_at=true`),
     );
     if (!res.ok) return out;
     const data = await res.json();

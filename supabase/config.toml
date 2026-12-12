@@ -1,0 +1,5 @@
+project_id = "regcmnrlrohjnwquatgd"
+
+[functions.agora-api]
+verify_jwt = false
+entrypoint = "./functions/agora-api/index.ts"
