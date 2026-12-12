@@ -313,9 +313,9 @@ export function decodeTier2Position(data: Uint8Array): Tier2PositionState {
 }
 
 // Batched account read with the same endpoint fallback as the
-// Tier 1 row markets: the /api/rpc proxy first, the public
-// devnet RPC second, because the proxy allowlist has no
-// getMultipleAccountsInfo. Null per address means not read.
+// Tier 1 row markets: the /api/rpc proxy first (allowlist
+// carries getMultipleAccounts since 12 Dec 2026), the public
+// devnet RPC second. Null per address means not read.
 export async function fetchTier2Accounts(
   addresses: PublicKey[],
 ): Promise<({ data: Uint8Array } | null)[] | null> {

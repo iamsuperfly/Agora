@@ -993,8 +993,8 @@ export default function App() {
   // counts up every second between polls, and a 30 second poll
   // is plenty next to the keeper posting every minute. Same
   // endpoint fallback as the row markets read: the /api/rpc
-  // proxy does not allow getMultipleAccountsInfo, so the read
-  // lands on the public devnet RPC and costs no Helius credits.
+  // proxy allows getMultipleAccounts since 12 Dec 2026, so
+  // the batched read lands there first, public devnet second.
   // A failed poll keeps the last known prices, the ages just
   // keep counting up, which is the honest number anyway.
   useEffect(() => {
@@ -4359,8 +4359,8 @@ export default function App() {
                       ? ''
                       : ` · ${m.betCount} ${m.betCount === 1 ? 'bet' : 'bets'} · ${m.stakedUsdc.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC staked`
                     : ''}
-                  {o && (o.yes !== null || o.no !== null)
-                    ? ` · Yes odds ${o.yes !== null ? formatOdds(o.yes) : '-'} · No ${o.no !== null ? formatOdds(o.no) : '-'}`
+                  {o && (m.winningSide === SIDE_YES ? o.yes : o.no) !== null
+                    ? ` · winning odds ${formatOdds((m.winningSide === SIDE_YES ? o.yes : o.no) as number)}`
                     : ''}
                 </p>
               );

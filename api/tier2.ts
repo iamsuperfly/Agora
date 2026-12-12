@@ -179,6 +179,24 @@ const SELECT =
   'creator_wallet,threshold_usd,close_ts,status,winner_side,close_price_usd,create_tx,created_at,' +
   'series_id,duration_secs';
 
+// Legacy rows recorded before durations were stored (ANSEM,
+// 11 Dec 2026) carry no duration_secs. Backfill from the
+// recorded creation time to close, rounded to the nearest
+// known leg length when close, so the question names its
+// duration without needing a chain read.
+function legacyDurationSecs(row: any): number | null {
+  if (row.duration_secs !== null && row.duration_secs !== undefined) {
+    return Number(row.duration_secs);
+  }
+  const closeTs = Number(row.close_ts);
+  const createdTs = row.created_at ? Math.floor(Date.parse(row.created_at) / 1000) : NaN;
+  if (!Number.isFinite(closeTs) || !Number.isFinite(createdTs) || closeTs <= createdTs) return null;
+  const raw = closeTs - createdTs;
+  const known = [1800, 3600, 14400, 86400];
+  const nearest = known.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+  return Math.abs(nearest - raw) <= 900 ? nearest : raw;
+}
+
 function shapeMarket(row: any): any {
   return {
     marketId: row.market_id === null || row.market_id === undefined ? null : Number(row.market_id),
@@ -200,10 +218,7 @@ function shapeMarket(row: any): any {
     createTx: row.create_tx || null,
     createdAt: row.created_at || null,
     seriesId: row.series_id ? String(row.series_id) : null,
-    durationSecs:
-      row.duration_secs === null || row.duration_secs === undefined
-        ? null
-        : Number(row.duration_secs),
+    durationSecs: legacyDurationSecs(row),
   };
 }
 

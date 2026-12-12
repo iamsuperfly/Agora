@@ -252,6 +252,17 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     if (row.durationSecs) return row.durationSecs;
     const chain = chainMarkets[row.address];
     if (chain && chain.closeTs > chain.createdTs) return chain.closeTs - chain.createdTs;
+    // Legacy row, ANSEM: creation time from the listing is
+    // enough to name the duration, no chain read needed.
+    if (row.createdAt) {
+      const created = Math.floor(Date.parse(row.createdAt) / 1000);
+      const raw = closeTsOf(row) - created;
+      if (Number.isFinite(raw) && raw > 0) {
+        const known = [1800, 3600, 14400, 86400];
+        const nearest = known.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+        return Math.abs(nearest - raw) <= 900 ? nearest : raw;
+      }
+    }
     return null;
   };
   // Group legs into one card per series, legacy rows on their

@@ -10,6 +10,11 @@ const HELIUS_DEVNET = 'https://devnet.helius-rpc.com/?api-key=';
 
 const ALLOWED_METHODS = new Set([
   'getAccountInfo',
+  // web3.js getMultipleAccountsInfo sends this JSON-RPC method.
+  // Batched reads power Long Tail pools, Tier 1 row markets and
+  // posted price ages; without it those reads fell back to the
+  // public devnet RPC and failed in browsers, Brody 12 Dec 2026.
+  'getMultipleAccounts',
   'getSlot',
   'getLatestBlockhash',
   // web3.js Connection.getSignatureStatus sends the plural JSON-RPC

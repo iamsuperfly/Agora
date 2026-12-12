@@ -370,7 +370,11 @@ export default async function handler(req: any, res: any): Promise<void> {
     });
   }
   settled.sort((a, b) => b.closeTs - a.closeTs || b.marketId - a.marketId);
-  const top = settled.slice(0, 10);
+  // Prefer settled markets with bets, Superfly 12 Dec 2026:
+  // bet counts are worked out for every settled candidate in
+  // the scan, then markets with bets list first, newest close
+  // first inside each group, and the list still caps at ten.
+  const top = settled;
   // Odds offered: earliest recorded bet per side, singles in bets
   // and multi slip legs in multi_legs. A failure here leaves the
   // chain results on screen with the odds null, instead of hiding
@@ -391,19 +395,31 @@ export default async function handler(req: any, res: any): Promise<void> {
   }));
   try {
     if (top.length > 0) {
-      const ids = top.map((m) => m.marketId).join(',');
-      const [singleResult, multiResult] = await Promise.allSettled([
-        sb(
-          `bets?market_id=in.(${ids})&select=market_id,side,locked_odds_milli,stake_usdc,created_at&order=created_at.asc&limit=10000`,
-        ),
-        sb(
-          `multi_legs?market_id=in.(${ids})&select=market_id,multi_bet_id,side,locked_odds_milli,created_at&order=created_at.asc&limit=10000`,
-        ),
+      // Chunk the id list so the PostgREST URL stays bounded
+      // however many settled candidates the scan found. Any
+      // failed chunk leaves that record set null, never a
+      // partial count presented as complete.
+      const idChunks: string[] = [];
+      for (let i = 0; i < top.length; i += 80) {
+        idChunks.push(top.slice(i, i + 80).map((m) => m.marketId).join(','));
+      }
+      const fetchChunked = async (table: string, select: string): Promise<any[] | null> => {
+        const results = await Promise.allSettled(
+          idChunks.map((ids) => sb(
+            `${table}?market_id=in.(${ids})&select=${select}&order=created_at.asc&limit=10000`,
+          )),
+        );
+        const rows: any[] = [];
+        for (const result of results) {
+          if (result.status !== 'fulfilled' || !Array.isArray(result.value)) return null;
+          rows.push(...result.value);
+        }
+        return rows;
+      };
+      const [singleRows, multiRows] = await Promise.all([
+        fetchChunked('bets', 'market_id,side,locked_odds_milli,stake_usdc,created_at'),
+        fetchChunked('multi_legs', 'market_id,multi_bet_id,side,locked_odds_milli,created_at'),
       ]);
-      const singleRows = singleResult.status === 'fulfilled' && Array.isArray(singleResult.value)
-        ? singleResult.value : null;
-      const multiRows = multiResult.status === 'fulfilled' && Array.isArray(multiResult.value)
-        ? multiResult.value : null;
       const rows = [
         ...(singleRows ?? []),
         ...(multiRows ?? []),
@@ -428,10 +444,14 @@ export default async function handler(req: any, res: any): Promise<void> {
         let multiStakesOk = true;
         if (multiBetIds.length > 0) {
           try {
-            const slipRows = await sb(
-              `multi_bets?id=in.(${multiBetIds.join(',')})&select=id,stake_usdc&limit=10000`,
-            );
-            if (!Array.isArray(slipRows)) throw new Error('multi stakes unreadable');
+            const slipRows: any[] = [];
+            for (let i = 0; i < multiBetIds.length; i += 80) {
+              const chunk = await sb(
+                `multi_bets?id=in.(${multiBetIds.slice(i, i + 80).join(',')})&select=id,stake_usdc&limit=10000`,
+              );
+              if (!Array.isArray(chunk)) throw new Error('multi stakes unreadable');
+              slipRows.push(...chunk);
+            }
             for (const slip of slipRows) {
               const stake = Number(slip.stake_usdc);
               if (typeof slip.id === 'string' && Number.isFinite(stake)) {
@@ -477,5 +497,9 @@ export default async function handler(req: any, res: any): Promise<void> {
     const reason = e instanceof Error ? e.message : 'unknown error';
     console.error('[Agora] settled odds failed', reason);
   }
-  json(res, 200, { markets });
+  markets.sort((a, b) =>
+    Number((b.betCount ?? 0) > 0) - Number((a.betCount ?? 0) > 0) ||
+    b.closeTs - a.closeTs ||
+    b.marketId - a.marketId);
+  json(res, 200, { markets: markets.slice(0, 10) });
 }
