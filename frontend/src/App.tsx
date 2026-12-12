@@ -460,8 +460,10 @@ export default function App() {
   // daily Top 20 lock, both keeper creators, newest close first.
   // Rows show asset, duration, close time, opening and close
   // price, and the winning side only (12 Dec 2026). Yes/No won
-  // links to the market account on Solana Explorer devnet,
-  // where the stamped resolved close price is stored. The API
+  // links to the settlement transaction on Solana Explorer
+  // devnet, the transaction that resolved the market. Only
+  // when that signature could not be found does the row fall
+  // back to a separate link labelled market account. The API
   // still returns bet counts, stakes and odds for other readers.
   // This is a public list of settled markets only, never
   // personal bet history.
@@ -476,9 +478,11 @@ export default function App() {
     winningSide: number;
     betCount: number | null;
     stakedUsdc: number | null;
+    settlementSignature: string | null;
   };
   const [settledMarkets, setSettledMarkets] = useState<SettledMarket[]>([]);
   const [settledError, setSettledError] = useState('');
+  const [settledLoaded, setSettledLoaded] = useState(false);
   const settledInFlight = useRef(false);
   // Sibling-only aggregate liabilities for multi slip legs,
   // fix 3, 5 Dec 2026: per asset, the aggregate Yes and No
@@ -912,35 +916,46 @@ export default function App() {
   // locked members are fetched fresh on every tick.
   useEffect(() => {
     let stop = false;
-    const load = async () => {
-      if (assetClass === 'memecoins') return;
+    let running = false;
+    const load = async (): Promise<boolean> => {
+      if (assetClass === 'memecoins' || running) return true;
+      running = true;
       setTierLoading(true);
       try {
-        if (assetClass === 'crypto') {
-          const rows = await fetchTopCrypto();
-          if (!stop) {
-            setTierCrypto(rows);
-            setTierPriceStale(rows.some((r) => r.priceStale));
-            if (rows.length === 0) setTierError('Crypto markets are unavailable right now. Trying again.');
-            else setTierError('');
-          }
-        } else {
-          const rows = await fetchTopStocks();
-          if (!stop) {
-            setTierStocks(rows);
-            setTierPriceStale(rows.some((r) => r.priceStale));
-            if (rows.length === 0) setTierError('Stock markets are unavailable right now. Trying again.');
-            else setTierError('');
-          }
+        const rows = assetClass === 'crypto' ? await fetchTopCrypto() : await fetchTopStocks();
+        if (stop) return true;
+        if (assetClass === 'crypto') setTierCrypto(rows);
+        else setTierStocks(rows);
+        const stale = rows.some((r) => r.priceStale);
+        setTierPriceStale(stale);
+        if (rows.length === 0) {
+          setTierError(assetClass === 'crypto'
+            ? 'Crypto markets are unavailable right now. Trying again.'
+            : 'Stock markets are unavailable right now. Trying again.');
+          return false;
         }
+        setTierError('');
+        return !stale;
       } catch {
         if (!stop) setTierError('Markets are unavailable right now. Trying again.');
+        return false;
       } finally {
+        running = false;
         if (!stop) setTierLoading(false);
       }
     };
-    void load();
-    const timer = pollWhileVisible(load, 10_000);
+    // First load after the Supabase switch could land on a cold
+    // Edge Function and show last known prices until the next
+    // 10 second poll, or a manual reload. Retry quickly at
+    // first load instead, then settle into the normal poll.
+    void (async () => {
+      for (const delayMs of [0, 1_500, 3_000, 5_000]) {
+        if (stop) return;
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (stop || await load()) return;
+      }
+    })();
+    const timer = pollWhileVisible(() => { void load(); }, 10_000);
     return () => {
       stop = true;
       timer();
@@ -1599,18 +1614,21 @@ export default function App() {
   // failure leaves the previous list on screen instead of
   // hiding it, and the list shows settled markets even when
   // nobody bet on them, with the odds where a bet exists.
-  const loadSettledMarkets = useCallback(async () => {
-    if (settledInFlight.current) return;
+  const loadSettledMarkets = useCallback(async (): Promise<boolean> => {
+    if (settledInFlight.current) return false;
     settledInFlight.current = true;
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 20_000);
     try {
       const r = await fetch(apiUrl('/api/settled'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
+        signal: ctrl.signal,
       });
       if (!r.ok) {
-        setSettledError('Settled results are unavailable right now, check back after the next close.');
-        return;
+        setSettledError('Settled results are unavailable right now. Trying again.');
+        return false;
       }
       const data = await r.json();
       const list = Array.isArray(data?.markets) ? data.markets : [];
@@ -1628,8 +1646,8 @@ export default function App() {
         ) {
           continue;
         }
-        // The Explorer link must land on this market account,
-        // never on an address the API merely claims. Derive the
+        // The row must be this market, never an address the
+        // API merely claims. Derive the
         // market PDA from the settled market id under the keeper
         // creator and skip any row whose address does not match.
         let derivedAddress: string;
@@ -1650,21 +1668,44 @@ export default function App() {
           winningSide: m.winningSide,
           betCount: typeof m?.betCount === 'number' ? m.betCount : null,
           stakedUsdc: typeof m?.stakedUsdc === 'number' ? m.stakedUsdc : null,
+          settlementSignature:
+            typeof m?.settlementSignature === 'string' &&
+            /^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(m.settlementSignature)
+              ? m.settlementSignature
+              : null,
         });
       }
       setSettledMarkets(markets);
       setSettledError('');
+      setSettledLoaded(true);
+      return true;
     } catch {
-      setSettledError('Settled results are unavailable right now, check back after the next close.');
+      setSettledError('Settled results are unavailable right now. Trying again.');
+      return false;
     } finally {
+      clearTimeout(timeout);
       settledInFlight.current = false;
     }
   }, []);
 
   useEffect(() => {
-    loadSettledMarkets();
-    const t = pollWhileVisible(loadSettledMarkets, 60_000);
-    return () => t();
+    let stop = false;
+    // Quick first-load retries for a cold Supabase Edge
+    // Function, so settled results do not wait for a manual
+    // reload or the next poll. Normal refresh is 30 seconds
+    // now the API is off Vercel Fluid CPU.
+    void (async () => {
+      for (const delayMs of [0, 2_000, 5_000, 10_000]) {
+        if (stop) return;
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (stop || await loadSettledMarkets()) return;
+      }
+    })();
+    const t = pollWhileVisible(() => { void loadSettledMarkets(); }, 30_000);
+    return () => {
+      stop = true;
+      t();
+    };
   }, [loadSettledMarkets]);
 
   useEffect(() => {
@@ -4367,12 +4408,16 @@ export default function App() {
         <h2>Last ten settled markets</h2>
         {settledError && <p>{settledError}</p>}
         {settledMarkets.length === 0 ? (
-          <p>No settled markets found yet, check back after the next close.</p>
+          <p>{settledLoaded && !settledError ? 'No settled markets found yet, check back after the next close.' : 'Loading settled markets.'}</p>
         ) : (
           <div>
             {settledMarkets.map((m) => (
               <p key={m.address}>
-                {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · <a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>{m.winningSide === SIDE_YES ? 'Yes' : 'No'} won</a>
+                {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.settlementSignature ? (
+                  <a href={`https://explorer.solana.com/tx/${m.settlementSignature}?cluster=devnet`} target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>{m.winningSide === SIDE_YES ? 'Yes' : 'No'} won</a>
+                ) : (
+                  <>{m.winningSide === SIDE_YES ? 'Yes' : 'No'} won · <a href={`https://explorer.solana.com/address/${m.address}?cluster=devnet`} target="_blank" rel="noreferrer" style={{ textDecoration: 'underline' }}>market account</a></>
+                )}
               </p>
             ))}
           </div>

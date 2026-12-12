@@ -110,6 +110,7 @@ type SettledRow = {
   noOddsMilli: number | null;
   betCount: number | null;
   stakedUsdc: number | null;
+  settlementSignature: string | null;
 };
 
 function json(res: any, status: number, body: unknown): void {
@@ -251,21 +252,20 @@ async function sb(path: string): Promise<any> {
   return JSON.parse(text);
 }
 
-// Shared settled answer, 12 Dec 2026, Vercel CPU cut. The
-// scan below reads up to 516 market accounts plus Supabase bet
-// records, and every open tab asked for it every 60 seconds,
-// each request paying the full scan on Vercel. Settled
-// results only move at a close, so one answer is now shared
-// by every visitor for 90 seconds: the first request in the
-// window runs the scan, the rest replay it. A settled row
-// can lag up to 90 seconds behind the close, nothing else
-// changes. Concurrent requests in the same window share the
+// Shared settled answer, 12 Dec 2026. The scan below reads
+// up to 516 market accounts plus Supabase bet records. The
+// API now runs on Supabase Edge Functions, so the old 90
+// second Vercel Fluid CPU cache is relaxed to 15 seconds:
+// enough to share one scan across visitors landing together
+// and protect the Helius read, short enough that a settled
+// row appears soon after the close. Concurrent requests in
+// the same window share the
 // one scan already running instead of starting their own.
 // Only a successful answer is shared; a failure is never
 // cached, the next request retries the scan. The cache lives
 // in this function instance, so across instances it is
 // approximate, the same honesty as the v1 cache below.
-const SETTLED_CACHE_MS = 90_000;
+const SETTLED_CACHE_MS = 15_000;
 let settledCache: { at: number; body: string } | null = null;
 let settledInFlight: Promise<{ status: number; body: string }> | null = null;
 
@@ -322,6 +322,76 @@ export default async function handler(req: any, res: any): Promise<void> {
   res.setHeader('X-Agora-Cache', 'MISS');
   res.setHeader('content-type', 'application/json');
   res.status(result.status).send(result.body);
+}
+
+// Settlement transaction proof, 12 Dec 2026: the Yes/No won
+// link must land on the transaction that resolved the market,
+// not on the market account. Find it from chain history: the
+// successful transactions touching the market at or after its
+// close, oldest first, and accept only one that carries a
+// Resolve (instruction 2, base58 data "3") or ResolvePyth
+// (instruction 14, data "F") instruction for this market
+// account. A claim or cash-out after close can never be
+// mistaken for the settlement. Null when the lookup fails, so
+// the site falls back to a labelled market account link.
+async function heliusRpc(key: string, method: string, params: unknown[]): Promise<any> {
+  const upstream = await fetch(HELIUS_DEVNET + key, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const body = await upstream.json();
+  if (!upstream.ok || body?.error) throw new Error(`${method} failed`);
+  return body?.result;
+}
+
+async function findSettlementSignature(
+  key: string,
+  address: string,
+  closeTs: number,
+): Promise<string | null> {
+  try {
+    const candidates: { signature: string; blockTime: number }[] = [];
+    let before: string | undefined;
+    for (let page = 0; page < 3; page += 1) {
+      const sigs = await heliusRpc(key, 'getSignaturesForAddress', [
+        address,
+        { limit: 100, ...(before ? { before } : {}) },
+      ]);
+      if (!Array.isArray(sigs) || sigs.length === 0) break;
+      for (const s of sigs) {
+        if (!s?.err && typeof s?.signature === 'string' && typeof s?.blockTime === 'number' && s.blockTime >= closeTs) {
+          candidates.push({ signature: s.signature, blockTime: s.blockTime });
+        }
+      }
+      const oldest = sigs[sigs.length - 1];
+      if (sigs.length < 100 || typeof oldest?.blockTime !== 'number' || oldest.blockTime < closeTs) break;
+      before = oldest.signature;
+    }
+    candidates.sort((a, b) => a.blockTime - b.blockTime);
+    for (const candidate of candidates.slice(0, 8)) {
+      const tx = await heliusRpc(key, 'getTransaction', [
+        candidate.signature,
+        { encoding: 'json', maxSupportedTransactionVersion: 0 },
+      ]);
+      if (!tx || tx.meta?.err) continue;
+      const keys: string[] = (tx.transaction?.message?.accountKeys ?? []).map((k: any) =>
+        typeof k === 'string' ? k : k?.pubkey,
+      );
+      const instructions = tx.transaction?.message?.instructions ?? [];
+      const isResolve = instructions.some((ix: any) =>
+        keys[ix.programIdIndex] === PROGRAM_ID.toBase58() &&
+        (ix.data === '3' || ix.data === 'F') &&
+        Array.isArray(ix.accounts) &&
+        keys[ix.accounts[1]] === address,
+      );
+      if (isResolve) return candidate.signature;
+    }
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : 'unknown error';
+    console.error('[Agora] settlement signature lookup failed', address, reason);
+  }
+  return null;
 }
 
 async function settledListHandler(req: any, res: any): Promise<void> {
@@ -477,6 +547,7 @@ async function settledListHandler(req: any, res: any): Promise<void> {
     noOddsMilli: null,
     betCount: null,
     stakedUsdc: null,
+    settlementSignature: null,
   }));
   try {
     if (top.length > 0) {
@@ -586,7 +657,11 @@ async function settledListHandler(req: any, res: any): Promise<void> {
     Number((b.betCount ?? 0) > 0) - Number((a.betCount ?? 0) > 0) ||
     b.closeTs - a.closeTs ||
     b.marketId - a.marketId);
-  json(res, 200, { markets: markets.slice(0, 10) });
+  const shown = markets.slice(0, 10);
+  await Promise.all(shown.map(async (entry) => {
+    entry.settlementSignature = await findSettlementSignature(key, entry.address, entry.closeTs);
+  }));
+  json(res, 200, { markets: shown });
 }
 
 // ------------------------------------------------------------------
@@ -1630,6 +1705,7 @@ async function handleV1(req: any, res: any, path: string, params: URLSearchParam
             ? (m.winningSide === 1 ? m.yesOddsMilli : m.noOddsMilli) / 1000 : null,
           betCount: m.betCount,
           stakedUsdc: m.stakedUsdc,
+          settlementSignature: m.settlementSignature ?? null,
         })),
       });
       return;
