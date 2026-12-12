@@ -94,7 +94,7 @@ If the close price cannot be fetched, the market stays open until the grace peri
 | **Chain** | Solana Devnet |
 | **Verified** | Not Explorer verified yet. A verification upload was done on chain 8 Dec 2026 for an earlier build, and the program has been upgraded since, so the upload does not cover the build now live. This README does not claim the Explorer Verified badge. |
 | **Config** | `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits live on chain, changeable without a redeploy |
-| **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, topped up by 10,000 USDC on 11 Dec 2026 |
+| **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, the funded house pool |
 | **Source** | `program/src/lib.rs` |
 | **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so Tier 1 stays untouched |
 | **Tests** | Tier 1 program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 22 passed, 0 failed |
