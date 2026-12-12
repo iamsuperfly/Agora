@@ -424,3 +424,36 @@ footer { background: #0d0d0d; color: #f5f5f0; border-top: 3px solid #ffd400; mar
 .docs-key-result code { flex: 1; overflow-wrap: anywhere; background: #0d0d0d; color: #f5f5f0; padding: 12px; }
 .docs-key-result button { background: #ffd400; color: #050505; border: 1px solid #050505; padding: 10px 14px; font-weight: 800; cursor: pointer; }
 @media (max-width: 640px) { .docs-key-result { flex-direction: column; } .docs-key-result button { width: 100%; padding: 12px; } }
+
+/* Mobile smoothness, 12 Dec 2026. Tester report: animation
+   felt jittery, as though throttling, on mobile. There is
+   no CSS animation on the site; the feel came from live
+   updates repainting a long board plus fixed bars. Keep
+   fixed elements on their own compositor layer, stop tap
+   delay and highlight flashes, contain row layout so one
+   price change cannot relayout the page, and let the
+   browser skip rendering off-screen market lists and the
+   footer until they approach the viewport. */
+html { scroll-behavior: auto; -webkit-text-size-adjust: 100%; }
+body { overscroll-behavior-y: none; -webkit-tap-highlight-color: transparent; }
+button, a, input, select { touch-action: manipulation; }
+.market-row, .t2-series, .creator-row { contain: layout style; }
+.market-list, .featured, footer { content-visibility: auto; contain-intrinsic-size: auto 720px; }
+footer { contain-intrinsic-size: auto 420px; }
+.bottom-nav, .slip-fab, .docs-nav { transform: translateZ(0); backface-visibility: hidden; }
+.slip-fab { will-change: transform; }
+@media (max-width: 560px) {
+  /* The floating slip shadow repainted over scrolling rows
+     every frame on low-end phones. A flat border reads the
+     same in Agora colours and costs nothing. */
+  .slip-fab { box-shadow: none; }
+  .slip-fab-count { box-shadow: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

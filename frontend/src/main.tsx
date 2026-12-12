@@ -9,7 +9,7 @@ import { WalletAdapterNetwork } from '@solana/wallet-adapter-base';
 import { SolflareWalletAdapter } from '@solana/wallet-adapter-solflare';
 import { RPC_URL } from './lib/solana';
 import App from './App';
-import Docs from './Docs';
+const Docs = React.lazy(() => import('./Docs'));
 import './index.css';
 import '@solana/wallet-adapter-react-ui/styles.css';
 
@@ -31,7 +31,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <ConnectionProvider endpoint={RPC_URL}>
         <WalletProvider wallets={wallets} autoConnect>
           <WalletModalProvider>
-            <Docs />
+            <React.Suspense fallback={null}><Docs /></React.Suspense>
           </WalletModalProvider>
         </WalletProvider>
       </ConnectionProvider>

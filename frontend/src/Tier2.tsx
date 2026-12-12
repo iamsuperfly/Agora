@@ -55,7 +55,7 @@ import {
   type Tier2PreparedCreate,
   type Tier2PositionState,
 } from './lib/tier2';
-import { pollWhileVisible } from './lib/polling';
+import { pollWhileVisible, useNowSecs } from './lib/polling';
 
 const FRESH_PRICE_MAX_AGE_SECS = 120;
 
@@ -111,7 +111,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   const [listError, setListError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
-  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const nowSecs = useNowSecs();
   // One open bet panel at a time, keyed by market address, with
   // the side picked. Tapping Yes or No on a row opens it.
   const [betPanel, setBetPanel] = useState<{ address: string; side: number } | null>(null);
@@ -130,11 +130,6 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
   // Selected leg per series card, keyed by series group.
   const [selectedLeg, setSelectedLeg] = useState<Record<string, string>>({});
   const loadInFlight = useRef(false);
-
-  useEffect(() => {
-    const timer = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => timer();
-  }, []);
 
   const load = useCallback(async () => {
     if (loadInFlight.current) return;

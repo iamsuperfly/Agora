@@ -43,7 +43,7 @@ import {
   type Tier2PreparedSell,
   type Tier2SellRecord,
 } from './lib/tier2';
-import { pollWhileVisible } from './lib/polling';
+import { pollWhileVisible, useNowSecs } from './lib/polling';
 
 function formatUsdc(value: number): string {
   return value.toLocaleString(undefined, {
@@ -102,13 +102,8 @@ export default function LongTailPositions({
     key: string;
     prepared: Tier2PreparedSell;
   } | null>(null);
-  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const nowSecs = useNowSecs();
   const loadInFlight = useRef(false);
-
-  useEffect(() => {
-    const timer = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => timer();
-  }, []);
 
   const load = useCallback(async () => {
     if (!publicKey) {

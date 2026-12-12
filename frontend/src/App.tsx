@@ -1,6 +1,6 @@
 import { apiUrl } from './lib/api';
 import { plainWalletError, sendWalletTransaction } from './lib/walletTx';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { PublicKey, Transaction } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { WalletMultiButton, useWalletModal } from '@solana/wallet-adapter-react-ui';
@@ -80,10 +80,14 @@ import {
   type SentimentSample,
 } from './lib/sentiment';
 import { AGORA_LOGO_URL } from './lib/logo';
-import { pollWhileVisible } from './lib/polling';
-import Tier2 from './Tier2';
-import CreatorMarkets from './CreatorMarkets';
-import LongTailPositions from './LongTailPositions';
+import { pollWhileVisible, scrollBehavior, useNowSecs } from './lib/polling';
+// Long Tail and profile panels load on demand, 12 Dec 2026:
+// they are not on the first screen, and keeping them out of
+// the first bundle leaves the phone less JavaScript to parse
+// before the board can scroll smoothly.
+const Tier2 = lazy(() => import('./Tier2'));
+const CreatorMarkets = lazy(() => import('./CreatorMarkets'));
+const LongTailPositions = lazy(() => import('./LongTailPositions'));
 import {
   fetchMyBets,
   fetchMyMultiBets,
@@ -741,7 +745,7 @@ export default function App() {
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [slipFull, setSlipFull] = useState(false);
-  const [nowSecs, setNowSecs] = useState(Math.floor(Date.now() / 1000));
+  const nowSecs = useNowSecs();
   const loadInFlightAddr = useRef<string | null>(null);
 
   // Lock index of the picked asset in the day's combined Top
@@ -1169,11 +1173,6 @@ export default function App() {
       tGlobal();
       tTrending();
     };
-  }, []);
-
-  useEffect(() => {
-    const t = pollWhileVisible(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
-    return () => t();
   }, []);
 
   // The session token first, a fresh signature only when there
@@ -2183,7 +2182,7 @@ export default function App() {
     if (openLegs.length < sharedBet.legs.length) {
       setNotice('Some picks in this slip had already closed, so only the open ones were copied.');
     }
-    document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('slip')?.scrollIntoView({ behavior: scrollBehavior() });
   }
 
   // Clear the shared bet view: the shared card goes away, the
@@ -4091,7 +4090,7 @@ export default function App() {
       : bottomChoice === 'openbets' && slipTab === 'mybets'
         ? 'openbets'
         : 'home';
-  const scrollTop = () => window.scrollTo({ top: 0, behavior: 'smooth' });
+  const scrollTop = () => window.scrollTo({ top: 0, behavior: scrollBehavior() });
   const bottomNav = (
     <nav className="bottom-nav" aria-label="Main">
       <button type="button" className={bottomActive === 'home' ? 'active' : ''} aria-current={bottomActive === 'home' ? 'page' : undefined} onClick={() => {
@@ -4115,13 +4114,13 @@ export default function App() {
       <button type="button" className={bottomActive === 'openbets' ? 'active' : ''} aria-current={bottomActive === 'openbets' ? 'page' : undefined} onClick={() => {
         setBottomChoice('openbets');
         if (isProfilePage) {
-          document.getElementById('mybets')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          document.getElementById('mybets')?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
           return;
         }
         if (assetClass === 'memecoins') setAssetClass('stocks');
         setSlipTab('mybets');
         window.setTimeout(() => {
-          document.getElementById('slip-tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          document.getElementById('slip-tabs')?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
         }, 60);
       }}>
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2.5 2.5 0 0 0 0 5v1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-1a2.5 2.5 0 0 0 0-5Z" /><path d="M13 6v2" /><path d="M13 11v2" /><path d="M13 16v2" /></svg>
@@ -4155,8 +4154,8 @@ export default function App() {
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         {profileSection}
-        <LongTailPositions connection={connection} publicKey={publicKey} sendTransaction={sendTransaction} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
-        <CreatorMarkets publicKey={publicKey} onOpenLongTail={() => window.location.assign('/?tab=longtail')} />
+        <Suspense fallback={null}><LongTailPositions connection={connection} publicKey={publicKey} sendTransaction={sendTransaction} onOpenLongTail={() => window.location.assign('/?tab=longtail')} /></Suspense>
+        <Suspense fallback={null}><CreatorMarkets publicKey={publicKey} onOpenLongTail={() => window.location.assign('/?tab=longtail')} /></Suspense>
         {myBetsSection}
         {bottomNav}
       </div>
@@ -4315,12 +4314,12 @@ export default function App() {
       {notice && <div className="notice" role="status">{notice}</div>}
 
       {assetClass === 'memecoins' ? (
-        <Tier2
+        <Suspense fallback={null}><Tier2
           connection={connection}
           publicKey={publicKey}
           sendTransaction={sendTransaction}
           onNeedWallet={() => setWalletModalVisible(true)}
-        />
+        /></Suspense>
       ) : (
       <>
       {sharedBetMissing && (
@@ -4818,7 +4817,7 @@ export default function App() {
       </footer>
       {displaySlipLegs.length > 0 && (
         <button type="button" className="slip-fab" aria-label={`Open your bet slip, ${displaySlipLegs.length} ${displaySlipLegs.length === 1 ? 'pick' : 'picks'}`} onClick={() => {
-          document.getElementById('slip')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          document.getElementById('slip')?.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
         }}>
           <span className="slip-fab-count">{displaySlipLegs.length}</span>
           {formatOdds(slipCombined)}
