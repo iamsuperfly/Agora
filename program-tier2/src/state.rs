@@ -111,8 +111,12 @@ pub const SIDE_NO: u8 = 2;
 ///   188  reserved           [u8; 32]  [0..8] start_price_ts
 ///                                     i64, [8..16]
 ///                                     close_price_ts i64,
-///                                     rest zero. Markets
-///                                     created before price
+///                                     [16..24]
+///                                     sell_residual_base
+///                                     i64, [24] void pool
+///                                     recorded flag, rest
+///                                     zero. Markets created
+///                                     before price
 ///                                     timestamps existed
 ///                                     read zero for both.
 /// Total: 220.
@@ -177,6 +181,52 @@ impl Market {
 
     pub fn set_close_price_ts(&mut self, price_ts: i64) {
         self.reserved[8..16].copy_from_slice(&price_ts.to_le_bytes());
+    }
+
+    /// Vault balance minus remaining stake totals, stored in
+    /// reserved [16..24]. A sell burns stake s and pays q, so
+    /// the residual moves by s - q: a discount sell leaves
+    /// money in the vault for the remaining pool, a premium
+    /// sell takes money out ahead of resolve. Resolve and
+    /// void settle from the actual vault, never from stake
+    /// totals alone, so this residual is the bridge between
+    /// claim weights (totals) and money held (vault). Zero
+    /// on markets with no sell since this field existed;
+    /// resolve and void read the vault itself, so legacy
+    /// sells are captured there even with a zero residual.
+    pub fn sell_residual_base(&self) -> i64 {
+        i64::from_le_bytes(self.reserved[16..24].try_into().unwrap())
+    }
+
+    pub fn set_sell_residual_base(&mut self, residual_base: i64) {
+        self.reserved[16..24].copy_from_slice(&residual_base.to_le_bytes());
+    }
+
+    /// True once Void has recorded the actual vault balance
+    /// in distributable_base. The flag separates a recorded
+    /// zero vault from a legacy void market that never
+    /// recorded its pool, which claims by stake totals.
+    pub fn void_pool_recorded(&self) -> bool {
+        self.reserved[24] != 0
+    }
+
+    pub fn set_void_pool_recorded(&mut self) {
+        self.reserved[24] = 1;
+    }
+
+    /// True once sell_residual_base is tracked. Before that,
+    /// a legacy market adopts residual = vault - totals at
+    /// its first sell, resolve or void. After that, donations
+    /// to the vault do not enter the residual, so a donation
+    /// cannot raise the sell cap and be extracted by a
+    /// seller; it is captured for remaining holders at
+    /// resolve or void instead.
+    pub fn sell_accounting_tracked(&self) -> bool {
+        self.reserved[25] != 0
+    }
+
+    pub fn set_sell_accounting_tracked(&mut self) {
+        self.reserved[25] = 1;
     }
 
     pub fn winning_total(&self) -> u64 {
@@ -586,6 +636,20 @@ pub fn pool_fees(pool_base: u64) -> (u64, u64, u64) {
     (house_fee, creator_fee, distributable)
 }
 
+/// Resolve fees and distributable from the actual vault.
+/// Fees are 2 percent of the smaller of remaining stake
+/// totals and the vault: a discount-sell surplus goes to
+/// remaining winners, not to extra fees, and a premium-sell
+/// shortfall is shared 2/98 between fees and winners.
+/// Distributable is vault minus fees, so fees plus winner
+/// claims equal the vault exactly.
+pub fn resolve_fees(pool_total_base: u64, vault_base: u64) -> (u64, u64, u64) {
+    let fee_base = pool_total_base.min(vault_base);
+    let (house_fee, creator_fee, _) = pool_fees(fee_base);
+    let distributable = vault_base - house_fee - creator_fee;
+    (house_fee, creator_fee, distributable)
+}
+
 /// A winner's share of the distributable pool: their stake on
 /// the winning side over the winning side total, integer floor,
 /// u128 maths so big pools cannot overflow. Floor dust from all
@@ -644,33 +708,35 @@ pub fn yes_win_probability(
 }
 
 /// Sell shares payout. Shares are a display of stake
-/// proportion: one share pays the distributable fraction
-/// (pool minus the 2 percent resolve fees) if its side wins,
-/// so a stake of `stake_base` on a side holding `side_total`
-/// of a `pool_base` pool owns stake/side of the pool and its
-/// win payout is stake/side times 98 percent of the pool.
-/// Selling burns that stake from the position and the side
-/// total and pays its live value now: win payout times the
-/// side win probability from the attested live price, less
-/// the config sell fee. The fee stays in the pool for the
-/// remaining bettors. The payout is always below the pool:
-/// stake is at most the side total, probability is clamped
-/// under 1, and the 98 percent factor and sell fee both cut
-/// it further, so the vault stays solvent for every remaining
-/// claim. Returns None on any zero or invalid input.
+/// proportion: a stake of `stake_base` on a side holding
+/// `side_total` of remaining stakes owns stake/side of the
+/// winning claim weight. Its win payout is that fraction of
+/// 98 percent of the actual vault balance, not of stake
+/// totals, because earlier sells can leave the vault above
+/// or below the totals. Selling burns that stake from the
+/// position and the side total and pays its live value now:
+/// win payout times the side win probability from the
+/// attested live price, less the config sell fee.
+/// `max_payout_base` caps the payout so the vault always
+/// keeps enough to refund every remaining non-house stake
+/// in full on a void: the house seed buffer, not other
+/// bettors, funds any sell profit above stake. Returns
+/// None on any zero or invalid input.
 #[allow(clippy::too_many_arguments)]
 pub fn sell_payout(
     stake_base: u64,
     side: u8,
     side_total: u64,
-    pool_base: u64,
+    vault_base: u64,
+    pool_total_base: u64,
+    max_payout_base: u64,
     start_price_micro_usd: u64,
     live_price_micro_usd: u64,
     secs_left: i64,
     sigma_bps_per_hour: u16,
     sell_fee_bps: u16,
 ) -> Option<u64> {
-    if stake_base == 0 || side_total == 0 || pool_base == 0 || stake_base > side_total {
+    if stake_base == 0 || side_total == 0 || vault_base == 0 || max_payout_base == 0 || stake_base > side_total {
         return None;
     }
     if sell_fee_bps as u64 >= BPS_DENOMINATOR {
@@ -689,16 +755,18 @@ pub fn sell_payout(
     } else {
         return None;
     };
-    let win_payout = stake_base as f64 / side_total as f64
-        * pool_base as f64
-        * (1.0 - (HOUSE_FEE_BPS + CREATOR_FEE_BPS) as f64 / BPS_DENOMINATOR as f64);
+    // Win payout from the resolve distributable of the
+    // effective pool, so a sell never prices above what
+    // holding to a win would pay.
+    let (_, _, distributable) = resolve_fees(pool_total_base, vault_base);
+    let win_payout = stake_base as f64 / side_total as f64 * distributable as f64;
     let value = win_payout * p_side
         * (1.0 - sell_fee_bps as f64 / BPS_DENOMINATOR as f64);
     if !(value >= 1.0) {
         return None;
     }
-    let payout = value.floor() as u64;
-    if payout == 0 || payout >= pool_base {
+    let payout = (value.floor() as u64).min(max_payout_base);
+    if payout == 0 || payout >= vault_base {
         return None;
     }
     Some(payout)
@@ -707,6 +775,70 @@ pub fn sell_payout(
 /// Void refund: the whole stake back, both sides, no fee.
 pub fn void_refund(yes_amount: u64, no_amount: u64) -> Option<u64> {
     yes_amount.checked_add(no_amount)
+}
+
+/// Void payout from the actual vault balance recorded at
+/// void. A surplus over remaining stakes splits pro rata
+/// over every remaining holder, house seed included, so a
+/// discount sell stays in the pool for remaining bettors.
+/// A shortfall is absorbed by the house seed first:
+/// non-house bettors refund in full while the vault covers
+/// their stakes, the house takes what is left. If legacy
+/// premium sells already took the vault below non-house
+/// stakes, non-house refunds split what is left pro rata
+/// and the house gets nothing, so claims can never exceed
+/// the vault or race each other. The house position stake
+/// is the seed alone: PlaceBet refuses the keeper, so
+/// non-house stakes are totals minus seed.
+pub fn void_payout(
+    stake_base: u64,
+    is_house: bool,
+    pool_total_base: u64,
+    seed_base: u64,
+    vault_base: u64,
+) -> u64 {
+    let non_house_total = pool_total_base.saturating_sub(seed_base);
+    if vault_base >= pool_total_base {
+        if pool_total_base == 0 {
+            return 0;
+        }
+        return ((stake_base as u128 * vault_base as u128) / pool_total_base as u128) as u64;
+    }
+    if is_house {
+        return vault_base.saturating_sub(non_house_total);
+    }
+    if stake_base == 0 {
+        return 0;
+    }
+    if vault_base >= non_house_total {
+        return stake_base;
+    }
+    if non_house_total == 0 {
+        return 0;
+    }
+    ((stake_base as u128 * vault_base as u128) / non_house_total as u128) as u64
+}
+
+/// Largest sell payout that still leaves every remaining
+/// non-house stake refundable in full on a void. The buffer
+/// is the house seed plus the tracked sell residual, so
+/// cumulative sell profit above stake can never pass the
+/// seed. A legacy market whose residual already sits below
+/// minus the seed gets a cap below stake, so a new sell
+/// can only improve the shortfall, never deepen it. Zero
+/// when nothing can be paid without touching refund money.
+/// Donations do not enter the residual once tracked, so
+/// they cannot raise this cap.
+pub fn sell_payout_cap(stake_base: u64, seed_base: u64, sell_residual_base: i64) -> u64 {
+    let buffer = seed_base as i128 + sell_residual_base as i128;
+    let cap = stake_base as i128 + buffer;
+    if cap <= 0 {
+        0
+    } else if cap > u64::MAX as i128 {
+        u64::MAX
+    } else {
+        cap as u64
+    }
 }
 
 /// Winning side from prices: close above start means Yes wins,
@@ -915,7 +1047,12 @@ mod tests {
         market.set_close_price_ts(1_728_086_400);
         assert_eq!(market.start_price_ts(), 1_728_000_000);
         assert_eq!(market.close_price_ts(), 1_728_086_400);
-        assert_eq!(&market.reserved[16..32], &[0u8; 16]);
+        market.set_sell_residual_base(-17_040_000);
+        assert_eq!(market.sell_residual_base(), -17_040_000);
+        assert!(!market.void_pool_recorded());
+        market.set_void_pool_recorded();
+        assert!(market.void_pool_recorded());
+        assert_eq!(&market.reserved[25..32], &[0u8; 7]);
         // Serialized offsets: reserved starts at 188, so the
         // start time sits at 188..196 and the close time at
         // 196..204.
@@ -929,7 +1066,12 @@ mod tests {
             i64::from_le_bytes(bytes[196..204].try_into().unwrap()),
             1_728_086_400
         );
-        assert_eq!(&bytes[204..220], &[0u8; 16]);
+        assert_eq!(
+            i64::from_le_bytes(bytes[204..212].try_into().unwrap()),
+            -17_040_000
+        );
+        assert_eq!(bytes[212], 1);
+        assert_eq!(&bytes[213..220], &[0u8; 7]);
     }
 
     #[test]
@@ -1098,7 +1240,7 @@ mod tests {
         // payout is 50/82.50 x 98 percent of 122 = 72.46, sell
         // value half of that less the 2 percent sell fee.
         let payout = sell_payout(
-            50_000_000, SIDE_NO, 82_500_000, 122_000_000,
+            50_000_000, SIDE_NO, 82_500_000, 122_000_000, 122_000_000, u64::MAX,
             55_982, 55_982, 7_200, 300, 200,
         )
         .unwrap();
@@ -1106,7 +1248,7 @@ mod tests {
         // Same numbers on Yes price the same at the start
         // price, within the erf approximation dust.
         let yes = sell_payout(
-            50_000_000, SIDE_YES, 82_500_000, 122_000_000,
+            50_000_000, SIDE_YES, 82_500_000, 122_000_000, 122_000_000, u64::MAX,
             55_982, 55_982, 7_200, 300, 200,
         )
         .unwrap();
@@ -1119,12 +1261,12 @@ mod tests {
         // hourly sigma: Yes is likely, No is not, and the two
         // sell values split the win value between them.
         let yes = sell_payout(
-            10_000_000, SIDE_YES, 50_000_000, 100_000_000,
+            10_000_000, SIDE_YES, 50_000_000, 100_000_000, 100_000_000, u64::MAX,
             100_000, 105_000, 3_600, 300, 200,
         )
         .unwrap();
         let no = sell_payout(
-            10_000_000, SIDE_NO, 50_000_000, 100_000_000,
+            10_000_000, SIDE_NO, 50_000_000, 100_000_000, 100_000_000, u64::MAX,
             100_000, 105_000, 3_600, 300, 200,
         )
         .unwrap();
@@ -1133,7 +1275,7 @@ mod tests {
         // probability floor, never a full stake refund: the
         // known-loser exit cannot drain the pool.
         let loser = sell_payout(
-            50_000_000, SIDE_NO, 82_500_000, 122_000_000,
+            50_000_000, SIDE_NO, 82_500_000, 122_000_000, 122_000_000, u64::MAX,
             55_982, 70_000, 60, 300, 200,
         )
         .unwrap();
@@ -1141,7 +1283,7 @@ mod tests {
         // The winning side near close sells near its win
         // payout, still under the pool and under the win value.
         let winner = sell_payout(
-            50_000_000, SIDE_YES, 82_500_000, 122_000_000,
+            50_000_000, SIDE_YES, 82_500_000, 122_000_000, 122_000_000, u64::MAX,
             55_982, 70_000, 60, 300, 200,
         )
         .unwrap();
@@ -1153,13 +1295,13 @@ mod tests {
         // Zero stake, stake over the side total, zero prices,
         // zero sigma (not configured) and a fee at 100 percent
         // all fail closed.
-        assert_eq!(sell_payout(0, SIDE_YES, 50, 100, 100, 100, 3600, 300, 200), None);
-        assert_eq!(sell_payout(51, SIDE_YES, 50, 100, 100, 100, 3600, 300, 200), None);
-        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 0, 100, 3600, 300, 200), None);
-        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 0, 3600, 300, 200), None);
-        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 100, 3600, 0, 200), None);
-        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, 100, 3600, 300, 10_000), None);
-        assert_eq!(sell_payout(10, SIDE_NONE, 50, 100, 100, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(0, SIDE_YES, 50, 100, 100, u64::MAX, 100, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(51, SIDE_YES, 50, 100, 100, u64::MAX, 100, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, u64::MAX, 0, 100, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, u64::MAX, 100, 0, 3600, 300, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, u64::MAX, 100, 100, 3600, 0, 200), None);
+        assert_eq!(sell_payout(10, SIDE_YES, 50, 100, 100, u64::MAX, 100, 100, 3600, 300, 10_000), None);
+        assert_eq!(sell_payout(10, SIDE_NONE, 50, 100, 100, u64::MAX, 100, 100, 3600, 300, 200), None);
         // Config reserved round trip, seed cap bytes untouched.
         let mut config = Config::new(Pubkey::default(), 1, 2, 3, 254, 0, Pubkey::default(), [0; 4]);
         set_seed_cap(&mut config, 70, 123_456);
@@ -1168,6 +1310,67 @@ mod tests {
         assert_eq!(sell_sigma_bps(&config), 300);
         assert_eq!(seed_cap_percent(&config), 70);
         assert_eq!(outstanding_seed_base(&config), 123_456);
+    }
+
+    #[test]
+    fn sell_accounting_conserves_vault_on_discount_and_premium() {
+        // POPCAT shape: seed 57, Yes total 28.50, No total
+        // 78.50 including a 50 No stake, vault 107. Selling
+        // the 50 stake at the live-price value 32.96 leaves
+        // totals 57 and vault 74.04. Resolve fees and the
+        // distributable come from the vault, so fees plus
+        // winner claims equal the vault exactly and the
+        // 17.04 discount residual is not stranded.
+        let (house, creator, distributable) = resolve_fees(57_000_000, 74_040_000);
+        assert_eq!((house, creator, distributable), (855_000, 285_000, 72_900_000));
+        assert_eq!(house + creator + distributable, 74_040_000);
+        // Premium sell: stake 10 paid 25 from a 107 vault
+        // with totals 107 and seed 57. Remaining totals 97,
+        // vault 82, resolve still distributes exactly 82,
+        // never the 97 the totals claim.
+        let (house, creator, distributable) = resolve_fees(97_000_000, 82_000_000);
+        assert_eq!(house + creator + distributable, 82_000_000);
+        // The cap funds premium only from the seed buffer:
+        // buffer is vault 107 minus non-house stakes 50, so
+        // a 10 stake can be paid at most 67, and after a
+        // discount sell the buffer grows by the discount.
+        assert_eq!(sell_payout_cap(10_000_000, 57_000_000, 0), 67_000_000);
+        assert_eq!(sell_payout_cap(50_000_000, 57_000_000, 17_040_000), 124_040_000);
+        // Legacy shortfall: vault already below non-house
+        // stakes, a new sell cap sits below stake so the
+        // shortfall can only shrink.
+        assert_eq!(sell_payout_cap(10_000_000, 57_000_000, -62_000_000), 5_000_000);
+        assert_eq!(sell_payout_cap(10_000_000, 57_000_000, -72_000_000), 0);
+        // Capped payout binds in sell_payout itself.
+        let capped = sell_payout(
+            50_000_000, SIDE_YES, 82_500_000, 122_000_000, 122_000_000, 20_000_000,
+            55_982, 70_000, 60, 300, 200,
+        )
+        .unwrap();
+        assert_eq!(capped, 20_000_000);
+    }
+
+    #[test]
+    fn void_payout_refunds_bettors_and_house_takes_residual() {
+        // No sell: vault equals totals, everyone full.
+        assert_eq!(void_payout(50_000_000, false, 107_000_000, 57_000_000, 107_000_000), 50_000_000);
+        assert_eq!(void_payout(57_000_000, true, 107_000_000, 57_000_000, 107_000_000), 57_000_000);
+        // Discount sell left vault 74.04 over totals 57, all
+        // seed: remaining holder takes the surplus, nothing
+        // stranded. With a bettor remaining, surplus splits
+        // pro rata over remaining stakes.
+        assert_eq!(void_payout(57_000_000, true, 57_000_000, 57_000_000, 74_040_000), 74_040_000);
+        assert_eq!(void_payout(28_500_000, false, 57_000_000, 28_500_000, 74_040_000), 37_020_000);
+        // Premium sell took 15 of seed buffer: remaining
+        // bettor still full, house gets what is left.
+        assert_eq!(void_payout(40_000_000, false, 97_000_000, 57_000_000, 82_000_000), 40_000_000);
+        assert_eq!(void_payout(57_000_000, true, 97_000_000, 57_000_000, 82_000_000), 42_000_000);
+        // Legacy shortfall below non-house stakes: bettors
+        // split the vault pro rata, house zero, sum exact.
+        let a = void_payout(30_000_000, false, 107_000_000, 57_000_000, 25_000_000);
+        let b = void_payout(20_000_000, false, 107_000_000, 57_000_000, 25_000_000);
+        assert_eq!(a + b, 25_000_000);
+        assert_eq!(void_payout(57_000_000, true, 107_000_000, 57_000_000, 25_000_000), 0);
     }
 
     #[test]

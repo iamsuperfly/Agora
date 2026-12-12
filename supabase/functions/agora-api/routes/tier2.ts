@@ -332,6 +332,10 @@ function shapeMarket(row: any, chain?: any): any {
         ? null
         : Number(row.pool_no_usdc),
     distributableUsdc: chain ? chain.distributableBase / 1_000_000 : null,
+    effectivePoolUsdc: chain
+      ? (chain.yesTotalBase + chain.noTotalBase + chain.sellResidualBase) / 1_000_000
+      : null,
+    sellResidualUsdc: chain ? chain.sellResidualBase / 1_000_000 : null,
     seedUsdc: chain ? chain.seedBase / 1_000_000 : null,
     createTx: row.create_tx || null,
     createdAt: row.created_at || null,
@@ -362,7 +366,9 @@ function liveSeriesCount(rows: any, excludeSeriesId?: string): number {
 // close_price_micro_usd 112, created_ts 120, close_ts 128,
 // seed_base 136, yes_total 144, no_total 152, distributable 160,
 // resolved_ts 168, market_id 176, status 184, winning_side 185,
-// reserved 188. Inside reserved, [0..8] is start_price_ts
+// reserved 188. Inside reserved, sell residual i64 at 204 is
+// vault minus remaining stake totals after sells, void pool
+// flag at 212, accounting tracked flag at 213. [0..8] is start_price_ts
 // i64 (the exact timestamp of the starting price, attested
 // by the recorder at creation) and [8..16] is close_price_ts
 // i64 (the exact timestamp of the settlement price, stamped
@@ -390,6 +396,9 @@ function decodeTier2MarketAccount(info: any): any | null {
     winningSide: buf[185],
     startPriceTs: Number(buf.readBigInt64LE(188)),
     closePriceTs: Number(buf.readBigInt64LE(196)),
+    sellResidualBase: Number(buf.readBigInt64LE(204)),
+    voidPoolRecorded: buf[212] !== 0,
+    sellAccountingTracked: buf[213] !== 0,
   };
 }
 
@@ -1631,14 +1640,17 @@ function sellQuoteBase(args: {
   side: number;
   sideTotalBase: number;
   poolBase: number;
+  effectivePoolBase: number;
+  maxPayoutBase: number;
   startPriceMicroUsd: number;
   livePriceMicroUsd: number;
   secsLeft: number;
   sigmaBps: number;
   sellFeeBps: number;
-}): { payoutBase: number; winProbability: number } | null {
-  const { stakeBase, side, sideTotalBase, poolBase } = args;
+}): { payoutBase: number; winProbability: number; capped: boolean } | null {
+  const { stakeBase, side, sideTotalBase, poolBase, effectivePoolBase, maxPayoutBase } = args;
   if (!(stakeBase > 0) || !(sideTotalBase > 0) || !(poolBase > 0)) return null;
+  if (!(effectivePoolBase > 0) || !(maxPayoutBase > 0)) return null;
   if (stakeBase > sideTotalBase) return null;
   if (!(args.startPriceMicroUsd > 0) || !(args.livePriceMicroUsd > 0)) return null;
   if (!(args.sigmaBps > 0) || args.sellFeeBps >= 10_000) return null;
@@ -1647,11 +1659,19 @@ function sellQuoteBase(args: {
   const z = Math.log(args.livePriceMicroUsd / args.startPriceMicroUsd) / sigma;
   const pYes = Math.min(0.99, Math.max(0.01, normCdf(z)));
   const pSide = side === 1 ? pYes : 1 - pYes;
-  const winPayout = (stakeBase / sideTotalBase) * poolBase * 0.98;
+  // Win payout from the resolve distributable of the
+  // effective pool: fees on the smaller of stake totals and
+  // effective pool, matching the program.
+  const feeBase = Math.min(poolBase, effectivePoolBase);
+  const distributable = effectivePoolBase
+    - Math.floor((feeBase * 150) / 10_000)
+    - Math.floor((feeBase * 50) / 10_000);
+  const winPayout = (stakeBase / sideTotalBase) * distributable;
   const value = winPayout * pSide * (1 - args.sellFeeBps / 10_000);
-  const payoutBase = Math.floor(value);
-  if (!(payoutBase >= 1) || payoutBase >= poolBase) return null;
-  return { payoutBase, winProbability: pSide };
+  const uncapped = Math.floor(value);
+  const payoutBase = Math.min(uncapped, maxPayoutBase);
+  if (!(payoutBase >= 1) || payoutBase >= effectivePoolBase) return null;
+  return { payoutBase, winProbability: pSide, capped: payoutBase < uncapped };
 }
 
 async function handlePrepareSell(req: any, res: any): Promise<void> {
@@ -1727,9 +1747,10 @@ async function handlePrepareSell(req: any, res: any): Promise<void> {
       programId,
     );
     const connection = new Connection(DEVNET_RPC, 'confirmed');
-    const [configInfo, positionInfo] = await connection.getMultipleAccountsInfo([
+    const [configInfo, positionInfo, vaultInfo] = await connection.getMultipleAccountsInfo([
       config,
       position,
+      vault,
     ]);
     if (!configInfo || configInfo.data.length < 153) {
       json(res, 200, { ok: false, reasons: ['Selling is not switched on yet.'] });
@@ -1777,11 +1798,21 @@ async function handlePrepareSell(req: any, res: any): Promise<void> {
     }
     const sideTotalBase = side === 1 ? market.yesTotalBase : market.noTotalBase;
     const poolBase = market.yesTotalBase + market.noTotalBase;
+    const vaultBase = vaultInfo && vaultInfo.data.length >= 72
+      ? Number(Buffer.from(vaultInfo.data).readBigUInt64LE(64))
+      : poolBase;
+    const residualBase = market.sellAccountingTracked
+      ? market.sellResidualBase
+      : vaultBase - poolBase;
+    const effectivePoolBase = poolBase + residualBase;
+    const maxPayoutBase = Math.min(vaultBase, stakeBase + market.seedBase + residualBase);
     const quote = sellQuoteBase({
       stakeBase,
       side,
       sideTotalBase,
       poolBase,
+      effectivePoolBase,
+      maxPayoutBase,
       startPriceMicroUsd: market.startPriceMicroUsd,
       livePriceMicroUsd,
       secsLeft: market.closeTs - now,
@@ -1846,6 +1877,9 @@ async function handlePrepareSell(req: any, res: any): Promise<void> {
         closePriceTs: market.closePriceTs > 0 ? market.closePriceTs : null,
         winProbability: quote.winProbability,
         sellFeeBps,
+        sellPriceCents: sharesSold > 0 ? (quote.payoutBase / 1_000_000 / sharesSold) * 100 : 0,
+        poolSplitPercent: Math.round((sideTotalBase / poolBase) * 100),
+        cappedBySeedBuffer: quote.capped,
         quoteTs: now,
         expiresTs: now + 120,
       },

@@ -29,7 +29,7 @@ const ENDPOINTS: Array<[string, string]> = [
   ['GET /api/v1/prices', 'Live prices, top 20 crypto and top 20 stocks from the daily lock.'],
   ['GET /api/v1/markets', 'Tier 1 markets with live odds. Filters: asset_class=stocks|crypto, asset=NVDA, duration=30m|1h|4h|1d.'],
   ['GET /api/v1/markets/{id}', 'One Tier 1 market, current, settled or older.'],
-  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and share cent prices, public for 24 hours from series creation. Legs carry createdTs, startPriceTs and closePriceTs. Filter: status=open|closed.'],
+  ['GET /api/v1/long-tail', 'Long Tail series with legs, pools and pool split percents, public for 24 hours from series creation. Legs carry createdTs, startPriceTs and closePriceTs. Filter: status=open|closed.'],
   ['GET /api/v1/long-tail/{id}', 'One series by series id, or by any leg market id, inside the 24 hour public window.'],
   ['GET /api/v1/settled', 'Settled Tier 1 results, markets with bets first, stakes and bet counts.'],
   ['GET /api/v1/booking/{code}', 'A booking code slip: locked odds, live odds, finished legs marked with their result.'],
@@ -313,11 +313,9 @@ export default function Docs() {
             </p>
             <h3>Shares and pools</h3>
             <p>
-              Yes and No are shown as shares with cent prices, not fixed odds. The cent price of each
-              side is its pool over the whole leg pool, and it moves as money enters. What a winning
-              share pays depends on the final pool split, so the payout moves until the leg closes and
-              is never a fixed amount. Screens show shares, the cent price, and the payout if it closed
-              now, labelled as moving until close.
+              Yes and No are shown as shares, not fixed odds. Shares are payout units from your
+              stake share of your side. The percent on each side is its pool split, not a sell
+              price. Payout moves until close.
             </p>
             <p>
               The house seeds every leg equally, half Yes, half No, so no leg pool is ever empty. The
@@ -335,16 +333,12 @@ export default function Docs() {
             </p>
             <h3>Sell shares</h3>
             <p>
-              A bettor can sell part or all of a Yes or No position back to the leg pool before
-              close, from My Long Tail bets in the profile. The sell is priced on chain from the
-              live CoinGecko price against the starting price, the time left, and the volatility
-              and sell fee held in the program config, so a side that is losing near close sells
-              for little and a side that is winning sells near its payout if it closed now. The
-              quote shows the payout and a minimum payout before you sign, and it expires quickly.
-              The burned stake leaves your position and the side total, the payout leaves the
-              vault, and the sell fee stays in the pool for the remaining bettors. The creator
-              holds no position and cannot sell, and the house seed can never be sold. A void leg
-              refunds the remaining stake in full.
+              Sell part or all of a position before close, from My Long Tail bets. The sell price
+              per share comes from live win chance, so it can differ a lot from the pool split
+              percent. The quote shows both, plus win chance and sell fee. Sell profit above
+              stake is capped by the house seed buffer, so other bets stay refundable on a void.
+              Resolve and void settle from the actual vault, so no sell money strands and claims
+              never race. The creator cannot sell and the house seed can never be sold.
             </p>
             <p>
               The creation fee is charged once per series, not once per leg. Its amount is read live
@@ -445,7 +439,7 @@ Time: <unix seconds>`}</pre>
 const { series } = await res.json();
 for (const s of series) {
   for (const leg of s.legs) {
-    console.log(s.symbol, leg.duration, leg.yesShareCents + 'c', leg.yesPoolUsdc, leg.noPoolUsdc, leg.closeTs, leg.startPriceTs);
+    console.log(s.symbol, leg.duration, leg.yesPoolPercent + '%', leg.yesPoolUsdc, leg.noPoolUsdc, leg.closeTs, leg.startPriceTs);
   }
 }`}</pre>
             <p>Python, check a token before creating a series:</p>

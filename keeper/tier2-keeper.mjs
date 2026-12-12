@@ -506,6 +506,8 @@ function decodeMarket(data) {
     winningSide: data[185],
     startPriceTs: Number(d.getBigInt64(188, true)),
     closePriceTs: Number(d.getBigInt64(196, true)),
+    sellResidualBase: d.getBigInt64(204, true),
+    voidPoolRecorded: data[212] !== 0,
   };
 }
 
@@ -582,6 +584,7 @@ function voidIx(keeper, marketAddress) {
       { pubkey: keeper.publicKey, isSigner: true, isWritable: true },
       { pubkey: marketAddress, isSigner: false, isWritable: true },
       { pubkey: configPda(), isSigner: false, isWritable: true },
+      { pubkey: marketVaultPda(marketAddress), isSigner: false, isWritable: false },
     ],
     data: Buffer.from([6]),
   });
@@ -605,9 +608,19 @@ function houseClaimIx(keeper, marketAddress) {
 // Expected house payout, for the log line and the zero check.
 // Resolved: seed half on the winning side over the winning
 // total, times the distributable, integer floor, same maths
-// as the program. Void: the whole seed back.
+// as the program. Void: surplus splits pro rata, shortfall
+// is absorbed by the seed after bettor refunds, same maths
+// as the program void payout.
 function expectedHousePayout(chain, position) {
-  if (chain.status === 2) return position.yesAmount + position.noAmount;
+  if (chain.status === 2) {
+    const stake = position.yesAmount + position.noAmount;
+    if (!chain.voidPoolRecorded) return stake;
+    const totals = chain.yesTotal + chain.noTotal;
+    const vault = chain.distributableBase;
+    if (vault >= totals) return totals === 0n ? 0n : (stake * vault) / totals;
+    const nonHouse = totals > chain.seedBase ? totals - chain.seedBase : 0n;
+    return vault > nonHouse ? vault - nonHouse : 0n;
+  }
   if (chain.status !== 1) return 0n;
   const winningAmount = chain.winningSide === 1 ? position.yesAmount : position.noAmount;
   const winningTotal = chain.winningSide === 1 ? chain.yesTotal : chain.noTotal;

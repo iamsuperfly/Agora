@@ -1258,6 +1258,9 @@ function v1DecodeTier2(data: Buffer | null): any | null {
     closePriceTs: Number(data.readBigInt64LE(196)),
     yesPoolUsdc: u64(144) / 1e6,
     noPoolUsdc: u64(152) / 1e6,
+    seedUsdc: u64(136) / 1e6,
+    distributableUsdc: u64(160) / 1e6,
+    sellResidualUsdc: Number(data.readBigInt64LE(204)) / 1e6,
     marketId: u64(176),
     status: data[184],
     winningSide: data[185],
@@ -1382,9 +1385,17 @@ async function v1ShapeLongTail(rows: any[]): Promise<any[]> {
       yesPoolUsdc: yesPool,
       noPoolUsdc: noPool,
       poolUsdc: pool,
-      // Shares, not fixed odds: the cent price is the side pool
-      // over the whole pool and moves until the leg closes, so
-      // the payout is never a fixed amount. See README.
+      // Actual money pool after sells: stake totals plus the
+      // tracked sell residual. Payout maths uses this.
+      effectivePoolUsdc: pool !== null && chain ? pool + chain.sellResidualUsdc : null,
+      sellResidualUsdc: chain ? chain.sellResidualUsdc : null,
+      distributableUsdc: chain ? chain.distributableUsdc : null,
+      // Pool split percent per side, not a sell price. A sell
+      // is priced from live win chance and can differ. The
+      // cent fields keep the same percent value for older
+      // readers, they are not live sell prices.
+      yesPoolPercent: shareCents(yesPool),
+      noPoolPercent: shareCents(noPool),
       yesShareCents: shareCents(yesPool),
       noShareCents: shareCents(noPool),
     };

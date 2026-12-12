@@ -22,9 +22,13 @@
 //! as a house position so it settles through the same claim maths as any
 //! bettor. Bettors add USDC to either side. At resolve the
 //! keeper signs with the CoinGecko close price, fees come out
-//! of the pool (1.5 percent house, 0.5 percent creator), and
-//! winners claim their share of the rest. A void market refunds
-//! every stake in full, house seed included, and takes no fee.
+//! of the actual vault balance (1.5 percent house, 0.5
+//! percent creator), and winners claim their share of the
+//! rest by remaining stake weight. A void market refunds
+//! non-house stakes in full from the vault, the house seed
+//! takes the residual, and no fee is taken. Sell payouts are
+//! capped by the seed buffer so a void refund is never
+//! funded by other bettors.
 //!
 //! Authorities: a market vault's authority is the market PDA.
 //! The seed vault token account is its own authority. Both are
@@ -48,11 +52,12 @@ use solana_program::{
 use crate::errors::Tier2Error;
 use crate::state::{
     aligned_close_ts, is_accepted_usdc_mint, keeper_pubkey, outstanding_seed_base,
-    pool_fees, recorder_authorized, seed_cap_allows, seed_cap_percent, sell_fee_bps,
-    sell_payout, sell_sigma_bps, set_seed_cap, set_sell_params, seed_vault_pda,
+    recorder_authorized, resolve_fees, seed_cap_allows, seed_cap_percent, sell_fee_bps,
+    sell_payout, sell_payout_cap, sell_sigma_bps, set_seed_cap, set_sell_params,
+    seed_vault_pda,
     series_creator_fee_lamports, series_duration, split_seed,
     valid_close_price_ts, valid_series_durations, valid_start_price_ts,
-    void_allowed, void_refund, winner_payout,
+    void_allowed, void_payout, void_refund, winner_payout,
     winning_side, Config, Market, Position, CONFIG_LEN, CONFIG_LEN_V1,
     CONFIG_LEN_V2, CONFIG_SEED, MARKET_LEN, MARKET_SEED, MAX_BET_BASE,
     MIN_BET_BASE, POSITION_LEN, SEED_VAULT_SEED, SIDE_NO, SIDE_YES, STATUS_OPEN,
@@ -155,10 +160,11 @@ pub enum Tier2Instruction {
     /// else may void once the market is past close plus the
     /// grace window held in config, so a market the keeper
     /// never settles can never lock bettor funds. No fee.
-    /// Every position then claims its full stake back, house
-    /// seed included. No args.
-    /// Accounts: signer, market PDA, config PDA (required for
-    /// a non-keeper signer, optional for the keeper).
+    /// The actual vault balance is recorded as the void pool:
+    /// non-house stakes refund in full while it covers them,
+    /// the house seed takes the residual. No args.
+    /// Accounts: signer, market PDA, config PDA, market
+    /// vault PDA.
     Void,
     /// Create the config account holding the creator fee,
     /// house seed amount and market duration. Keeper only,
@@ -1324,6 +1330,12 @@ fn place_bet(
     if *bettor.key == market.creator {
         return Err(Tier2Error::CreatorCannotBet.into());
     }
+    // The house position is the seed alone. Void accounting
+    // treats totals minus seed as non-house stakes, so the
+    // keeper can never add a bet on top of the seed.
+    if *bettor.key == keeper_pubkey() {
+        return Err(Tier2Error::Unauthorized.into());
+    }
     let (vault_pda, _vault_bump) = Market::vault_pda(program_id, &market_pda);
     if vault_pda != *vault_account.key {
         return Err(Tier2Error::AccountMismatch.into());
@@ -1456,14 +1468,30 @@ fn resolve(
     if house_owner != keeper_pubkey() {
         return Err(Tier2Error::AccountMismatch.into());
     }
-    let (_creator_mint, creator_owner) =
+    let (creator_mint, creator_owner) =
         token_account_mint_owner(creator_token_account)?;
     if creator_owner != market.creator {
         return Err(Tier2Error::AccountMismatch.into());
     }
+    let (vault_mint, _vault_owner) = token_account_mint_owner(vault_account)?;
+    if vault_mint != _house_mint || vault_mint != creator_mint {
+        return Err(Tier2Error::WrongMint.into());
+    }
 
-    let pool = market.pool_base();
-    let (house_fee, creator_fee, distributable) = pool_fees(pool);
+    // Settle from money actually held. Earlier sells burn
+    // stake s and pay q, so the vault can sit above totals
+    // after a discount sell or below totals after a premium
+    // sell. Fees and the distributable come from the vault,
+    // so fee plus winner claims equal the vault: no stranded
+    // residual, no shortfall. Legacy sells are captured the
+    // same way because the vault is read here, not inferred.
+    let pool = token_account_amount(vault_account)?;
+    let residual = pool as i128 - market.pool_base() as i128;
+    if residual < i64::MIN as i128 || residual > i64::MAX as i128 {
+        return Err(Tier2Error::ArithmeticOverflow.into());
+    }
+    market.set_sell_residual_base(residual as i64);
+    let (house_fee, creator_fee, distributable) = resolve_fees(market.pool_base(), pool);
 
     let id_bytes = market.market_id.to_le_bytes();
     let bump_arr = [market_bump];
@@ -1564,8 +1592,23 @@ fn claim(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
             market.winning_total(),
             market.distributable_base,
         )
+    } else if market.void_pool_recorded() {
+        // Void with the actual vault recorded at void:
+        // non-house stakes refund in full while the vault
+        // covers them, the house seed takes the residual,
+        // and a legacy shortfall splits pro rata. Claims
+        // sum to the recorded vault, never past it.
+        void_payout(
+            void_refund(position.yes_amount, position.no_amount)
+                .ok_or(Tier2Error::ArithmeticOverflow)?,
+            *bettor.key == keeper_pubkey(),
+            market.pool_base(),
+            market.seed_base,
+            market.distributable_base,
+        )
     } else {
-        // Void: full stake back, both sides, no fee.
+        // Legacy void recorded before the vault pool was
+        // stored: full stake back, both sides, no fee.
         void_refund(position.yes_amount, position.no_amount)
             .ok_or(Tier2Error::ArithmeticOverflow)?
     };
@@ -1724,23 +1767,50 @@ fn sell_shares(
     if vault_mint != bettor_mint {
         return Err(Tier2Error::WrongMint.into());
     }
-    // The vault must actually hold the pool the totals claim,
-    // so a sell can never pay out money that is not there.
+    // The vault is the money pool. It can sit below stake
+    // totals after an earlier premium sell or above them
+    // after a discount sell, so there is no totals equality
+    // check here: pricing and the payout cap below read the
+    // actual balance.
     let vault_balance = token_account_amount(vault_account)?;
-    if vault_balance < market.pool_base() {
-        return Err(Tier2Error::AccountMismatch.into());
-    }
 
     let side_total = if side == SIDE_YES {
         market.yes_total
     } else {
         market.no_total
     };
+    // Cap the payout by the seed buffer so the vault keeps
+    // enough to refund every remaining non-house stake in
+    // full on a void. Sell profit above stake comes from
+    // the house seed, never from other bettors.
+    // Tracked residual, adopted from the actual vault on a
+    // legacy market. Effective pool is totals plus residual:
+    // earlier sell surplus or shortfall prices into this
+    // sell, donations after tracking do not.
+    let residual_before = if market.sell_accounting_tracked() {
+        market.sell_residual_base() as i128
+    } else {
+        vault_balance as i128 - market.pool_base() as i128
+    };
+    let effective_pool = market.pool_base() as i128 + residual_before;
+    if effective_pool <= 0 || effective_pool > u64::MAX as i128 {
+        return Err(Tier2Error::InvalidAmount.into());
+    }
+    let max_payout = sell_payout_cap(
+        stake_amount,
+        market.seed_base,
+        residual_before
+            .try_into()
+            .map_err(|_| Tier2Error::ArithmeticOverflow)?,
+    )
+    .min(vault_balance);
     let payout = sell_payout(
         stake_amount,
         side,
         side_total,
+        effective_pool as u64,
         market.pool_base(),
+        max_payout,
         market.start_price_micro_usd,
         live_price_micro_usd,
         market.close_ts - now,
@@ -1771,6 +1841,14 @@ fn sell_shares(
         position.no_amount -= stake_amount;
         market.no_total -= stake_amount;
     }
+    // Record the tracked residual after this sell. Screens
+    // use totals plus residual to show the real pool.
+    let residual = residual_before + stake_amount as i128 - payout as i128;
+    if residual < i64::MIN as i128 || residual > i64::MAX as i128 {
+        return Err(Tier2Error::ArithmeticOverflow.into());
+    }
+    market.set_sell_residual_base(residual as i64);
+    market.set_sell_accounting_tracked();
     save_position(position_account, &position)?;
     save_market(market_account, &market)?;
     msg!(
@@ -1788,6 +1866,7 @@ fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let signer = next_account_info(iter)?;
     let market_account = next_account_info(iter)?;
     let config_account = next_account_info(iter).ok();
+    let vault_account = next_account_info(iter).ok();
 
     if !signer.is_signer {
         return Err(Tier2Error::Unauthorized.into());
@@ -1817,12 +1896,34 @@ fn void_market(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
             return Err(Tier2Error::VoidTooEarly.into());
         }
     }
+    // Record the actual vault as the void pool. Required,
+    // so a void after sells can never promise refunds from
+    // stake totals the vault no longer holds, or strand a
+    // discount residual the totals do not show.
+    let vault_account = vault_account.ok_or(Tier2Error::AccountMismatch)?;
+    let (vault_pda, _vault_bump) = Market::vault_pda(program_id, &market_pda);
+    if vault_pda != *vault_account.key {
+        return Err(Tier2Error::AccountMismatch.into());
+    }
+    let vault_balance = token_account_amount(vault_account)?;
+    let residual = vault_balance as i128 - market.pool_base() as i128;
+    if residual < i64::MIN as i128 || residual > i64::MAX as i128 {
+        return Err(Tier2Error::ArithmeticOverflow.into());
+    }
+    market.set_sell_residual_base(residual as i64);
+    market.set_sell_accounting_tracked();
+    market.distributable_base = vault_balance;
+    market.set_void_pool_recorded();
     let clock = Clock::get()?;
     market.status = STATUS_VOID;
     market.resolved_ts = clock.unix_timestamp;
     save_market(market_account, &market)?;
     release_outstanding_seed(program_id, config_account, market.seed_base)?;
-    msg!("Tier 2 market {} voided, full refunds open", market.market_id);
+    msg!(
+        "Tier 2 market {} voided, void pool {} base units, refunds open",
+        market.market_id,
+        vault_balance
+    );
     Ok(())
 }
 

@@ -38,7 +38,9 @@ import {
   tier2FetchMarkets,
   tier2CloseBoundaryPhrase,
   tier2NominalDurationSecs,
+  tier2EffectivePoolUsdc,
   tier2PayoutPreviewUsdc,
+  tier2WinPayoutUsdc,
   tier2PlaceBetIx,
   tier2PlainTxError,
   tier2PositionPda,
@@ -534,6 +536,9 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
     const yesPool = chain ? Number(chain.yesTotal) / 1_000_000 : row.yesPoolUsdc;
     const noPool = chain ? Number(chain.noTotal) / 1_000_000 : row.noPoolUsdc;
     const pool = yesPool !== null && noPool !== null ? yesPool + noPool : null;
+    const effectivePool = chain
+      ? tier2EffectivePoolUsdc(chain)
+      : row.effectivePoolUsdc ?? pool;
     const startPrice = chain
       ? Number(chain.startPriceMicroUsd) / 1_000_000
       : row.startPriceUsd;
@@ -553,12 +558,13 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
       ? tier2PayoutPreviewUsdc(
         stakeNum,
         panelSide === TIER2_SIDE_YES ? yesPool : noPool,
+        effectivePool ?? pool,
         pool,
       )
       : null;
-    // Share prices in cents from the pool split, Polymarket
-    // style. Yes 31.50 of 60 reads 53c, No 28.50 reads 48c,
-    // rounding can sum over 100, that is fine.
+    // Pool split percent per side. This is not a sell price:
+    // a sell is priced from live win chance, so the two can
+    // differ a lot when the pool is one-sided.
     const yesCents = pool !== null && yesPool !== null ? tier2SharePriceCents(yesPool, pool) : null;
     const noCents = pool !== null && noPool !== null ? tier2SharePriceCents(noPool, pool) : null;
     const panelSidePool = panelSide === TIER2_SIDE_YES ? yesPool : noPool;
@@ -583,7 +589,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
               : status === 1
                 ? `Closed ${formatTs(closeTs)}. ${chain?.winningSide === TIER2_SIDE_YES || row.winningSide === TIER2_SIDE_YES ? 'Yes' : 'No'} won.`
                 : status === 2
-                  ? 'Void. Every bet is refunded in full.'
+                  ? 'Void. Refunds are open.'
                   : 'Closed. Waiting for result.'}
           </p>
           <div className="market-name t2-name">
@@ -615,7 +621,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 className={`odds-btn yes${panelOpen && panelSide === TIER2_SIDE_YES ? ' selected' : ''}`}
                 onClick={() => setBetPanel(panelOpen && panelSide === TIER2_SIDE_YES ? null : { address: row.address, side: TIER2_SIDE_YES })}
               >
-                Yes{yesCents !== null ? ` ${yesCents}c` : ''}
+                Yes{yesCents !== null ? ` ${yesCents}%` : ''}
               </button>
               <button
                 type="button"
@@ -623,7 +629,7 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                 className={`odds-btn no${panelOpen && panelSide === TIER2_SIDE_NO ? ' selected' : ''}`}
                 onClick={() => setBetPanel(panelOpen && panelSide === TIER2_SIDE_NO ? null : { address: row.address, side: TIER2_SIDE_NO })}
               >
-                No{noCents !== null ? ` ${noCents}c` : ''}
+                No{noCents !== null ? ` ${noCents}%` : ''}
               </button>
             </>
           ) : (
@@ -659,10 +665,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
                   <p>
                     {formatUsdc(stakeNum)} USDC buys about {panelShares.toFixed(2)}{' '}
                     {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} shares
-                    {panelCents !== null ? ` at ${panelCents}c` : ''}. If{' '}
+                    {panelCents !== null ? `, pool split ${panelCents}% after your bet` : ''}. If{' '}
                     {panelSide === TIER2_SIDE_YES ? 'Yes' : 'No'} wins, payout is about{' '}
                     {formatUsdc(preview)} USDC if it closed now, after the pool fee.
-                    This is not a fixed payout. Shares and payout move until close as more bets come in, and the final payout is only known at close.
+                    Payout moves until close.
                   </p>
                 ) : (
                   <p>Enter an amount between {TIER2_MIN_BET_USDC} and {TIER2_MAX_BET_USDC} USDC to see shares and the payout if it closed now. The final payout moves until close.</p>
@@ -690,10 +696,10 @@ export default function Tier2({ connection, publicKey, sendTransaction, onNeedWa
             {!position.claimed && pool !== null && yesPool !== null && noPool !== null && (
               <p>
                 Payout if it closed now:{' '}
-                {position.yesAmount > 0n ? `Yes wins ${formatUsdc((Number(position.yesAmount) / 1_000_000 / yesPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
+                {position.yesAmount > 0n ? `Yes wins ${formatUsdc(tier2WinPayoutUsdc(Number(position.yesAmount) / 1_000_000, yesPool, pool, effectivePool ?? pool))} USDC` : ''}
                 {position.yesAmount > 0n && position.noAmount > 0n ? ', ' : ''}
-                {position.noAmount > 0n ? `No wins ${formatUsdc((Number(position.noAmount) / 1_000_000 / noPool) * pool * (1 - (150 + 50) / 10000))} USDC` : ''}
-                . This is not fixed, it moves until close and the final payout is only known at close.
+                {position.noAmount > 0n ? `No wins ${formatUsdc(tier2WinPayoutUsdc(Number(position.noAmount) / 1_000_000, noPool, pool, effectivePool ?? pool))} USDC` : ''}
+                . Payout moves until close.
               </p>
             )}
             {claimable > 0 && !position.claimed && (

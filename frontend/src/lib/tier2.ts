@@ -346,6 +346,8 @@ export interface Tier2MarketState {
   winningSide: number;
   startPriceTs: number | null;
   closePriceTs: number | null;
+  sellResidualBase: bigint;
+  voidPoolRecorded: boolean;
 }
 
 // Market account, 220 bytes. Offsets from state.rs: creator 8,
@@ -355,7 +357,9 @@ export interface Tier2MarketState {
 // 176, status 184, winning side 185, reserved 188. Inside
 // reserved, [0..8] at 188 is start_price_ts i64 and [8..16]
 // at 196 is close_price_ts i64, zero on legacy markets and
-// read here as null. Status 0 open, 1 resolved, 2 void.
+// read here as null. Sell residual i64 at 204 is vault minus
+// remaining stake totals after sells, void pool flag at 212.
+// Status 0 open, 1 resolved, 2 void.
 // Winning side 0 none, 1 Yes, 2 No.
 export function decodeTier2Market(address: PublicKey, data: Uint8Array): Tier2MarketState {
   const d = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -382,6 +386,8 @@ export function decodeTier2Market(address: PublicKey, data: Uint8Array): Tier2Ma
     closePriceTs: Number(d.getBigInt64(196, true)) > 0
       ? Number(d.getBigInt64(196, true))
       : null,
+    sellResidualBase: data.length >= 212 ? d.getBigInt64(204, true) : 0n,
+    voidPoolRecorded: data.length > 212 && data[212] !== 0,
   };
 }
 
@@ -474,20 +480,49 @@ export async function fetchTier2Config(): Promise<Tier2Config | null> {
 export function tier2PayoutPreviewUsdc(
   stakeUsdc: number,
   sideTotalUsdc: number,
-  poolUsdc: number,
+  effectivePoolUsdc: number,
+  stakePoolUsdc?: number,
 ): number {
-  if (!(stakeUsdc > 0) || sideTotalUsdc < 0 || poolUsdc < 0) return 0;
-  const poolAfter = poolUsdc + stakeUsdc;
-  const distributable = poolAfter - Math.floor((poolAfter * 1_000_000 * 150) / 10_000) / 1_000_000
-    - Math.floor((poolAfter * 1_000_000 * 50) / 10_000) / 1_000_000;
+  if (!(stakeUsdc > 0) || sideTotalUsdc < 0 || effectivePoolUsdc < 0) return 0;
+  const poolAfter = effectivePoolUsdc + stakeUsdc;
+  const stakePoolAfter = (stakePoolUsdc ?? effectivePoolUsdc) + stakeUsdc;
+  const feeBase = Math.min(stakePoolAfter, poolAfter);
+  const distributable = poolAfter - Math.floor((feeBase * 1_000_000 * 150) / 10_000) / 1_000_000
+    - Math.floor((feeBase * 1_000_000 * 50) / 10_000) / 1_000_000;
   return (stakeUsdc / (sideTotalUsdc + stakeUsdc)) * distributable;
 }
 
-// Shares display layer, Polymarket style, 11 Dec 2026. The
-// program still splits the pool by stake, shares only present
-// that split: share price is the side pool over the total
-// pool, in cents. A new stake is priced with itself included,
-// so the estimate is honest about moving the split.
+// Actual money pool for payout maths: remaining stake totals
+// plus the tracked sell residual. A discount sell leaves the
+// vault above totals, a premium sell below them.
+export function tier2EffectivePoolUsdc(market: Tier2MarketState): number {
+  return Number(market.yesTotal + market.noTotal + market.sellResidualBase) / 1_000_000;
+}
+
+// Payout if this side won now, from the effective pool.
+// Fees are 2 percent of the smaller of stake totals and
+// the effective pool, matching the program at resolve.
+export function tier2WinPayoutUsdc(
+  stakeUsdc: number,
+  sidePoolUsdc: number,
+  stakePoolUsdc: number,
+  effectivePoolUsdc: number,
+): number {
+  if (!(stakeUsdc > 0) || !(sidePoolUsdc > 0)) return 0;
+  const feeBase = Math.min(stakePoolUsdc, effectivePoolUsdc);
+  const distributable = effectivePoolUsdc
+    - Math.floor((feeBase * 1_000_000 * 150) / 10_000) / 1_000_000
+    - Math.floor((feeBase * 1_000_000 * 50) / 10_000) / 1_000_000;
+  return (stakeUsdc / sidePoolUsdc) * distributable;
+}
+
+// Shares display layer. The program splits the pool by
+// stake, shares only present that split. The percent on a
+// side is its pool split, not a sell price: a sell is priced
+// from live win chance, so sell cents per share can sit far
+// from the pool split when the pool is one-sided. A new
+// stake is shown with itself included, so the estimate is
+// honest about moving the split.
 export function tier2SharePriceCents(sideUsdc: number, poolUsdc: number): number | null {
   if (!(poolUsdc > 0) || sideUsdc < 0) return null;
   return Math.round((sideUsdc / poolUsdc) * 100);
@@ -517,7 +552,18 @@ export function tier2ClaimableUsdc(
 ): number {
   if (position.claimed) return 0;
   if (market.status === 2) {
-    return Number(position.yesAmount + position.noAmount) / 1_000_000;
+    const stake = position.yesAmount + position.noAmount;
+    if (!market.voidPoolRecorded) return Number(stake) / 1_000_000;
+    const totals = market.yesTotal + market.noTotal;
+    const vault = market.distributableBase;
+    if (vault >= totals) {
+      return totals === 0n ? 0 : Number((stake * vault) / totals) / 1_000_000;
+    }
+    const nonHouse = totals > market.seedBase ? totals - market.seedBase : 0n;
+    // House claim is handled by the keeper, profile bettors
+    // refund in full while the vault covers non-house stakes.
+    if (vault >= nonHouse) return Number(stake) / 1_000_000;
+    return nonHouse === 0n ? 0 : Number((stake * vault) / nonHouse) / 1_000_000;
   }
   if (market.status !== 1) return 0;
   const mine = market.winningSide === TIER2_SIDE_YES ? position.yesAmount : position.noAmount;
@@ -677,6 +723,9 @@ export interface Tier2SellQuote {
   closePriceTs: number | null;
   winProbability: number;
   sellFeeBps: number;
+  sellPriceCents: number;
+  poolSplitPercent: number;
+  cappedBySeedBuffer: boolean;
   quoteTs: number;
   expiresTs: number;
 }
@@ -743,6 +792,8 @@ export interface Tier2MarketListing {
   yesPoolUsdc: number | null;
   noPoolUsdc: number | null;
   distributableUsdc: number | null;
+  effectivePoolUsdc: number | null;
+  sellResidualUsdc: number | null;
   seedUsdc: number | null;
   seriesId: string | null;
   durationSecs: number | null;
@@ -782,6 +833,10 @@ function normalizeListing(row: Record<string, unknown>): Tier2MarketListing {
     noPoolUsdc: typeof row.noPoolUsdc === 'number' ? row.noPoolUsdc : null,
     distributableUsdc:
       typeof row.distributableUsdc === 'number' ? row.distributableUsdc : null,
+    effectivePoolUsdc:
+      typeof row.effectivePoolUsdc === 'number' ? row.effectivePoolUsdc : null,
+    sellResidualUsdc:
+      typeof row.sellResidualUsdc === 'number' ? row.sellResidualUsdc : null,
     seedUsdc: typeof row.seedUsdc === 'number' ? row.seedUsdc : null,
     seriesId: typeof row.seriesId === 'string' && row.seriesId ? row.seriesId : null,
     durationSecs: typeof row.durationSecs === 'number' && row.durationSecs > 0
@@ -885,6 +940,8 @@ export function tier2MarketStateFromListing(
       winningSide: row.winningSide,
       startPriceTs: row.startPriceTs,
       closePriceTs: row.closePriceTs,
+      sellResidualBase: BigInt(Math.round((row.sellResidualUsdc ?? 0) * 1_000_000)),
+      voidPoolRecorded: row.status === 2 && row.distributableUsdc !== null,
     };
   } catch {
     return null;

@@ -10,7 +10,7 @@
 // part or all: the API prices a quote from the live token price
 // and co-signs it, the program computes the payout on chain and
 // refuses a stale quote. Winners claim after close and void
-// markets refund the remaining stake in full.
+// markets refund from the vault.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Connection, PublicKey, Transaction } from '@solana/web3.js';
 import { confirmTransactionHttps } from './lib/solana';
@@ -24,6 +24,8 @@ import {
   formatTier2DurationLabel,
   tier2ClaimIx,
   tier2ClaimableUsdc,
+  tier2EffectivePoolUsdc,
+  tier2WinPayoutUsdc,
   tier2CloseBoundaryPhrase,
   tier2EnsureUsdcAtaIx,
   tier2FetchProfileMarkets,
@@ -301,8 +303,9 @@ export default function LongTailPositions({
     const duration = formatTier2DurationLabel(durationSecs);
     const startPriceTs = market.startPriceTs ?? listing.startPriceTs;
     const closePriceTs = market.closePriceTs ?? listing.closePriceTs;
+    const effectivePool = tier2EffectivePoolUsdc(market);
     const payoutIfClosedNow = (stake: number, sidePool: number) =>
-      sidePool > 0 ? (stake / sidePool) * pool * 0.98 : 0;
+      tier2WinPayoutUsdc(stake, sidePool, pool, effectivePool);
 
     return (
       <div key={listing.address} className="creator-row">
@@ -343,7 +346,7 @@ export default function LongTailPositions({
           {position.claimed
             ? 'Claimed.'
             : live
-              ? `Payout if it closed now: ${yesStake > 0 ? `Yes wins ${formatUsdc(payoutIfClosedNow(yesStake, yesPool))} USDC` : ''}${yesStake > 0 && noStake > 0 ? ', ' : ''}${noStake > 0 ? `No wins ${formatUsdc(payoutIfClosedNow(noStake, noPool))} USDC` : ''}. Payout moves as bets come in, or sell shares back to the pool below.`
+              ? `Payout if it closed now: ${yesStake > 0 ? `Yes wins ${formatUsdc(payoutIfClosedNow(yesStake, yesPool))} USDC` : ''}${yesStake > 0 && noStake > 0 ? ', ' : ''}${noStake > 0 ? `No wins ${formatUsdc(payoutIfClosedNow(noStake, noPool))} USDC` : ''}. Payout moves until close.`
               : claimable > 0
                 ? `${formatUsdc(claimable)} USDC ready to claim.`
                 : market.status === 1
@@ -405,10 +408,14 @@ export default function LongTailPositions({
                     <span className="creator-row-sell-quote">
                       Sell {quote.sharesSold.toFixed(2)} {entry.label} shares for about{' '}
                       {formatUsdc(quote.payoutUsdc)} USDC, at least{' '}
-                      {formatUsdc(quote.minPayoutUsdc)} USDC. Live price against the
-                      start price, {Math.round(quote.winProbability * 100)} percent win
-                      chance, {(quote.sellFeeBps / 100).toFixed(2)} percent sell fee
-                      stays in the pool. Quote expires soon.
+                      {formatUsdc(quote.minPayoutUsdc)} USDC.{' '}
+                      {quote.sellPriceCents.toFixed(1)}c per share. Pool split is{' '}
+                      {quote.poolSplitPercent}% {entry.label}, win chance about{' '}
+                      {Math.round(quote.winProbability * 100)}%, sell fee{' '}
+                      {(quote.sellFeeBps / 100).toFixed(0)}%.
+                      {quote.cappedBySeedBuffer
+                        ? ' Capped so other bets stay refundable.'
+                        : ''}
                       <button
                         type="button"
                         className="btn green"
@@ -437,14 +444,7 @@ export default function LongTailPositions({
   return (
     <section className="card" id="my-long-tail-bets">
       <h2>My Long Tail bets</h2>
-      <p>
-        Every Long Tail position this wallet holds, read from the chain.
-        Sell Yes or No shares back to the pool before close at a live
-        quoted price, or hold to close and claim here after the result.
-        A series leaves the public Long Tail list 24 hours after it was
-        created, even with a leg open or unclaimed. Your position stays
-        here, so you can still sell before close and claim after it.
-      </p>
+      <p>Your bets stay here. Sell before close, or claim after the result.</p>
       {notice && <p role="status">{notice}</p>}
       {loading && rows.length === 0 && <p>Loading your Long Tail bets...</p>}
       {listError && rows.length === 0 && <p>{listError}</p>}
