@@ -500,7 +500,7 @@ print(res.json())`}</pre>
             <h3>Tests</h3>
             <p>
               Tier 1 program: <code>cargo test</code> in <code>program/</code>, 31 passed, 0 failed.
-              Long Tail program: <code>cargo test</code> in <code>program-tier2/</code>, 22 passed, 0 failed.
+              Long Tail program: <code>cargo test</code> in <code>program-tier2/</code>, 30 passed, 0 failed.
               Source is public at{' '}
               <a href="https://github.com/iamsuperfly/Agora" target="_blank" rel="noopener">github.com/iamsuperfly/Agora</a>.
             </p>

@@ -97,7 +97,7 @@ If the close price cannot be fetched, the market stays open until the grace peri
 | **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, the funded house pool |
 | **Source** | `program/src/lib.rs` |
 | **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so Tier 1 stays untouched |
-| **Tests** | Tier 1 program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 25 passed, 0 failed |
+| **Tests** | Tier 1 program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 30 passed, 0 failed |
 
 ---
 
