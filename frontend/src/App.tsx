@@ -453,12 +453,11 @@ export default function App() {
   // read from the market accounts on chain, previous epochs of
   // the twelve house series plus the Tier 1d series from the
   // daily Top 20 lock, both keeper creators, newest close first.
-  // The odds offered come from /api/settled, the earliest bet
-  // recorded per side per market in Supabase, because the chain
-  // does not store offered odds. A market nobody bet on has no
-  // odds to show. This is a public list of settled markets only,
-  // never personal bet history. If Supabase is down the list
-  // still shows from the chain, with the odds marked unavailable.
+  // Rows show asset, duration, close time, opening and close
+  // price, and the winning side only (12 Dec 2026). The API
+  // still returns bet counts, stakes and odds for other readers.
+  // This is a public list of settled markets only, never
+  // personal bet history.
   type SettledMarket = {
     marketId: number;
     address: string;
@@ -472,7 +471,6 @@ export default function App() {
     stakedUsdc: number | null;
   };
   const [settledMarkets, setSettledMarkets] = useState<SettledMarket[]>([]);
-  const [settledOdds, setSettledOdds] = useState<Record<number, { yes: number | null; no: number | null }>>({});
   const [settledError, setSettledError] = useState('');
   const settledInFlight = useRef(false);
   // Sibling-only aggregate liabilities for multi slip legs,
@@ -1600,7 +1598,6 @@ export default function App() {
       const data = await r.json();
       const list = Array.isArray(data?.markets) ? data.markets : [];
       const markets: SettledMarket[] = [];
-      const odds: Record<number, { yes: number | null; no: number | null }> = {};
       for (const m of list) {
         if (
           typeof m?.marketId !== 'number' ||
@@ -1626,13 +1623,8 @@ export default function App() {
           betCount: typeof m?.betCount === 'number' ? m.betCount : null,
           stakedUsdc: typeof m?.stakedUsdc === 'number' ? m.stakedUsdc : null,
         });
-        odds[m.marketId] = {
-          yes: typeof m?.yesOddsMilli === 'number' ? m.yesOddsMilli / 1000 : null,
-          no: typeof m?.noOddsMilli === 'number' ? m.noOddsMilli / 1000 : null,
-        };
       }
       setSettledMarkets(markets);
-      setSettledOdds(odds);
       setSettledError('');
     } catch {
       setSettledError('Settled results are unavailable right now, check back after the next close.');
@@ -4349,22 +4341,11 @@ export default function App() {
           <p>No settled markets found yet, check back after the next close.</p>
         ) : (
           <div>
-            {settledMarkets.map((m) => {
-              const o = settledOdds[m.marketId];
-              return (
-                <p key={m.address}>
-                  {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
-                  {m.betCount !== null && m.stakedUsdc !== null
-                    ? m.betCount === 0
-                      ? ''
-                      : ` · ${m.betCount} ${m.betCount === 1 ? 'bet' : 'bets'} · ${m.stakedUsdc.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC staked`
-                    : ''}
-                  {o && (m.winningSide === SIDE_YES ? o.yes : o.no) !== null
-                    ? ` · winning odds ${formatOdds((m.winningSide === SIDE_YES ? o.yes : o.no) as number)}`
-                    : ''}
-                </p>
-              );
-            })}
+            {settledMarkets.map((m) => (
+              <p key={m.address}>
+                {m.asset} {m.label} · closed {formatCloseDateTime(m.closeTs)} · opening price {formatThresholdUsd(m.asset, m.thresholdUsd, m.resolvedPriceUsd)} · close price {formatPriceUsd(m.resolvedPriceUsd, m.thresholdUsd)} · {m.winningSide === SIDE_YES ? 'Yes' : 'No'} won
+              </p>
+            ))}
           </div>
         )}
       </section>
