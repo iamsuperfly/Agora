@@ -2,7 +2,7 @@
 
 ### Twenty tokenized equities, 30 minute Yes or No markets settling every half hour. Any asset CoinGecko knows becomes a market, which is the long tail this track is named after.
 
-**A Yes or No USDC prediction market built on Solana, led by stocks.** Twenty tokenized equities, ranked by tokenized market cap on CoinGecko's RWA endpoint, run 30 minute markets that settle every half hour, next to the top 20 crypto. CoinGecko is load-bearing: its ranking decides which assets get markets, with no hardcoded list. Pick 30m, 1h, 4h or 1d and bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create pool markets on a Solana memecoin by pasting its contract address, with one leg per duration held in config. An automated keeper posts the CoinGecko close price and the program only accepts a price stamped inside close to close plus 300 seconds, so resolution is automated, with no human discretion over the result. No AMM. Markets keep recurring, the next one starts automatically when the last one closes.
+**A Yes or No USDC prediction market built on Solana, led by stocks.** Twenty tokenized equities, ranked by tokenized market cap on CoinGecko's RWA endpoint, run 30 minute markets that settle every half hour, next to the top 20 crypto. CoinGecko runs it: its ranking decides which assets get markets, with no hardcoded list. Pick 30m, 1h, 4h or 1d and bet on whether the top 20 crypto and the top 20 stocks close above the price they started at, at fixed odds locked when you bet. Or open the Long Tail tab and create pool markets on a Solana memecoin by pasting its contract address, with one leg per duration held in config. An automated keeper posts the CoinGecko close price and the program only accepts a price stamped inside close to close plus 300 seconds, so resolution is automated, with no human discretion over the result. No AMM. Markets keep recurring, the next one starts automatically when the last one closes.
 
 [![Rust](https://img.shields.io/badge/Rust-1.100-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/) [![Solana Devnet](https://img.shields.io/badge/Solana-Devnet-9945FF?style=flat-square&logo=solana)](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) [![USDC](https://img.shields.io/badge/USDC-Devnet-2775CA?style=flat-square)](https://www.circle.com/usdc) [![CoinGecko](https://img.shields.io/badge/Data-CoinGecko_API-8DC63F?style=flat-square)](https://www.coingecko.com/en/api) [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -42,7 +42,7 @@ Data by CoinGecko API.
 
 ## The 60-second pitch
 
-Twenty tokenized equities run 30 minute Yes or No markets on Agora, settling every half hour. Stocks are the best asset here: familiar names, a price anyone can check, and a fresh market every half hour. The twenty come from CoinGecko's RWA endpoint, ranked by tokenized market cap. CoinGecko is load-bearing: its ranking decides which equities get markets, so when the ranking changes, the markets change with it. No hardcoded list.
+Twenty tokenized equities run 30 minute Yes or No markets on Agora, settling every half hour. Stocks are the best asset here: familiar names, a price anyone can check, and a fresh market every half hour. The twenty come from CoinGecko's RWA endpoint, ranked by tokenized market cap. CoinGecko runs it: its ranking decides which equities get markets, so when the ranking changes, the markets change with it. No hardcoded list.
 
 Any asset CoinGecko knows becomes a market, which is the long tail this track is named after.
 
@@ -402,7 +402,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
 | Demo video | [Watch on YouTube](https://youtu.be/QruW-079VnA), 2 minutes 56 seconds |
-| Submission | Long Tail, Consumer Apps track, deadline 15 Dec 2026 23:59 UTC |
+| Submission | Submitted 13 Dec 2026, Long Tail Consumer Apps track. Final thread: https://x.com/iamsuperflly/status/2132185031565066704 |
 
 ---
 
