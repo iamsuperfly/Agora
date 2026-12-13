@@ -19,8 +19,9 @@ Data by CoinGecko API.
 ## Table of contents
 
 - The 60-second pitch
+- Screenshots
 - How it works
-- Why Solana
+- How Solana is used
 - Program
 - Market model
 - How odds are priced
@@ -60,6 +61,29 @@ No liquidity hunt: Agora takes the other side of every bet, so a market works wi
 Long Tail is the infrastructure for everything after the head. Paste a Solana memecoin contract address, Agora checks it against CoinGecko onchain data, creation requires the Agora recorder signature after the checks pass, you sign once, and Yes or No pool markets go live, one leg per duration held in config under duration tabs. Creators earn a share of each leg pool and risk nothing beyond the creation fee, charged once for the markets. If a market is still unresolved after close plus the grace window in config, anyone can void it and everyone gets a full refund.
 
 Top 20 for the head. Long Tail for everything else. Solana makes it practical: fees are tiny and settlement is fast.
+
+---
+
+## Screenshots
+
+Stocks come first, with CoinGecko's daily top 20 tokenized equities beside the top 20 crypto.
+
+![Agora stocks markets](docs/screenshots/01-stocks.png)
+
+Build one slip with up to seven picks, then share the whole position with one booking code.
+
+![Agora slip and booking code](docs/screenshots/02-slip-booking-code.png)
+
+Settlement follows the clock, using the CoinGecko price stamped at close.
+
+![Agora settled markets](docs/screenshots/03-settlement.png)
+
+Long Tail markets use Yes and No pools with shares that can be sold before close.
+
+![Agora Long Tail markets](docs/screenshots/04-long-tail.png)
+
+Data by CoinGecko API.
+
 ---
 
 ## How it works
@@ -77,12 +101,17 @@ If the close price cannot be fetched, the market stays open until the grace peri
 
 ---
 
-## Why Solana
+## How Solana is used
 
-- **Tiny fees**, a bet costs cents in devnet SOL, not dollars in ETH.
-- **Fast settlement**, markets close and resolve in seconds, not days.
-- **No AMM needed**, Agora takes the other side of every bet, so a market works with two people, no market maker.
-- **Same tooling**, Rust, Solana CLI, Phantom and Solflare all work without modification.
+Solana is where Agora's markets and money live, not just where a wallet connects.
+
+- **Two native Rust programs on Solana devnet.** The main program runs the daily stock and crypto markets. The separate Long Tail program runs user-created token markets, so each market model can enforce its own rules.
+- **Markets, positions, vaults, config and the house pool are Solana accounts.** Limits such as stake caps, payout caps, durations and pool rules are read from config accounts on chain.
+- **Bets, multis, cash outs, settlement, claims and refunds are program instructions.** The main program recomputes odds on chain when a bet is placed, so a caller cannot submit their own odds.
+- **Long Tail creation, pool bets, share sales, settlement, voids and claims run through the Long Tail program.** Creator rules, seed limits, sell pricing and refund rules are enforced on chain.
+- **The keeper posts CoinGecko prices into Solana price accounts.** Settlement only accepts a price stamped inside the close window, so the result is checked by the program instead of trusted from the keeper.
+- **Settlement uses devnet USDC.** Wallets sign through Phantom or Solflare, and every placed bet, cash out, settlement and claim can be checked on Solana Explorer.
+- **Tiny fees and fast settlement make short markets practical.** A 30 minute market can open, take bets, close and settle without fees eating small stakes. No AMM is needed because Agora takes the other side of Tier 1 bets and seeds Long Tail pools.
 
 ---
 
