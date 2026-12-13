@@ -10,7 +10,7 @@
 
 Built for the **Long Tail Hackathon, Consumer Apps track**
 
-### [Live app](https://agora-alpha-nine.vercel.app) · [Docs](https://agora-alpha-nine.vercel.app/docs) · [API docs](https://agora-alpha-nine.vercel.app/docs#api) · [Program on Solana Explorer](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Agora)
+### [Live app](https://agora-alpha-nine.vercel.app) · [Demo video](https://youtu.be/QruW-079VnA) · [Docs](https://agora-alpha-nine.vercel.app/docs) · [API docs](https://agora-alpha-nine.vercel.app/docs#api) · [Program on Solana Explorer](https://explorer.solana.com/address/8zZ8mgcMB2dQt4dJPBxRNEoFxk9pCByC4vvjaDhQM1A2?cluster=devnet) · [GitHub](https://github.com/iamsuperfly/Agora)
 
 Data by CoinGecko API.
 
@@ -372,7 +372,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
-| Demo video | Recorded, 2 minutes 30 seconds, link to be added before submission |
+| Demo video | [Watch on YouTube](https://youtu.be/QruW-079VnA), 2 minutes 56 seconds |
 | Submission | Long Tail, Consumer Apps track, deadline 15 Dec 2026 23:59 UTC |
 
 ---
