@@ -192,7 +192,7 @@ Long Tail is market infrastructure for the assets after the head. The head is th
 
 ## How CoinGecko API is used
 
-CoinGecko API data is a core part of the product, not a sticker.
+CoinGecko API data runs Agora.
 
 - **Ranking**, Top 20 crypto comes from `GET /coins/markets`, market cap order, stablecoins and wrapped or staked tokens filtered out client side. Top 20 stocks come from `GET /rwas/markets` with `asset_type=stock`, ranked by tokenized market cap, which the API returns. The list locks once a day, per Lagos day, in Supabase.
 - **Open price**, the CoinGecko price when the market opens.
