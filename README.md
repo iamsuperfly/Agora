@@ -111,7 +111,7 @@ Solana is where Agora's markets and money live, not just where a wallet connects
 - **Long Tail creation, pool bets, share sales, settlement, voids and claims run through the Long Tail program.** Creator rules, seed limits, sell pricing and refund rules are enforced on chain.
 - **The keeper posts CoinGecko prices into Solana price accounts.** Settlement only accepts a price stamped inside the close window, so the result is checked by the program instead of trusted from the keeper.
 - **Settlement uses devnet USDC.** Wallets sign through Phantom or Solflare, and every placed bet, cash out, settlement and claim can be checked on Solana Explorer.
-- **Tiny fees and fast settlement make short markets practical.** A 30 minute market can open, take bets, close and settle without fees eating small stakes. No AMM is needed because Agora takes the other side of Tier 1 bets and seeds Long Tail pools.
+- **Tiny fees and fast settlement make short markets practical.** A 30 minute market can open, take bets, close and settle without fees eating small stakes. No AMM is needed because Agora takes the other side of top 20 market bets and seeds Long Tail pools.
 
 ---
 
@@ -125,8 +125,8 @@ Solana is where Agora's markets and money live, not just where a wallet connects
 | **Config** | `D1uHXxFMw1fELVdaRPw2HQauX4YNcbJKMUtYugoow2ww`, limits live on chain, changeable without a redeploy |
 | **House pool** | `84v3rQF92dcP6V57UShUWnce4ESPdQCFucRs5H3EYe5w`, the funded house pool |
 | **Source** | `program/src/lib.rs` |
-| **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so Tier 1 stays untouched |
-| **Tests** | Tier 1 program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 30 passed, 0 failed |
+| **Long Tail program** | `AupCJcRQi26yVHebP2HnMxWxoyRMrvhuhUedRW4md3nL`, Solana Devnet, source in `program-tier2/src/lib.rs`, separate program so the main markets stay untouched |
+| **Tests** | Main program `cargo test` in `program/`, 31 passed, 0 failed. Long Tail program `cargo test` in `program-tier2/`, 30 passed, 0 failed |
 
 ---
 
@@ -173,7 +173,7 @@ The price must be fresh. The program requires the price to be at most 300 second
 
 ## Long Tail, user-created markets
 
-Long Tail is market infrastructure for the assets after the head. Tier 1 is the head: top 20 crypto, top 20 stocks, led by tokenized equities. Long Tail is everything after that, because any asset CoinGecko knows becomes a market, which is the long tail this track is named after. Anyone can open markets on a Solana memecoin by pasting its contract address. The creator picks the token only, never the duration: Agora opens the full set of markets, one leg for each duration held in the program config and read live at creation, shown under the 30m, 1h, 4h and 1d duration tabs. Each leg has its own pool, close time and settlement, and the market page, betting and settlement work the same for every token. Creation is gated by the Agora recorder: after the safety checks pass, creation requires the Agora recorder signature, so markets cannot be created by calling the program directly and skipping the checks. Settlement is automated per leg, and if a leg is still unresolved after its close plus the grace window in config, anyone can void that leg and refunds open from the actual vault.
+Long Tail is market infrastructure for the assets after the head. The head is the top 20 crypto and top 20 stocks, led by tokenized equities. Long Tail is everything after that, because any asset CoinGecko knows becomes a market, which is the long tail this track is named after. Anyone can open markets on a Solana memecoin by pasting its contract address. The creator picks the token only, never the duration: Agora opens the full set of markets, one leg for each duration held in the program config and read live at creation, shown under the 30m, 1h, 4h and 1d duration tabs. Each leg has its own pool, close time and settlement, and the market page, betting and settlement work the same for every token. Creation is gated by the Agora recorder: after the safety checks pass, creation requires the Agora recorder signature, so markets cannot be created by calling the program directly and skipping the checks. Settlement is automated per leg, and if a leg is still unresolved after its close plus the grace window in config, anyone can void that leg and refunds open from the actual vault.
 
 - **Create**, paste the contract address in the Long Tail tab. Agora checks the token, the Agora recorder signs after the checks pass, you sign once, the markets go live. The creator picks the token only, never the duration, and chooses nothing else: name, logo, live price, starting price and the leg durations all come from Agora and the program config, so a creator cannot rig their own markets.
 - **Safety checks**, all from CoinGecko onchain data plus the mint account on chain: listed on CoinGecko, DEX liquidity at least 50,000 USD, 24 hour volume at least 10,000 USD, GT score at least 60, mint and freeze authority revoked. Live markets for one token at a time, so a token with live markets shows those markets instead of opening duplicates, and at most 3 live market groups per wallet. A token that fails gets plain reasons, with the numbers.
@@ -194,11 +194,11 @@ Long Tail is market infrastructure for the assets after the head. Tier 1 is the 
 
 CoinGecko API data is a core part of the product, not a sticker.
 
-- **Ranking**, Tier 1 crypto comes from `GET /coins/markets`, market cap order, stablecoins and wrapped or staked tokens filtered out client side. Tier 1 stocks come from `GET /rwas/markets` with `asset_type=stock`, ranked by tokenized market cap, which the API returns. The list locks once a day, per Lagos day, in Supabase.
+- **Ranking**, Top 20 crypto comes from `GET /coins/markets`, market cap order, stablecoins and wrapped or staked tokens filtered out client side. Top 20 stocks come from `GET /rwas/markets` with `asset_type=stock`, ranked by tokenized market cap, which the API returns. The list locks once a day, per Lagos day, in Supabase.
 - **Open price**, the CoinGecko price when the market opens.
 - **Close price**, the CoinGecko price at the close time. The keeper posts that price on chain, and the program settles on it.
 - **Live prices**, the keeper posts a fresh CoinGecko price for all 40 assets every 1 minute, so the odds you see are at most about a minute old. Live prices in the app come from CoinGecko through the server side API, never with the key in the browser.
-- **Long Tail checks**, live. Creating a user market runs the token through CoinGecko onchain data: listed on CoinGecko, DEX liquidity, 24 hour volume and GT score, plus mint and freeze authority read from the mint account on chain. The start price is fetched fresh at prepare through CoinGecko `simple/price` with `include_last_updated_at` for the token CoinGecko id where possible, so the price and its exact timestamp come from the same reply, and a price over 300 seconds old is refused. Where that route has no usable price, a fresh onchain price is stamped with the server fetch time the recorder attests. The close price for a Long Tail market is the CoinGecko price stamped at its calendar boundary close, same as Tier 1.
+- **Long Tail checks**, live. Creating a user market runs the token through CoinGecko onchain data: listed on CoinGecko, DEX liquidity, 24 hour volume and GT score, plus mint and freeze authority read from the mint account on chain. The start price is fetched fresh at prepare through CoinGecko `simple/price` with `include_last_updated_at` for the token CoinGecko id where possible, so the price and its exact timestamp come from the same reply, and a price over 300 seconds old is refused. Where that route has no usable price, a fresh onchain price is stamped with the server fetch time the recorder attests. The close price for a Long Tail market is the CoinGecko price stamped at its calendar boundary close, same as the top 20 markets.
 
 Data by CoinGecko API, on every screen that shows CoinGecko data.
 
@@ -215,11 +215,11 @@ Base URL: `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/v
 | `GET /api/v1` | Endpoint index, no key needed |
 | `POST /api/v1/keys` | Free API key for a signed wallet |
 | `GET /api/v1/prices` | Live prices, top 20 crypto and top 20 stocks from the daily lock |
-| `GET /api/v1/markets` | Tier 1 markets with live odds. Filters: `asset_class=stocks\|crypto`, `asset=NVDA`, `duration=30m\|1h\|4h\|1d` |
-| `GET /api/v1/markets/{id}` | One Tier 1 market, current, settled or older |
+| `GET /api/v1/markets` | Top 20 markets with live odds. Filters: `asset_class=stocks\|crypto`, `asset=NVDA`, `duration=30m\|1h\|4h\|1d` |
+| `GET /api/v1/markets/{id}` | One top 20 market, current, settled or older |
 | `GET /api/v1/long-tail` | Long Tail markets with legs, pools and pool split percents, public for 24 hours from creation. Legs carry `createdTs`, `startPriceTs` and `closePriceTs`. Filter: `status=open\|closed` |
 | `GET /api/v1/long-tail/{id}` | Markets for one token by id, or by any leg market id, inside the 24 hour public window |
-| `GET /api/v1/settled` | Settled Tier 1 results, newest close first, stakes and bet counts |
+| `GET /api/v1/settled` | Settled top 20 results, newest close first, stakes and bet counts |
 | `GET /api/v1/booking/{code}` | A booking code slip: locked odds, live odds, finished legs marked with their result |
 | `POST /api/v1/long-tail/check` | Token safety checks for `{ mint, creator? }`, the same checks market creation runs |
 
@@ -287,11 +287,11 @@ Every API route runs in one Supabase Edge Function, `agora-api`, from `supabase/
 
 ## Tech stack
 
-- **Smart contracts**, Native Rust, no Anchor, two programs on Solana Devnet: Tier 1 in `program/`, Long Tail in `program-tier2/`
+- **Smart contracts**, Native Rust, no Anchor, two programs on Solana Devnet: main markets in `program/`, Long Tail in `program-tier2/`
 - **Frontend**, React 19 + Vite + TypeScript
 - **Onchain**, @solana/web3.js, Phantom and Solflare via wallet adapter, devnet only
 - **Oracle**, CoinGecko API, keeper posted close price, snapshot settlement with a 6 hour late window
-- **Keeper**, Node, creates markets, posts live prices, settles closes, and settles recorded Long Tail markets. The Tier 2 API endpoints live in `supabase/functions/agora-api/routes/tier2.ts`, routed by an `action` parameter
+- **Keeper**, Node, creates markets, posts live prices, settles closes, and settles recorded Long Tail markets. The Long Tail API endpoints live in `supabase/functions/agora-api/routes/tier2.ts`, routed by an `action` parameter
 - **Storage**, Supabase, Top 20 locks, profiles, bets, share codes, user-created markets
 - **Mobile**, bottom navigation with Home, Long Tail, Open Bets and Profile, slip count badge on the floating slip button, wallet button top right beside the logo
 - **Deploy**, Vercel for the static site, Supabase Edge Functions for every API route
@@ -359,7 +359,7 @@ npm start
 
 It signs with `hidden_files/agora-wallet.json`, the deploy wallet. Never commit that file, it is in `.gitignore`. Market creation costs about 0.00197 SOL rent per market, which is never reclaimed, because the program has no close instruction. Posting a live price costs 5000 lamports per asset.
 
-The keeper runs as separate passes: create-only, prices-only, and settle-only in shards. A second keeper, `keeper/tier2-keeper.mjs`, settles recorded Long Tail markets at close, voids markets whose token rugged or whose price feed died, and claims the house seed share back. The Edge keeper route at `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/keeper` runs the same Tier 1 passes, with `CRON_SECRET` in the Authorization header. The local keeper stays primary.
+The keeper runs as separate passes: create-only, prices-only, and settle-only in shards. A second keeper, `keeper/tier2-keeper.mjs`, settles recorded Long Tail markets at close, voids markets whose token rugged or whose price feed died, and claims the house seed share back. The Edge keeper route at `https://regcmnrlrohjnwquatgd.supabase.co/functions/v1/agora-api/api/keeper` runs the same main market passes, with `CRON_SECRET` in the Authorization header. The local keeper stays primary.
 
 ---
 
@@ -397,7 +397,7 @@ The program is deployed upgradeable by default, the wallet you deploy from stays
 | Reason it belongs on Solana | Tiny fees, fast settlement, no liquidity needed |
 | CoinGecko data at work | Top 20 ranking, open and close prices, live prices, Long Tail token safety checks, all from CoinGecko API |
 | Long Tail | User-created Solana memecoin markets live, safety checked with CoinGecko onchain data, creators earn a share of each leg pool, market legs under duration tabs |
-| Market infrastructure | Agora Market API, free read only REST API with wallet issued keys: prices, Tier 1 markets and live odds, Long Tail markets and pools, settled results, booking codes, token safety checks |
+| Market infrastructure | Agora Market API, free read only REST API with wallet issued keys: prices, top 20 markets and live odds, Long Tail markets and pools, settled results, booking codes, token safety checks |
 | Built during the hackathon | Built 7 to 15 Dec 2026, inside the hackathon window |
 | Public repo | https://github.com/iamsuperfly/Agora |
 | Live demo | Live: https://agora-alpha-nine.vercel.app |
