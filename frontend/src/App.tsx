@@ -4151,6 +4151,7 @@ export default function App() {
           <a className="brand" href="/"><img src={AGORA_LOGO_URL} alt="Agora logo" width="32" height="32" /><span><strong>AGORA</strong><small>Solana prediction market</small></span></a>
           <div className="walletbtn"><WalletMultiButton /></div>
         </header>
+        <p className="notice" role="status">Prices are not live.</p>
         {busy && <p className="notice" role="status">Working: {busy}</p>}
         {notice && <div className="notice" role="status">{notice}</div>}
         {profileSection}
@@ -4290,6 +4291,7 @@ export default function App() {
           {publicKey ? (<a className="profile-top-btn" href="/profile">Profile</a>) : (<WalletMultiButton />)}
         </div>
       </header>
+      <p className="notice" role="status">Prices are not live.</p>
 
       <nav className="assetbar" aria-label="Asset class and market time">
         <button type="button" className={`asset-tab${assetClass === 'stocks' ? ' active' : ''}`} onClick={() => { setAssetClass('stocks'); setBottomChoice('home'); }}>Stocks</button>

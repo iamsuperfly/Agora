@@ -17,6 +17,7 @@ export function pollWhileVisible(
   tick: () => void,
   intervalMs: number,
 ): () => void {
+  return () => {}; // Prices are not live: no continuous polling.
   let lastRunAt = Date.now();
   const run = () => {
     const now = Date.now();
